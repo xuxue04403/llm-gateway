@@ -5531,6 +5531,9 @@ let upstreamPort = 0;
     }
     if (!/\"object\":\"response\"/.test(t)) return '不是 response 形状';
     if (streaming && !/event: response\.completed/.test(t)) return 'responses SSE 缺 response.completed';
+    // ⚠ 只校验 completed 是不够的：旧实现发裸 output_text.delta 也能过，而 Codex 会因为
+    // 没有 active item 把文本全部丢弃（`OutputTextDelta without active item`）。
+    if (streaming && !/event: response\.output_item\.added/.test(t)) return 'responses SSE 缺 response.output_item.added（Codex 会丢弃全部文本）';
     return '';
   }
 
@@ -5572,6 +5575,209 @@ let upstreamPort = 0;
     }
     assert.deepStrictEqual(bad, [],
       '流式跨协议必须逐帧翻译成客户端的事件序列：\n  ' + bad.join('\n  '));
+  });
+
+  /* ----------------------------------------------------------------------------------
+   * Responses 客户端：输出项生命周期（2026-12-02 修复验证）
+   *
+   * 旧实现只发裸的 `response.output_text.delta`，从不发 `response.output_item.added`
+   * / `content_part.added` / `*.done` / `output_item.done`。Codex 的状态机要求
+   * "先 output_item.added 才有 active item"，否则直接丢弃该 delta 并报
+   *   `codex_core::util: OutputTextDelta without active item`
+   * —— 会话里连 assistant 消息都没有（用户实测）。
+   *
+   * 注意上面那条矩阵用例只校验 `event: response.completed`，所以这个 bug 曾经逃检；
+   * 这里把网关**自己发出**的 SSE 逐帧解析，按 Codex 的顺序约束严格校验。
+   * ---------------------------------------------------------------------------------- */
+
+  /** 把 SSE 文本切成 [{event, data}]（data 已 JSON.parse，解析失败为 null）。 */
+  function parseSseEvents(text) {
+    const out = [];
+    for (const block of String(text || '').split(/\r?\n\r?\n/)) {
+      if (!block.trim()) continue;
+      const em = block.match(/^event: (.+)$/m);
+      const dm = block.match(/^data: (.+)$/m);
+      if (!em) continue;
+      let data = null;
+      if (dm) { try { data = JSON.parse(dm[1]); } catch (_) { data = null; } }
+      out.push({ event: em[1].trim(), data });
+    }
+    return out;
+  }
+
+  /** 按 Codex 的顺序约束检查一条 Responses 流，返回问题描述数组（空 = 合规）。 */
+  function responsesLifecycleProblems(events) {
+    const bad = [];
+    if (!events.length) return ['没有任何 SSE 事件'];
+    if (events[0].event !== 'response.created') bad.push('首个事件是 ' + events[0].event + '，应为 response.created');
+
+    const items = new Map();       // output_index → {id, type, closed}
+    const usedIndex = new Set();
+    const partAdded = new Set();   // 已发过 part.added 的 item id
+    let activeId = null;           // 当前未收尾的 item
+    let activeIndex = null;
+    let textSeen = '';
+
+    for (const ev of events) {
+      const d = ev.data || {};
+      if (ev.event === 'response.output_item.added') {
+        if (activeId !== null) bad.push('在 item ' + activeId + ' 收尾前又开了新 item ' + (d.item && d.item.id));
+        if (!Number.isInteger(d.output_index) || d.output_index < 0) bad.push('output_index 必须是非负整数，实际 ' + d.output_index);
+        if (usedIndex.has(d.output_index)) bad.push('output_index ' + d.output_index + ' 重复使用');
+        usedIndex.add(d.output_index);
+        const it = { id: d.item.id, type: d.item.type, closed: false };
+        items.set(d.output_index, it);
+        activeId = it.id; activeIndex = d.output_index;
+      } else if (ev.event === 'response.content_part.added' || ev.event === 'response.reasoning_summary_part.added') {
+        partAdded.add(d.item_id);
+      } else if (ev.event === 'response.output_text.delta') {
+        const it = items.get(activeIndex);
+        if (activeId === null || !it || it.type !== 'message') bad.push('output_text.delta 之前没有打开的 message item（Codex 会直接丢弃该 delta）');
+        else if (d.item_id !== activeId) bad.push('delta 的 item_id=' + d.item_id + ' 与当前 item ' + activeId + ' 不一致');
+        else if (d.output_index !== activeIndex) bad.push('delta 的 output_index=' + d.output_index + ' 与 item 的 ' + activeIndex + ' 不一致');
+        else if (!partAdded.has(activeId)) bad.push('output_text.delta 之前没有 response.content_part.added');
+        if (d.content_index !== 0) bad.push('output_text.delta 缺 content_index=0');
+        textSeen += (d.delta || '');
+      } else if (ev.event === 'response.reasoning_summary_text.delta') {
+        const it = items.get(activeIndex);
+        if (activeId === null || !it || it.type !== 'reasoning') bad.push('reasoning_summary_text.delta 之前没有打开的 reasoning item');
+        else if (d.item_id !== activeId) bad.push('reasoning delta 的 item_id=' + d.item_id + ' 与当前 item ' + activeId + ' 不一致');
+        else if (!partAdded.has(activeId)) bad.push('reasoning delta 之前没有 response.reasoning_summary_part.added');
+        if (d.summary_index !== 0) bad.push('reasoning_summary_text.delta 缺 summary_index=0');
+      } else if (ev.event === 'response.function_call_arguments.delta') {
+        const it = items.get(activeIndex);
+        if (activeId === null || !it || it.type !== 'function_call') bad.push('function_call_arguments.delta 之前没有打开的 function_call item');
+        else if (d.item_id !== activeId) bad.push('args delta 的 item_id=' + d.item_id + ' 与 item ' + activeId + ' 不一致');
+        else if (d.output_index !== activeIndex) bad.push('args delta 的 output_index=' + d.output_index + ' 与 item 的 ' + activeIndex + ' 不一致');
+      } else if (ev.event === 'response.output_item.done') {
+        const it = items.get(d.output_index);
+        if (!it) bad.push('output_item.done 的 output_index ' + d.output_index + ' 从未 added');
+        else if (it.id !== (d.item && d.item.id)) bad.push('output_item.done 的 id=' + (d.item && d.item.id) + ' 与 added 的 ' + it.id + ' 不一致');
+        if (it) it.closed = true;
+        if (d.output_index === activeIndex) { activeId = null; activeIndex = null; }
+      } else if (ev.event === 'response.completed' || ev.event === 'response.failed') {
+        if (activeId !== null) bad.push(ev.event + ' 之前还有未收尾的 item ' + activeId);
+      }
+    }
+
+    for (const [, it] of items) if (!it.closed) bad.push('item ' + it.id + '（' + it.type + '）从未 output_item.done');
+
+    const last = events[events.length - 1].event;
+    if (last !== 'response.completed' && last !== 'response.failed') bad.push('最后一个事件是 ' + last + '，流没有正常收尾');
+
+    const done = events.filter((e) => e.event === 'response.completed').pop();
+    if (done) {
+      const out = (done.data && done.data.response && done.data.response.output) || [];
+      const textOut = out
+        .filter((i) => i.type === 'message')
+        .map((i) => (i.content || []).map((c) => c.text || '').join(''))
+        .join('');
+      if (textSeen && !textOut.includes(textSeen)) bad.push('completed.output 里没有流中已发出的文本（客户端会显示空回复）');
+    }
+    return bad;
+  }
+
+  /**
+   * 假 openai-chat 上游：同时给 reasoning_content + content（+ 可选工具调用），
+   * 用来验证「思考 → 正文 → 工具」三次切换的生命周期是否都完整。
+   * opts.truncate 时以 finish_reason=length 结束（验证截断语义）。
+   */
+  async function startRichChatUpstream(opts) {
+    const o = opts || {};
+    const srv = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        let b = null;
+        try { b = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch (_) { /* 忽略 */ }
+        const model = (b && b.model) || 'test-model';
+        if (!(b && b.stream)) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            id: 'rc1', object: 'chat.completion', model,
+            choices: [{ index: 0, message: { role: 'assistant', content: '你好' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 100, completion_tokens: 9 },
+          }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+        const chunk = (delta, finish) => 'data: ' + JSON.stringify({
+          id: 'rc1', object: 'chat.completion.chunk', model,
+          choices: [{ index: 0, delta: delta || {}, finish_reason: finish || null }],
+        }) + '\n\n';
+        let body = '';
+        body += chunk({ role: 'assistant', reasoning_content: '想' });
+        body += chunk({ reasoning_content: '一下' });
+        body += chunk({ content: '你' });
+        body += chunk({ content: '好' });
+        if (o.withTool) {
+          body += chunk({ tool_calls: [{ index: 0, id: 'call_a1', type: 'function', function: { name: 'read_file', arguments: '' } }] });
+          body += chunk({ tool_calls: [{ index: 0, function: { arguments: '{"path":' } }] });
+          body += chunk({ tool_calls: [{ index: 0, function: { arguments: '"a.txt"}' } }] });
+        }
+        const finish = o.withTool ? 'tool_calls' : (o.truncate ? 'length' : 'stop');
+        body += 'data: ' + JSON.stringify({
+          id: 'rc1', object: 'chat.completion.chunk', model,
+          choices: [{ index: 0, delta: {}, finish_reason: finish }],
+          usage: { prompt_tokens: 100, completion_tokens: 9, prompt_tokens_details: { cached_tokens: 80 } },
+        }) + '\n\n';
+        body += 'data: [DONE]\n\n';
+        res.end(body);
+      });
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    return { srv, port: srv.address().port };
+  }
+
+  t('Responses 客户端：必须发完整输出项生命周期（否则 Codex 丢光 assistant 文本）', async () => {
+    const up = await startRichChatUpstream({ withTool: true });
+    const p = providerOf('life', up, { priority: 1 });
+    p.protocol = 'openai-chat';
+    const gw = await startGatewayWith([p], 'resp-life');
+    try {
+      assert.ok(gw.ready, '实例应就绪');
+      const r = await call({ port: gw.port, p: '/v1/responses', body: { model: 'test-model', stream: true, input: 'hi' }, ac: null });
+      assert.strictEqual(r.status, 200, '应 200：' + String(r.text).slice(0, 200));
+      const events = parseSseEvents(r.text);
+      const bad = responsesLifecycleProblems(events);
+      assert.deepStrictEqual(bad, [], 'Responses 流不符合 Codex 的生命周期约束：\n  ' + bad.join('\n  '));
+
+      const names = events.map((e) => e.event);
+      assert.ok(names.includes('response.content_part.added'), '必须发 response.content_part.added');
+      assert.ok(names.includes('response.reasoning_summary_part.added'), '必须发 response.reasoning_summary_part.added');
+      assert.ok(names.includes('response.output_item.done'), '必须发 response.output_item.done');
+      assert.ok(names.includes('response.function_call_arguments.done'), '工具参数必须收尾');
+
+      const done = events.filter((e) => e.event === 'response.completed').pop();
+      assert.ok(done && done.data && done.data.response, '必须有 response.completed');
+      assert.strictEqual(done.data.response.usage.input_tokens_details.cached_tokens, 80,
+        '缓存命中必须出现在 input_tokens_details.cached_tokens（旧实现恒丢，Codex 看到 0 命中）');
+      assert.deepStrictEqual(
+        done.data.response.output.map((i) => i.type).sort(),
+        ['function_call', 'message', 'reasoning'],
+        'completed.output 必须把流里的三种 item 都回填',
+      );
+    } finally { killGw(gw); closeUp(up); }
+  });
+
+  t('Responses 客户端：上游 max_tokens 截断必须报 incomplete（不能谎报 completed）', async () => {
+    const up = await startRichChatUpstream({ truncate: true });
+    const p = providerOf('trunc', up, { priority: 1 });
+    p.protocol = 'openai-chat';
+    const gw = await startGatewayWith([p], 'resp-trunc');
+    try {
+      assert.ok(gw.ready, '实例应就绪');
+      const r = await call({ port: gw.port, p: '/v1/responses', body: { model: 'test-model', stream: true, input: 'hi' }, ac: null });
+      assert.strictEqual(r.status, 200, '应 200：' + String(r.text).slice(0, 200));
+      const events = parseSseEvents(r.text);
+      const bad = responsesLifecycleProblems(events);
+      assert.deepStrictEqual(bad, [], '截断流的生命周期也必须合规：\n  ' + bad.join('\n  '));
+
+      const done = events.filter((e) => e.event === 'response.completed').pop();
+      assert.ok(done, '截断也必须发 response.completed（发 response.incomplete 会被 Codex 当可重试错误整轮重采样）');
+      assert.strictEqual(done.data.response.status, 'incomplete', '截断时 status 必须是 incomplete，不能谎报 completed');
+      assert.deepStrictEqual(done.data.response.incomplete_details, { reason: 'max_output_tokens' });
+    } finally { killGw(gw); closeUp(up); }
   });
 
   t('协议矩阵：逐模型 api 覆盖供应商 protocol（同一家混三种协议）', async () => {

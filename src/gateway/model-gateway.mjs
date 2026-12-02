@@ -364,10 +364,19 @@ const INLINE_429_RETRY_MAX_WAIT_MS = (() => {
  *   · 代价只是少数刚好卡线的请求会漏跳（照旧发一次、吃 400 再 failover，
  *     行为不比改动前差，只是没省下那约 3.3 秒）。
  */
-const JSON_NODE_LIMIT_DEFAULT = (() => {
-  const n = Number(process.env.DSH_GW_JSON_NODE_LIMIT);
-  return Number.isFinite(n) && n > 0 ? n : 32768;
-})();
+// ⚠ 2026-11 审计 s01：这是**标定基准**，不是"默认上限"，而且**不可覆盖**。
+//
+// 它只在一处被用到：providerJsonNodeBudget 里把"上游声明的 jsonNodeLimit"换算成判定线的
+// 比例分母（声明 32768 = 用实测线本身）。所以它一变，**所有家的判定线就一起整体错位**：
+//   · 设成 65536 → 声明 32768 的家判定线 = floor(46452 × 32768 / 65536) = 23226，
+//     低于实测仍通过的 46152 → 23227–46152 这批本来能成功的请求会被整家跳过，直接违反
+//     上面写死的"一切实测通过口径永不误跳"；
+//   · 设成 16384 → 判定线 92904，永不跳过，这个特性对生产彻底失效。
+// 旧实现把它读成 env（DSH_GW_JSON_NODE_LIMIT），名字听起来像"放宽上限"，实际是在挪标尺，
+// 且没有任何用例设过它（测试都显式写 jsonNodeLimit: 32768），所以错了也没人发现。
+// 要整体放宽请改各家的 jsonNodeLimit（按家、按比例，语义明确）；真要全局开关，
+// 应该另立一个语义清楚的倍率并在使用处夹取，而不是复用这个基准。
+const JSON_NODE_LIMIT_DEFAULT = 32768;
 
 /**
  * ── 实测边界表：**请求体形状不同，边界就不同** ────────────────────────────────
@@ -603,9 +612,14 @@ function isTransientNetError(e) {
  */
 const PROXY_PROBE_MS = envMs('DSH_GW_PROXY_PROBE_MS', 2500);
 const PROXY_RESTORE_PROBE_MS = envMs('DSH_GW_PROXY_RESTORE_PROBE_MS', 60_000);
+/** 2026-11 审计 s05-④：「走代理时失败、但直连可达」的 host 多久才给代理**一次**重试机会。 */
+const PROXY_RESTORE_RETRY_BASE_MS = envMs('DSH_GW_PROXY_RESTORE_RETRY_MS', 30 * 60_000);
+const PROXY_RESTORE_RETRY_MAX_MS = 2 * 60 * 60_000;
 /** 启动时注入的 NO_PROXY 原值。运行期直连清单在它之上**追加**（每次重写都由它重建，幂等）。 */
 const BASE_NO_PROXY = String(process.env.NO_PROXY || process.env.no_proxy || '');
-const runtimeDirectHosts = new Map();   // host -> { at, reason }
+const runtimeDirectHosts = new Map();   // host -> { at, reason, port, retryAt, retryMs }
+/** host -> 下次重试的退避时长（跨"交还代理→又判失败"保留，才能真的翻倍；见 maybeRestoreProxy）。 */
+const runtimeDirectBackoff = new Map();
 let runtimeDirectProbedAt = 0;
 
 /**
@@ -769,20 +783,86 @@ function rotateLogIfNeeded() {
   }
 }
 
+/**
+ * 日志写入路径是否已经修过（`ensureLogDir` 成功 / 尝试过）。
+ * s02-④：见下面 log() 的一次性 stderr 提示。
+ */
+let logDirReady = false;
+let logWriteFailed = false;
+
+/**
+ * 确保 LOG_PATH 的**目录**存在（2026-11 审计 s02-④）。
+ *
+ * 旧实现全文没有 mkdir：独立运行时 LOG_PATH 是 `<APP_DIR>/logs/gateway.log`，
+ * 而 `logs/` 目录**从来没人创建** → 每条日志的 appendFileSync 都是 ENOENT，
+ * 被 log() 的 `catch { /* ignore *\/ }` 静默吞掉。于是"网关一条日志都没有"，
+ * 用户排查时最先做的事（看日志）永远拿不到任何信息，也没有任何地方提示原因。
+ *
+ * ⚠ 只做一次（失败也记一笔，不重试）：LOG_PATH 在 main 里可能被 `--log` 改掉，
+ *   所以调用点必须放在 LOG_PATH **最终确定之后**（见 main），不能只在模块顶部调。
+ * @returns {boolean} 目录是否可用
+ */
+function ensureLogDir() {
+  if (logDirReady) return true;
+  logDirReady = true;   // 只尝试一次：目录不可写时不该每条日志都打一次 syscall
+  try {
+    fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
+    return true;
+  } catch (e) {
+    try {
+      process.stderr.write(`[gateway] 无法创建日志目录 ${path.dirname(LOG_PATH)}：${e && e.message ? e.message : e}`
+        + ' → 本进程的日志不会落盘（网关仍可正常工作）。\n');
+    } catch (_) { /* stderr 也没有就算了 */ }
+    return false;
+  }
+}
+
 function log(msg) {
   const line = `[${localStamp()}] ${String(msg).replace(/[\r\n\u2028\u2029]+/g, '\\n')}`;
   try {
+    ensureLogDir();
     rotateLogIfNeeded();
     fs.appendFileSync(LOG_PATH, line + '\n');
-  } catch { /* ignore */ }
+  } catch (e) {
+    // s02-④：**第一次**写不进去必须说出来（一次），不能整片静默。
+    // 259 个调用点，不能每次都写 —— 那会用 stderr 把宿主日志刷爆。
+    if (!logWriteFailed) {
+      logWriteFailed = true;
+      try {
+        process.stderr.write(`[gateway] 日志写入失败（${LOG_PATH}）：${e && e.message ? e.message : e}`
+          + ' → 后续日志将只尝试、不再重复提示。\n');
+      } catch (_) { /* ignore */ }
+    }
+  }
   if (process.env.DSH_GATEWAY_VERBOSE === '1') process.stdout.write(line + '\n');
 }
 
 /* ---------------- config ---------------- */
 // 顶层 argv 工具：--config / --log 等（服务启动与 write-dsh 共用）
+/**
+ * `--flag` 是否出现在 argv 里（不管有没有值）。
+ * 与 argvGet 配合用来区分"没传这个开关"和"传了但没给值"—— 后者必须报错退出，
+ * 不能静默带着默认路径继续跑（2026-11 审计 s02-⑤）。
+ */
+function argvHas(flag) {
+  return process.argv.includes(flag);
+}
+
+/**
+ * 取 `--flag` 后面的值。
+ *
+ * ⚠ 2026-11 审计 s02-⑤：**必须校验下一个 token 看起来像值**。旧实现只判
+ * `i + 1 < length`，于是 `model-gateway.mjs --log`（漏写路径）会把**下一个开关**当路径，
+ * 或干脆返回 undefined 让调用方静默回落到默认值 —— 用户以为"我已指定日志写到某处"，
+ * 实际在写别处；`--config --port 3091` 更会把 `--port` 当配置路径，然后报一句
+ * "配置无法加载"，把"参数写错了"讲成"配置文件坏了"。以 `-` 开头的一律不认作值。
+ */
 function argvGet(flag) {
   const i = process.argv.indexOf(flag);
-  return i >= 0 && i + 1 < process.argv.length ? process.argv[i + 1] : undefined;
+  if (i < 0) return undefined;
+  const v = process.argv[i + 1];
+  if (v === undefined || v === '' || v.startsWith('-')) return undefined;
+  return v;
 }
 
 function defaultConfig() {
@@ -804,11 +884,35 @@ function defaultConfig() {
 
 function loadConfig() {
   if (!fs.existsSync(CONFIG_PATH)) {
-    fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(defaultConfig(), null, 2), 'utf8');
+    // ⚠ 2026-11 审计 s02-①：这一段**必须在自己的 try 里**。
+    //
+    // 旧实现在 try 之外（下面的 try 从 JSON.parse 才开始），而调用点 main 也没 try →
+    // `--config <已存在文件>\gateway.config.json` 这种（父路径是个文件）会让 mkdirSync 抛
+    // ENOTDIR，异常冒泡到模块级的 uncaughtException 处理器 —— 那个处理器只 log、不设退出码、
+    // 不 exit，而此后事件循环里没有任何句柄 → Node 以 **exit 0 自然退出**，
+    // stdout/stderr 一个字节都没有。这正是 M13 修掉的"闪退查不出根因"的第二条入口。
+    //
+    // ⚠ 也不能"复用下面那个 try"：那里的 catch 会把写入失败说成 invalid config，
+    //   而文件其实根本还没写出来，提示会指向完全错误的方向。
+    try {
+      fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
+      fs.writeFileSync(CONFIG_PATH, JSON.stringify(defaultConfig(), null, 2), 'utf8');
+    } catch (e) {
+      // 必须走 stderr：log() 自己也可能静默（见 s02-④），而这里恰恰是最需要被看到的一条。
+      const detail = `${e && e.code ? e.code + ' ' : ''}${e && e.message ? e.message : e}`;
+      try {
+        console.error(`[gateway] 无法创建配置模板 ${CONFIG_PATH}：${detail}`);
+      } catch (_) { /* stderr 也不可用就只剩退出码 */ }
+      try { log(`config template write FAILED at ${CONFIG_PATH}: ${detail}`); } catch (_) { /* 忽略 */ }
+      // 可区分的失败标记：由 main 用专门文案 + 非 0 退出码上报（不能与"解析失败"共用出口）
+      return { __error: 'config-template-write-failed', detail };
+    }
     log(`config template created at ${CONFIG_PATH} — edit it, then restart the gateway`);
     console.log(`[gateway] config template created: ${CONFIG_PATH}`);
-    return null; // caller exits: nothing to serve until configured
+    // 2026-11 审计 s02-③：**必须与"解析/校验失败"区分开**。
+    // 旧实现这里与下面 catch 共用 `return null`，于是"首次运行、模板刚写好"被 main 报成
+    // "配置无法加载（…）→ 进程退出码 2"：stdout 说创建成功、stderr 说配置坏了，自相矛盾。
+    return { __created: true };
   }
   try {
     const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
@@ -1015,19 +1119,38 @@ function deriveSessionKey(body, req) {
     : null;
   if (typeof hdr === 'string' && hdr.trim()) return { key: 'h:' + sha16(hdr.trim()), prefixTokens: Infinity };
   // 兜底：稳定前缀（system + 首条用户消息）。两者都取不到就没得派生。
-  const sys = typeof body.system === 'string' ? body.system
+  //
+  // ⚠ 2026-11 审计 s03-②：**chat 协议的 system 在 `messages[]` 里，不在顶层 `body.system`**。
+  // 旧实现只读顶层 `body.system`，于是 OpenAI/chat 形态的长会话（system 提示几千 token、
+  // 全放在 messages[0]）算出 prefixTokens ≈ 首条用户消息那几十个 token → 永远够不到
+  // SESSION_AFFINITY_MIN_TOKENS（512）→ **兜底键根本不生效**，会话亲和只剩"客户端显式给 id"那一档；
+  // 而 Claude Code / OpenCode 都不会给。表现为"亲和基本没起作用"，日志里也看不出来。
+  // 现在把首条 user **之前**的 system/developer 消息一并累加（Responses 的 `instructions` 同理）。
+  // 只累加**首条 user 之前**的部分：那才是稳定前缀，之后再出现的 system 属于追加内容。
+  let sys = typeof body.system === 'string' ? body.system
     : (Array.isArray(body.system)
       ? body.system.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('')
       : '');
+  // Responses 协议的"系统提示"走顶层 instructions（与 chat 的 system 等价）。
+  if (typeof body.instructions === 'string' && body.instructions) {
+    sys = sys ? sys + '\u0000' + body.instructions : body.instructions;
+  }
+  const textOf = (c) => (typeof c === 'string' ? c
+    : (Array.isArray(c)
+      ? c.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('')
+      : ''));
   let firstUser = '';
   const msgs = Array.isArray(body.messages) ? body.messages : (Array.isArray(body.input) ? body.input : []);
   for (const m of msgs) {
     if (!m || typeof m !== 'object') continue;
+    // 首条 user 之前的 system/developer 计入稳定前缀（见上方 s03-② 的说明）
+    if (m.role === 'system' || m.role === 'developer') {
+      const t = textOf(m.content);
+      if (t) sys = sys ? sys + '\u0000' + t : t;
+      continue;
+    }
     if (m.role !== 'user' && m.role !== 'human') continue;
-    firstUser = typeof m.content === 'string' ? m.content
-      : (Array.isArray(m.content)
-        ? m.content.map((b) => (b && typeof b.text === 'string' ? b.text : '')).join('')
-        : '');
+    firstUser = textOf(m.content);
     break;
   }
   if (!sys && !firstUser) return null;
@@ -1542,7 +1665,15 @@ function slotRecordSuccess(b) {
  * （实测 ratetrap 用例：429 走了 4 次，模型级闸一次没开）。
  */
 function slotRelease(b) {
-  if (!b) return;
+  // ⚠ 2026-11 审计 s04-②：**只交还探测名额，绝不"顺手把闸关掉"**。
+  //
+  // 旧实现无条件 `b.state = 'closed'; b.openUntil = 0;`。而 breakerReleaseSlot 的注释说得很清楚：
+  // 这类调用点是"这次失败不算该家的账"，也就是**这一发请求**不构成证据 ——
+  // 它既不能证明该家已恢复（本来就没让 lastOkAt 动），更不能把**整个冷却期提前取消**：
+  // 一个正在 open 冷却中的家，只要撞上一次"不算账"的早退分支（模型没提供 / 账户级 429 /
+  // 上游把故障包成 4xx …）就会被当场放行，紧接着的候选就会去打一个刚被判定为坏的上游 ——
+  // 那正是熔断要防的事。`closed` 的条目同样不该在此被"复位"（它本来就没有名额可交还）。
+  if (!b || b.state !== 'half-open') return;
   b.state = 'closed';
   b.openUntil = 0;
   b.probeAt = 0;
@@ -1716,7 +1847,13 @@ function modelBreakerRecordFail(providerId, model, key, httpStatus, serverRetryM
         ? `**配置类**：改好配置后最多等 ${fmtMs(CONFIG_CLASS_COOLDOWN_MS)} 即可重试，不用重启网关。`
         : `规则：${MODEL_BREAKER_THRESHOLD} 次 → 上限 ${fmtMs(MODEL_BREAKER_COOLDOWN_MS)}。`)
       + `该家其它模型不受影响）`);
-    noteModelCooled(providerId, model);   // 护栏：多模型相继冷却 → 升级为整家
+    // 护栏：多模型相继冷却 → 升级为整家。
+    // ⚠ 2026-11 审计 s04-③：**配置类失败不计入**。护栏的语义是"这家整体坏了"，
+    //   而配置类（该模型不支持这条线协议 / 字段填错）是**每个模型各自**的属性，
+    //   3 个模型都写错同一个字段时，护栏会把"改 3 处配置"误判成"这家的网络/上游整体故障"，
+    //   于是**整家**按故障阶梯冷却（90s 起、越修越久），把同家其它本来正常的模型一起停掉 ——
+    //   而这正是本次改造要消除的连坐，只是换了个入口。
+    if (!configClass) noteModelCooled(providerId, model);
   }
   modelBreaker.set(key, b);
   // 硬上界收口（2026-10-25 审计）：只在**写表**的这条路径上做，读路径（slotIsOpen 等）
@@ -1761,20 +1898,45 @@ function noteModelCooled(providerId, model) {
  *   不传时行为与旧版完全一致（403 仍按整家处理），保证既有调用点语义不变。
  */
 function breakerRecordFail(providerId, httpStatus, serverRetryMs, timedOutByUs, model, detail, opts) {
+  // 2026-11 审计 s04-①：**只结算命中的那一级，另一级的半开探测名额就没人交还了**。
+  //
+  // breakerAcquire 会**两级都占**（供应商级 + 模型级各一个单飞名额）。而下面每条 return
+  // 只让"被判定的那一级"走完 open 的转移，另一级停在 half-open：`probeAt` 不再更新、
+  // `openUntil` 也不再更新 → slotIsOpen 对 half-open 返回 `!probeSlotStale`，
+  // 于是**整家所有模型**在他家根本没事的情况下被跳过，直到 BREAKER_STALE_MS（180 秒）兜底回收；
+  // 期间 503 文案还按 breakerCooldownSecs 报"~90s"，用户看到的与实际完全不符。
+  // 所以每条 return 前都把**另一级**的探测名额交还（slotRelease 只清状态、不动 fails）。
+  const releaseOtherLevel = (skipModel) => {
+    if (skipModel) {
+      const b = breaker.get(providerId);
+      if (b && b.state === 'half-open') slotRelease(b);
+      return;
+    }
+    const k = modelBreakerKey(providerId, model);
+    if (!k) return;
+    const mb = modelBreaker.get(k);
+    if (mb && mb.state === 'half-open') slotRelease(mb);
+  };
   if (isProviderWideFailure(httpStatus, timedOutByUs)) {
     // 例外：403 但属于"该模型被下架/退役" → 降级为**模型级**冷却，不连坐整家。
     if (httpStatus === 403 && model && isModelRetired403(detail)) {
       const key = modelBreakerKey(providerId, model);
       if (key) {
         modelBreakerRecordFail(providerId, model, key, httpStatus, serverRetryMs, timedOutByUs, opts);
+        releaseOtherLevel(true);    // 模型级接过了这次失败 → 交还供应商级的探测名额
         return;
       }
     }
     providerBreakerRecordFail(providerId, httpStatus, serverRetryMs, timedOutByUs);
+    releaseOtherLevel(false);       // 供应商级接过了 → 交还模型级的名额
     return;
   }
   const key = modelBreakerKey(providerId, model);
-  if (key) { modelBreakerRecordFail(providerId, model, key, httpStatus, serverRetryMs, timedOutByUs, opts); return; }
+  if (key) {
+    modelBreakerRecordFail(providerId, model, key, httpStatus, serverRetryMs, timedOutByUs, opts);
+    releaseOtherLevel(true);        // 模型级接过了 → 交还供应商级的名额
+    return;
+  }
   // 拿到了"模型级失败"却没有模型信息 → 不能凭空放过，退回供应商级（宁可比规则更保守）
   providerBreakerRecordFail(providerId, httpStatus, serverRetryMs, timedOutByUs);
 }
@@ -1939,7 +2101,13 @@ async function switchHostToDirect(provider) {
     return false;
   }
   const proxyOk = await proxyReachable();
-  runtimeDirectHosts.set(up.host, { at: Date.now(), reason: proxyOk ? 'proxy-path-failed' : 'proxy-unreachable' });
+  // 记下端口：maybeRestoreProxy 回切失败后要重探直连可达性（见下方 s05-④ 的说明）。
+  // 退避时长从 runtimeDirectBackoff 取上一次的值（回切失败后翻倍，见 maybeRestoreProxy）。
+  const retryMs = Number(runtimeDirectBackoff.get(up.host)) || 0;
+  runtimeDirectHosts.set(up.host, {
+    at: Date.now(), port: up.port, retryMs, retryAt: retryMs ? Date.now() + retryMs : 0,
+    reason: proxyOk ? 'proxy-path-failed' : 'proxy-unreachable',
+  });
   syncRuntimeNoProxy();
   log(`[proxy] ${provider.id}：${proxyOk ? '代理路径失败' : '代理不可达（TCP 连不上）'}但**直连可达**`
     + ` → 已把 ${up.host} 切成直连（规则 1）。本进程运行期直连 ${runtimeDirectHosts.size} 个 host，`
@@ -1999,21 +2167,43 @@ function normalizeOutlets(raw) {
  *   初版漏了这条，导致"没配 outlets 的用户"一启动就丢了 `HTTPS_PROXY`
  *   （既有测试 `/health 应暴露代理地址` 当场就红了）。
  *
- * @returns {{count:number, active:string, envProxy:boolean, managed:boolean}}
+ * ⚠ 2026-11 审计 s05-②：**只有 `proxy.outlets` 才算"本网关托管出口"**。
+ *   旧实现把配置里的单个 `proxy.url` 也当成托管出口列表（`list = [url]`），于是
+ *   `managed = list.length > 0` 恒为真 → `syncOutletEnv()` 必然执行 → 用配置里的那份 url
+ *   覆盖宿主动态注入的 `HTTPS_PROXY`。真实后果不是"路由变了"（Node 的 EnvHttpProxyAgent
+ *   在构造时就把 ProxyAgent 绑定了，运行期改 env 不改路由），而是**网关自己看到的与真实走的不一致**：
+ *   `proxyStatus()` / 日志 / `/health` 显示的是那份死值，`proxyReachable()` 永远探错端口 ——
+ *   排查时会被指向完全错误的方向。
+ *   所以：`outlets` 空 → 完全不碰 env（`managed=false`），出口/代理状态对外一律读宿主注入的值。
+ *
+ * @returns {{count:number, active:string, activeRaw:string, envProxy:boolean, managed:boolean}}
  */
 function initOutlets(proxyCfg, envProxyOn) {
   const explicit = normalizeOutlets(proxyCfg && proxyCfg.outlets);
-  const list = explicit.length
-    ? explicit.slice()
-    : (proxyCfg && proxyCfg.url ? [String(proxyCfg.url)] : []);
+  // 没有 outlets 时 outletList 就是**空**的：出口是宿主的，网关不参与调度。
+  // 旧实现退化成 `[proxy.url]`，于是 rotateOutlet 会把"宿主注入的代理"当成第 0 个出口
+  // 去改写 env —— 而 env 里的值本来已经是同一个，等于每次失败都往日志里写一条无效轮换。
+  outletList = explicit.slice();
   const cd = Number(proxyCfg && proxyCfg.rotateCooldownMs);
   outletCooldownMs = (Number.isFinite(cd) && cd > 0) ? cd : DEFAULT_OUTLET_COOLDOWN_MS;
-  outletList = list;
   outletCursor = 0;
   outletCooldown.clear();
-  const managed = list.length > 0;
+  // 只有显式配了 outlets 才由本网关托管出口（见上方 s05-② 的说明）
+  const managed = explicit.length > 0;
   if (managed) syncOutletEnv();
-  return { count: outletList.length, active: activeOutletUrl(), envProxy: !!envProxyOn, managed };
+  // ⚠ 2026-11 审计 s05-①：`active` 会被**启动日志**直接打出来（startServer 的 listen 回调），
+  //   而 log() 只转义换行、不做脱敏 —— 带 userinfo 的出口 URL 会以明文口令进 gateway.log。
+  //   所以这里就地脱敏，并另给 `activeRaw` 供内部调度/比较使用（约定：只有内部代码读 activeRaw）。
+  //   没配 outlets 时 `active` 报的是**宿主注入的代理**（已脱敏），否则 /health 会显示一个
+  //   与真实网络路径无关的"直连"，排查时会把代理问题看成上游问题。
+  const u = activeOutletUrl();
+  return {
+    count: outletList.length,
+    active: u ? maskOutletUrl(u) : maskOutletUrl(proxyStatus().url || ''),
+    activeRaw: u,
+    envProxy: !!envProxyOn,
+    managed,
+  };
 }
 
 /** 当前生效的出口 URL（空串 = 直连）。 */
@@ -2045,6 +2235,20 @@ function syncOutletEnv() {
  */
 function rotateOutlet(provider, reason) {
   if (outletList.length < 2) return false;   // 单出口无可轮换
+  // 2026-11 审计 s05-③：**本来就走直连**的上游不该触发轮换。
+  //
+  // 轮换改的是 process.env 里的出口代理，只对"经代理出去"的请求有意义。
+  // 而 hostInNoProxy / switchHostToDirect 都保证过：命中 NO_PROXY 的 host 是直连的，
+  // 它失败与出口无关（换哪个出口都一样），此时轮换只会白白把一个健康的出口打进冷却，
+  // 并让日志把"这家坏了"讲成"出口坏了"。判据与 switchHostToDirect 保持一致（同用 hostInNoProxy）。
+  const st = proxyStatus();
+  let upHost = '';
+  try { upHost = new URL(upstreamBase(provider && provider.baseURL)).hostname; } catch (_) { upHost = ''; }
+  if (upHost && st.url && hostInNoProxy(upHost, st.noProxy)) {
+    log(`[egress] ${provider && provider.id ? provider.id + ' ' : ''}失败（${String(reason || '').slice(0, 60)}）`
+      + `：${upHost} 本来就走直连（NO_PROXY）→ 与出口无关，不轮换`);
+    return false;
+  }
   const now = Date.now();
   const failed = outletList[outletCursor];
   if (failed) outletCooldown.set(failed, now + outletCooldownMs);
@@ -2083,6 +2287,12 @@ function rotateOutlet(provider, reason) {
  *
  * 日志侧同样需要：rotateOutlet 的 `[egress] … 轮换：…` 行也会把带口令的 URL 写进
  * gateway.log，而 flash 会把日志给人看 / 贴出来排障。
+ *
+ * ⚠ 2026-11 审计 s05-⑤：**漏了 scheme 的写法完全没被脱敏**。
+ *   `new URL('user:pw@127.0.0.1:7890')` 不抛异常 —— 它把 `user:` 当成了 scheme，
+ *   username/password 都是空 → 直接 `return s` 原文返回。而 `proxy.outlets` 里写
+ *   `user:pw@host:port` 是很自然的写法（浏览器/curl 都接受），一经 /health 或日志外露就是明文口令。
+ *   所以这里补一条兜底：**只要串里有 `@` 而解析出来的 userinfo 为空，就按正则抹掉 @ 之前的部分**。
  */
 function maskOutletUrl(u) {
   const s = String(u || '');
@@ -2094,10 +2304,14 @@ function maskOutletUrl(u) {
       parsed.password = '';
       return parsed.toString().replace(/\/$/, '');
     }
+    // 见上方 s05-⑤：`user:pw@host:port`（无 scheme）会被解析成"scheme=user:"，userinfo 为空。
+    // 这里不能靠 URL 解析，只能用正则兜底。
+    if (s.includes('@')) return s.replace(/^([a-z][a-z0-9+.-]*:\/\/)?[^@/]*@/i, '$1***@');
     return s;
   } catch {
     // 解析不了就退化成"只保留 scheme://host 之后的部分"，宁可少显示也不要漏口令
-    return s.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/i, '$1***@');
+    // ⚠ 正则里 scheme 段必须是**可选**（同上）：旧写法要求 `scheme://` 存在，裸 `user:pw@host` 漏网。
+    return s.replace(/^([a-z][a-z0-9+.-]*:\/\/)?[^@/]*@/i, '$1***@');
   }
 }
 
@@ -2107,7 +2321,10 @@ function outletStatus() {
   return {
     count: outletList.length,
     // ⚠ 对外只给脱敏后的 URL（见 maskOutletUrl）。调度仍用 outletList 原始值。
-    active: activeOutletUrl() ? maskOutletUrl(activeOutletUrl()) : null,
+    // 没配 outlets 时退回宿主注入的代理（同样脱敏），否则 /health 会谎报"直连"。
+    active: activeOutletUrl()
+      ? maskOutletUrl(activeOutletUrl())
+      : (proxyStatus().url ? maskOutletUrl(proxyStatus().url) : null),
     cooling: outletList
       .filter((u) => (outletCooldown.get(u) || 0) > now)
       .map((u) => ({ url: maskOutletUrl(u), remainMs: (outletCooldown.get(u) || 0) - now })),
@@ -2134,11 +2351,51 @@ async function maybeRestoreProxy() {
   if (!runtimeDirectHosts.size) return;
   if (Date.now() < runtimeDirectProbedAt) return;
   runtimeDirectProbedAt = Date.now() + PROXY_RESTORE_PROBE_MS;
-  if (!(await proxyReachable())) return;
-  const n = runtimeDirectHosts.size;
-  runtimeDirectHosts.clear();
+  const now = Date.now();
+  const proxyOk = await proxyReachable();
+  // 2026-11 审计 s05-④：**按切换原因分开处理**（旧实现只看"代理端口现在通不通"，
+  // 60 秒后就把所有 host 一次性清回代理）。
+  //
+  //   · 'proxy-unreachable'：当时代理端口**连不上**，所以现在连得上就真的是"代理恢复了"→ 立刻回切。
+  //   · 'proxy-path-failed'：代理端口**一直通**，坏的只是"到该上游这条链路"（节点故障/被墙）。
+  //     这种恢复**没有任何低成本信号**：proxyReachable() 对它永远为真，旧实现于是每 60 秒把
+  //     host 放回代理 → 请求再失败一次 → 又被切回直连，用户在日志里只会看到成功/失败交替出现。
+  //     改成每个 host 独立长退避：首次 30 分钟才给代理**一次**重试机会，回切后仍失败则翻倍（上限 2h）。
+  const restored = [];
+  const reverted = [];
+  for (const [host, e] of [...runtimeDirectHosts.entries()]) {
+    if (e && e.reason === 'proxy-path-failed') {
+      if (now < (e.retryAt || 0)) continue;   // 还没到这一次重试机会
+      reverted.push(host);
+      continue;
+    }
+    // proxy-unreachable：端口恢复了才算真的恢复
+    if (proxyOk) restored.push(host);
+  }
+  let directLost = 0;
+  for (const host of restored) runtimeDirectHosts.delete(host);
+  // 这一次重试**还没有结果**：先把 host 从 NO_PROXY 里放出去（下一次它就会走代理）。
+  // 若那次仍然失败，switchHostToDirect 会重新把它切回直连；届时它带着翻倍后的 retryAt，
+  // 要等更久才会再拿到一次机会 —— 这就是"回切失败退避翻倍"的落地方式。
+  for (const host of reverted) {
+    const e = runtimeDirectHosts.get(host) || {};
+    const prev = Number(e.retryMs) || 0;
+    const next = Math.min(prev ? prev * 2 : PROXY_RESTORE_RETRY_BASE_MS, PROXY_RESTORE_RETRY_MAX_MS);
+    runtimeDirectBackoff.set(host, next);
+    runtimeDirectHosts.delete(host);
+    // 顺手看一眼直连还在不在（只用于日志：不在了说明这家可能已经彻底断掉）
+    if (!(await tcpReachable(host, Number(e.port) || 443, UPSTREAM_PREFLIGHT_MS))) directLost += 1;
+  }
+  if (!restored.length && !reverted.length) return;
   syncRuntimeNoProxy();
-  log(`[proxy] 代理已恢复 → ${n} 个 host 切回代理（规则 1 的自动恢复；NO_PROXY 已还原为注入值）`);
+  if (restored.length) {
+    log(`[proxy] 代理已恢复 → ${restored.length} 个 host 切回代理（规则 1 的自动恢复；NO_PROXY 已还原为注入值）`);
+  }
+  if (reverted.length) {
+    log(`[proxy] ${reverted.length} 个 host 是"代理通、但到该上游的链路坏"→ 给代理一次重试机会`
+      + `（失败则退避翻倍，上限 ${Math.round(PROXY_RESTORE_RETRY_MAX_MS / 60_000)} 分钟）`
+      + `${directLost ? `；其中 ${directLost} 个直连当时也不可达，可能就此失效` : ''}`);
+  }
 }
 
 /** 熔断冷却剩余秒数（客户端重试提示用）。 */
@@ -2148,7 +2405,17 @@ function breakerCooldownSecs(providers, model) {
   // 于是真正的信息（"全部候选都在熔断"）被 startServer 的兜底 catch 换成了不透明的
   // `500 gateway internal error`，用户看到的是一句和事实无关的报错。
   const list = (Array.isArray(providers) ? providers : []).filter((p) => p && p.id);
-  const remain = (b) => (b ? Math.max(0, b.openUntil - Date.now()) : 0);
+  // ⚠ 2026-11 审计 s05-⑥：half-open（探测**在途**）时 `openUntil` 还是上一轮冷却的旧值，
+  // 早已过期 → 算出 0 → 落到兜底 BREAKER_SHORT_MS → 503 告诉用户"~90s"，
+  // 而实际上该请求只要本次探测（最多 BREAKER_PROBE_TIMEOUT_MS = 10 秒）出结果就能重试。
+  // 所以半开态按"探测超时还剩多久"算，其余状态才看 openUntil。
+  const remain = (b) => {
+    if (!b) return 0;
+    if (b.state === 'half-open') {
+      return Math.max(0, (b.probeAt || 0) + BREAKER_PROBE_TIMEOUT_MS - Date.now());
+    }
+    return Math.max(0, b.openUntil - Date.now());
+  };
   const until = Math.max(0, ...list.map((p) => {
     // ⚠⚠ 2026-10-14 修正：必须**两级都看**。
     // 旧实现只看 `breaker`（供应商级）。而规则 2 的模型级冷却存在 `modelBreaker` 里，
@@ -2285,6 +2552,9 @@ let ACTIVE_ROOMY_LEARN = DEFAULT_ROOMY_LEARN;
  * 而不是"历史上做过多少"。要看历史去翻日志（`[loop]` / `[route] … 装不下的候选` 行）。
  */
 const guardStats = { loopGuard: 0, toolLoop: 0, roomy: 0 };
+
+/** 审计修复（s06）：previous_response_id 模式下"死循环无法判定"的提示，同一 response.id 只记一次（防刷屏）。 */
+const loopUndetectableLogged = new Set();
 
 function cfgBool(v, dflt) {
   if (v === undefined || v === null || v === '') return dflt;
@@ -2458,6 +2728,10 @@ function fnv1a(s) {
  * 把三种协议的对话尾部归一成"工具交换序列"：`[{ callsKey, resultsKey, hash }]`。
  * 归一的重要性：magpie 只用 gjson 取尾部、不解码整体；这里同样只处理尾部切片，
  * 因为 1.5MB 的轮次每轮解一遍会吃掉几十毫秒（magpie 修过这条）。
+ *
+ * ⚠ 已知限制（审计修复 s06）：`previous_response_id` 有状态模式下 body.input 只含本轮增量，
+ * 工具调用与结果并不在同一份 body 里 → 本函数返回 []，detectToolLoop 恒判不出死循环。
+ * 调用方（handleCompletion 的 tool_loop 段）会就此打一条一次性提示日志。
  */
 function toolExchanges(body, wire) {
   let list = null;
@@ -2759,8 +3033,13 @@ function maskSecrets(text) {
     .replace(/dsh-gateway-[A-Za-z0-9_\-]{8,}/g, (m) => `dsh-gateway-***${m.slice(-4)}`)
     .replace(/eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}/g, 'eyJ***.***.***')  // JWT
     // 关键词赋值形态（不限前缀）：apiKey/token/secret/password … = <长串>
-    .replace(/((?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)["']?\s*[:=]\s*["']?)([A-Za-z0-9._+/=\-]{12,})/gi, '$1***')
+    // 审计修复（s06）：`api[ _-]?key` 允许 `API key` 这种空格形态，并补 `credential`
+    .replace(/((?:api[ _-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd|credential)["']?\s*[:=]\s*["']?)([A-Za-z0-9._+/=\-]{12,})/gi, '$1***')
+    // 审计修复（s06）：`auth rejected for credential <token>` 这类**空格分隔、无 `:`/`=`** 的裸回显
+    .replace(/(\bcredential\s+)([A-Za-z0-9._+/=\-]{12,})/gi, '$1***')
     .replace(/((?:x-api-key|api-key|authorization)["':\s=]+)(Bearer\s+)?([^\s"',}]+)/gi, (m, p1, p2) => p1 + (p2 || '') + '***')
+    // 审计修复（s06）：URL 查询串里的 `?key=<token>`（只认 `?`/`&` 前缀，避免误伤普通 JSON 的 `"key": "…"`）
+    .replace(/([?&]key=)([A-Za-z0-9._~-]{12,})/gi, '$1***')
     // 裸 Bearer/Basic 兜底：上游回显鉴权头时未必带 "authorization" 关键词
     //（实测语境形如 `Authorization failed for key <token>`）
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._+/=\-]{12,}/gi, '$1 ***')
@@ -2772,9 +3051,10 @@ function maskSecrets(text) {
     // ⚠ 这条必须**保守**，否则会把正常内容糊掉。同时满足四个条件才打码：
     //   ① ≥28 字符  ② 同时含字母和数字  ③ 不含 `/` `.` `:`（排除路径/URL/域名/文件名）
     //   ④ 不是纯 hex（排除 sha256 / 长 id —— 它们常见且不是凭据）
+    // 审计修复（s06）：纯 hex 只豁免 40/64 位（sha1/sha256）；32 位 md5 型、48 位等同样可能是凭据
     .replace(/\b[A-Za-z0-9_\-]{28,}\b/g, (m) => {
       if (!/[A-Za-z]/.test(m) || !/[0-9]/.test(m)) return m;
-      if (/^[0-9a-f]+$/i.test(m)) return m;
+      if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(m)) return m;
       return m.slice(0, 4) + '***' + m.slice(-4) + '（已打码:' + m.length + '）';
     });
 }
@@ -2862,6 +3142,14 @@ async function doFetchCatalog(provider, clientUA, clientProfile, cfg) {
 function authorized(req, cfg) {
   const expect = typeof cfg.apiKey === 'string' ? cfg.apiKey.trim() : '';
   if (expect.length < 16) return false;
+  // 2026-11 审计 s02-②：**模板占位值不算已配置**。
+  //
+  // defaultConfig() 写出的 `dsh-gateway-change-me` 有 22 个字符，能通过上面那条长度检查；
+  // 而它是**公开的**（本文件就是分发的源码）—— 用户照模板原样启动时，本机任何进程都能用它
+  // 白用已充值的上游额度。这与 P1 修的那个"空 key 绕过"是同一类问题，只是占位值藏得更深。
+  // 只是伪造的一方本来就知道这个串，所以这里**必须**直接判伪（fail-closed），
+  // 而不是只打一条告警 —— 告警救不了已经跑起来的进程。
+  if (PLACEHOLDER_UPSTREAM_KEYS.has(expect.toLowerCase())) return false;
   const h = String(req.headers['authorization'] || '');
   let given = '';
   if (h.toLowerCase().startsWith('bearer ')) given = h.slice(7).trim();
@@ -3272,16 +3560,29 @@ function bodyHasImage(body) {
  */
 function imageBlockStats(body) {
   if (!body || typeof body !== 'object') return { total: 0, lastTurn: 0, history: 0 };
-  const countImg = (content) => (Array.isArray(content)
-    ? content.filter((b) => b && (b.type === 'image' || b.type === 'image_url' || b.type === 'input_image' || b.image_url != null)).length
-    : 0);
+  // 审计修复（s07）：图片也可能**嵌在工具结果里**（Anthropic `tool_result.content` /
+  // Responses `function_call_output.output`）。旧版只看顶层 content 块 → 这类请求计 0，
+  // 视觉候选过滤整段被跳过 → 图片被路由到非 vision 映射（上游 400 或静默丢图）。
+  const isImg = (b) => b && typeof b === 'object'
+    && (b.type === 'image' || b.type === 'image_url' || b.type === 'input_image' || b.image_url != null);
+  const countImg = (content) => {
+    if (!Array.isArray(content)) return 0;
+    let n = 0;
+    for (const b of content) {
+      if (!b || typeof b !== 'object') continue;
+      if (isImg(b)) { n++; continue; }
+      if (b.type === 'tool_result') { n += countImg(b.content); continue; }            // Anthropic：图片在工具结果里
+      if (b.type === 'function_call_output') { n += countImg(b.output); continue; }    // Responses：块在 output 里
+    }
+    return n;
+  };
   const list = Array.isArray(body.messages) ? body.messages : (Array.isArray(body.input) ? body.input : []);   // body.input = Responses API
   let total = 0;
   let lastTurn = 0;
   let lastUserSeen = false;
   for (let i = list.length - 1; i >= 0; i--) {
     const m = list[i] || {};
-    const n = countImg(m.content);
+    const n = countImg(m.content) + countImg(m.output);   // function_call_output 项没有 content，两者不重叠
     total += n;
     if (!lastUserSeen && String(m.role || '').toLowerCase() === 'user') { lastTurn = n; lastUserSeen = true; }
   }
@@ -3413,11 +3714,17 @@ function upstreamKeyMissing(key) {
 function providerHasCredential(provider) {
   if (!provider) return false;
   // ① 账户池：显式 accounts、apiKeys 多把、以及 workbuddy 的自动发现都会展开成条目
-  if (providerAccounts(provider).length) {
-    // workbuddy 的自动发现条目（id='auto'、无 key、无 authFile）不代表"有凭据"，
+  const accts = providerAccounts(provider);
+  if (accts.length) {
+    // workbuddy 的自动发现条目（无 key、无 authFile）不代表"有凭据"，
     // 但它**有可能**在本机登录着 —— 无法在不碰桌面 App 的前提下判定，故放行。
-    // 其余情况：只要账户池非空就算有来源（apiKey 为空的账户由上层按失败处理）。
-    return true;
+    // 其余情况必须**逐条**看凭据本身：只看"账户池非空"会让 `apiKeys: ['sk-xxxxxxxx']`
+    // 这类占位 Key（以及 authFile 指向不存在文件的条目）把模型列进 /v1/models，
+    // 而它选中后必然 401 → 60 分钟 'session' 冷却（审计 s08/3416）。
+    const isWorkBuddy = String(provider.auth || '').toLowerCase() === 'workbuddy';
+    return accts.some((a) => (isWorkBuddy && !a.authFile && !a.apiKey)
+      || !upstreamKeyMissing(a.apiKey)
+      || (a.authFile && fs.existsSync(a.authFile)));
   }
   // ② 顶层单 Key
   if (!upstreamKeyMissing(provider.apiKey)) return true;
@@ -3999,10 +4306,24 @@ function probeWorkBuddyAtRest() {
       + `（${Math.ceil((workbuddyAtRestCooldownUntil - Date.now()) / 1000)}s 内不再重试；`
       + '设 DSH_GATEWAY_WB_KEY_COOLDOWN_MS=0 可关闭冷却）'));
   }
+  let helperDir = '';   // 本次探测的私有临时目录（在下面的 finally 里删除）
   workbuddyAtRestProbe = (async () => {
-    const helperPath = path.join(os.tmpdir(), 'llm-gateway-wb-helper.js');
-    try { fs.writeFileSync(helperPath, WORKBUDDY_AT_REST_HELPER, 'utf8'); }
-    catch (e) { throw new Error('写 helper 脚本失败：' + (e && e.message)); }
+    // 助手脚本要落到**私有随机目录**，不能用 `os.tmpdir()/llm-gateway-wb-helper.js` 这种
+    // 固定可预测路径（审计 s08/4004）：路径可预测 + 从不删除，在 POSIX 多用户机器上被他人
+    // 预建同名目录/只读文件后（EISDIR/EACCES），每个需要解封凭据的请求都会失败，
+    // 而写失败又发生在设置冷却之前 —— 于是每个请求都重试再失败一次。
+    let helperPath = '';
+    try {
+      helperDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llm-gateway-wb-'));
+      helperPath = path.join(helperDir, 'helper.js');
+      fs.writeFileSync(helperPath, WORKBUDDY_AT_REST_HELPER, { mode: 0o700 });
+    } catch (e) {
+      const msg = '写 helper 脚本失败：' + (e && e.message);
+      // 写失败同样要记冷却与原因：否则失败路径什么都不留 → 每个请求都重跑一遍。
+      workbuddyAtRestLastError = msg;
+      workbuddyAtRestCooldownUntil = Date.now() + WORKBUDDY_AT_REST_FAIL_COOLDOWN_MS;
+      throw new Error(msg);
+    }
     const tried = [];
     for (const exe of workbuddyElectronCandidates()) {
       if (!exe || !fs.existsSync(exe)) { tried.push(exe + '(不存在)'); continue; }
@@ -4052,7 +4373,13 @@ function probeWorkBuddyAtRest() {
       log(`WorkBuddy 静态加密密钥探测失败，${Math.round(WORKBUDDY_AT_REST_FAIL_COOLDOWN_MS / 1000)}s 内不再重试：${tried.join('；')}`);
     }
     throw new Error(err);
-  })().finally(() => { workbuddyAtRestProbe = null; });
+  })().finally(() => {
+    workbuddyAtRestProbe = null;
+    // 私有目录用完即删（审计 s08/4004）：helper 只是几行脚本，没有复用价值。
+    if (helperDir) {
+      try { fs.rmSync(helperDir, { recursive: true, force: true }); } catch { /* 清不掉不影响结果 */ }
+    }
+  });
   return workbuddyAtRestProbe;
 }
 
@@ -4157,28 +4484,61 @@ async function refreshWorkBuddyToken(provider, acct, cred) {
   if (!cred.refreshToken) throw new Error('无 refreshToken，需在 WorkBuddy 桌面 App 重新登录');
   const base = upstreamBase(provider.baseURL);
   const origin = workbuddyOrigin(cred.domain);
-  const res = await fetch(`${base}/plugin/auth/token/refresh`, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json, text/plain, */*',
-      'X-Requested-With': 'XMLHttpRequest',
-      Origin: origin,
-      Referer: origin + '/',
-      'User-Agent': providerExtraHeaders(provider)['User-Agent'] || 'CLI/2.63.2 CodeBuddy/2.63.2',
-      'X-Refresh-Token': cred.refreshToken,
-      'X-Auth-Refresh-Source': 'workbuddy',
-      ...(cred.enterpriseId ? { 'X-Enterprise-Id': cred.enterpriseId } : {}),
-    },
-    signal: AbortSignal.timeout(30_000),
-  });
-  const text = await res.text();
+  let res;
+  try {
+    res = await fetch(`${base}/plugin/auth/token/refresh`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json, text/plain, */*',
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: origin,
+        Referer: origin + '/',
+        'User-Agent': providerExtraHeaders(provider)['User-Agent'] || 'CLI/2.63.2 CodeBuddy/2.63.2',
+        'X-Refresh-Token': cred.refreshToken,
+        'X-Auth-Refresh-Source': 'workbuddy',
+        ...(cred.enterpriseId ? { 'X-Enterprise-Id': cred.enterpriseId } : {}),
+      },
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (e) {
+    // 网络层失败（超时 / 连接被重置 / DNS / 代理挂掉）说明的是**链路**，不是这把号的凭据坏了。
+    // 打 transient 标记，调用点据此不写账户冷却（审计 s08/4181：一次抖动锁一小时）。
+    const err = new Error(`刷新请求失败：${(e && e.message) || e}`);
+    err.transient = true;
+    err.cause = e;
+    throw err;
+  }
+  let text;
+  try {
+    text = await res.text();
+  } catch (e) {
+    const err = new Error(`刷新响应读取失败（HTTP ${res.status}）：${(e && e.message) || e}`);
+    err.transient = true;
+    err.cause = e;
+    throw err;
+  }
   let doc = null;
-  try { doc = JSON.parse(text); } catch { /* 非 JSON：下面按失败处理 */ }
+  let jsonOk = false;
+  try { doc = JSON.parse(text); jsonOk = true; } catch { /* 非 JSON：下面按失败处理 */ }
   const data = doc && typeof doc === 'object' && doc.data && typeof doc.data === 'object' ? doc.data : {};
   const accessToken = typeof data.accessToken === 'string' ? data.accessToken : '';
   if (!res.ok || (doc && typeof doc.code === 'number' && doc.code !== 0) || !accessToken) {
     const msg = (doc && typeof doc.msg === 'string' && doc.msg) || text.slice(0, 160);
-    throw new Error(`刷新失败（HTTP ${res.status}）：${msg}`);
+    const err = new Error(`刷新失败（HTTP ${res.status}）：${msg}`);
+    // 分型（审计 s08/4181）：刷新端点自己抖了（5xx、网关/代理回来的 HTML 错误页、空 body）
+    // 并不说明凭据坏了 → transient，不写账户冷却；
+    // 只有上游**明确拒绝这次刷新**（code≠0 且措辞是会话/令牌失效，或根本没回 token）才算永久失败。
+    const credentialLike = WORKBUDDY_SESSION_RE.test(msg)
+      || /refresh.?token|invalid_grant|请?重新登录|未登录/i.test(msg);
+    const serverSide = Number(res.status) >= 500 || !jsonOk;
+    if (serverSide && !credentialLike) {
+      err.transient = true;
+    } else if (!accessToken) {
+      err.permanent = true;
+    } else if (credentialLike) {
+      err.permanent = true;
+    }
+    throw err;
   }
   const next = {
     ...cred,
@@ -4189,7 +4549,17 @@ async function refreshWorkBuddyToken(provider, acct, cred) {
   };
   try {
     fs.mkdirSync(path.dirname(workbuddyOwnPath(provider, acct)), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(workbuddyOwnPath(provider, acct), JSON.stringify({ version: 1, credential: next }, null, 2), { mode: 0o600 });
+    // 写盘前先看一眼现存副本：先启动却后结算的刷新会把**较旧**的凭据写回去，
+    // 于是"作废缓存 → 重新解析"仍选回那份旧的，实测要撞两次才恢复
+    //（见 invalidateWorkBuddyCredential 注释里的 14:02 时间线，审计 s08/4192）。
+    const ownPath = workbuddyOwnPath(provider, acct);
+    const existing = readJsonSafe(ownPath);
+    const existingExp = existing && existing.credential && Number(existing.credential.expiresAtMs);
+    if (Number.isFinite(existingExp) && existingExp > next.expiresAtMs) {
+      log(`account ${provider.id}#${acct.id} 凭据副本较新（现存 ${existingExp} > 本次 ${next.expiresAtMs}）→ 不覆盖`);
+    } else {
+      fs.writeFileSync(ownPath, JSON.stringify({ version: 1, credential: next }, null, 2), { mode: 0o600 });
+    }
   } catch (e) {
     log(`account ${provider.id}#${acct.id} 凭据副本写入失败（不影响本次使用）：${e && e.message}`);
   }
@@ -4244,9 +4614,10 @@ function invalidateWorkBuddyCredential(providerId) {
   for (const k of [...workbuddyCredCache.keys()]) {
     if (String(k).startsWith(prefix)) { workbuddyCredCache.delete(k); dropped++; }
   }
-  for (const k of [...workbuddyInflight.keys()]) {
-    if (String(k).startsWith(prefix)) workbuddyInflight.delete(k);
-  }
+  // ⚠ 这里**不能**删 workbuddyInflight 的条目（审计 s08/4248）：删了也不取消那个 Promise，
+  // 只是让下一次解析在 4436 未命中、再起一个刷新任务 —— 用同一个一次性 refreshToken 并发提交，
+  // 失败的那一路反而会把健康账户冷却 60 分钟。在飞任务自己会带身份校验地清理自己
+  //（见 resolveWorkBuddyCredential 末尾），留下来的那一路结果仍会写回缓存。
   // 下次解析强制走桌面 auth 文件（忽略自己那份可能已被吊销的刷新副本）
   if (providerId) workbuddyForceDesktop.add(String(providerId));
   return dropped;
@@ -4427,14 +4798,40 @@ function workbuddyConversationHeaders(opts) {
  * 这里只保留这条说明，避免后来者误以为漏了而重复实现一遍。
  */
 
+/** 审计 s09：只告警一次（防刷屏）——"直接写 apiKey 却没声明 domain"的账户。 */
+const workbuddyApiKeyDomainWarned = new Set();
+
 /** 解析该账户当前可用的凭据（缓存 → 自留副本 → 桌面 auth 文件），必要时单飞刷新 */
 async function resolveWorkBuddyCredential(provider, acct) {
-  if (acct.apiKey) return { accessToken: acct.apiKey, refreshToken: '', expiresAtMs: Date.now() + 3600_000, domain: String(acct.domain || ''), uid: '' };
+  if (acct.apiKey) {
+    const cred = { accessToken: acct.apiKey, refreshToken: '', expiresAtMs: Date.now() + 3600_000, domain: String(acct.domain || ''), uid: '' };
+    // ⚠ 审计 s09：这条"直接写 apiKey"的路径原本在**跨区守卫之前** return，于是
+    //   `cred.domain` 恒为空 → 落 'cn'、国际版端点缺身份头，而守卫那句提示永远不出现。
+    //   显式声明了 domain 就照常校验；没声明只记一次告警（不拦，避免误伤自建中转）。
+    const providerRegion = workbuddyProviderRegion(provider);
+    if (providerRegion !== null) {
+      if (cred.domain) {
+        const credRegion = workbuddyRegionOf(cred.domain);
+        if (credRegion !== providerRegion) {
+          throw new Error(
+            `${provider.id} 是${providerRegion === 'global' ? '国际版（WorkBuddy AI）' : '国内版（WorkBuddy）'}供应商，`
+            + `但账户 ${acct.id} 声明的 domain=${JSON.stringify(cred.domain)} 属于${credRegion === 'global' ? '国际版' : '国内版'}`
+            + '——两个区域的凭据互不通用，请改正该账户的 domain。',
+          );
+        }
+      } else if (!workbuddyApiKeyDomainWarned.has(String(provider.id))) {
+        workbuddyApiKeyDomainWarned.add(String(provider.id));
+        log(`account ${provider.id}#${acct.id}：直接写了 apiKey 但没声明 domain，无法做跨区校验（按国内版处理）`);
+      }
+    }
+    return cred;
+  }
   const key = accountKey(provider.id, acct.id);
   const cached = workbuddyCredCache.get(key);
   if (cached && !workbuddyNeedsRefresh(cached.cred)) return cached.cred;
   if (workbuddyInflight.has(key)) return workbuddyInflight.get(key);
-  const task = (async () => {
+  let task;
+  task = (async () => {
     // 收到过 11128 → 这一次**忽略自己那份 own 副本**，强制以桌面 auth 文件为准。
     // 理由见 invalidateWorkBuddyCredential 的注释：own 可能"过期更晚但已被吊销"。
     const forceDesktop = workbuddyForceDesktop.has(String(provider.id));
@@ -4552,7 +4949,10 @@ async function resolveWorkBuddyCredential(provider, acct) {
     // 若这次仍失败，上游会再回 11128 → 再次登记，行为是自愈式的。
     workbuddyForceDesktop.delete(String(provider.id));
     return cred;
-  })().finally(() => workbuddyInflight.delete(key));
+  })();
+  // 清理必须**带身份校验**：单飞条目可能已被新一轮解析替换（见 invalidateWorkBuddyCredential），
+  // 无脑 delete(key) 会把别人刚挂上的任务删掉，单飞就此被击穿（审计 s08/4248）。
+  task = task.finally(() => { if (workbuddyInflight.get(key) === task) workbuddyInflight.delete(key); });
   workbuddyInflight.set(key, task);
   return task;
 }
@@ -4884,11 +5284,24 @@ function findCodexAuthFile() {
 
 /** 读 auth.json（按 mtime 缓存：官方客户端刷新令牌后我们能立刻看到新值） */
 let codexAuthCache = null;
+/**
+ * 写盘失败时"只在内存里生效"的刷新结果（审计 s09）。
+ *
+ * refresh_token 是**一次性**的：上游一旦轮换，旧值立刻作废。若此时只是写盘失败就 throw，
+ * 等于把唯一有效的新凭据丢掉 → 下次必然 refresh 失败 → 登录态永久不可恢复。
+ * 所以写盘失败降级为"本次运行用内存里的新值 + 记一条日志"。
+ * 用手写时的 mtime 兜底：外部客户端改过文件就作废覆盖。
+ */
+let codexAuthOverride = null;
 function readCodexAuth(force) {
   const file = findCodexAuthFile();
   if (!file) return { file: '', auth: null, error: '未找到 Codex 凭据文件（请先登录 Codex 桌面版/CLI）' };
   let st = null;
   try { st = fs.statSync(file); } catch (e) { return { file, auth: null, error: '无法读取：' + (e && e.message) }; }
+  if (codexAuthOverride && codexAuthOverride.file === file && codexAuthOverride.mtimeMs === st.mtimeMs) {
+    return codexAuthOverride.value;
+  }
+  if (codexAuthOverride && codexAuthOverride.file === file) codexAuthOverride = null;
   if (!force && codexAuthCache && codexAuthCache.file === file && codexAuthCache.mtimeMs === st.mtimeMs) {
     return codexAuthCache.value;
   }
@@ -4947,6 +5360,9 @@ async function refreshCodexToken(file, auth) {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: payload,
+      // ⚠ 必须有超时（审计 s09）：旧实现没有 signal，令牌端点挂住时会一直等 ——
+      //   既不 failover 也不回 503，卡到 undici 的 headersTimeout（≈300s），整轮任务静默卡死。
+      signal: AbortSignal.timeout(30_000),
     });
     const text = await res.text();
     if (!res.ok) {
@@ -4972,10 +5388,17 @@ async function refreshCodexToken(file, auth) {
       fs.renameSync(tmp, file);
     } catch (e) {
       try { fs.unlinkSync(tmp); } catch { /* 忽略 */ }
-      throw new Error('刷新成功但写回凭据文件失败：' + (e && e.message));
+      // ⚠ 不 throw（审计 s09）：上游已轮换 refresh_token，丢掉它 = 登录态永久不可恢复。
+      // 降级为"内存里用新值 + 一条日志"，重启后最多需要重新登录。
+      let mtimeMs = 0;
+      try { mtimeMs = fs.statSync(file).mtimeMs; } catch { /* 文件可能已不可读 */ }
+      codexAuthOverride = { file, mtimeMs, value: { file, auth: next, error: '' } };
+      log(`Codex 令牌已刷新，但写回凭据文件失败（本次运行仍使用新令牌）：${e && e.message}`);
+      return next;
     }
     log(`Codex 令牌已刷新并写回 ${path.basename(path.dirname(file))}/auth.json`);
     codexAuthCache = null;                    // 让下次读到新值
+    codexAuthOverride = null;                 // 写盘成功 → 内存覆盖不再需要
     return next;
   })();
   codexRefreshInflight.set(key, task);
@@ -5167,6 +5590,9 @@ async function forwardWithAccounts(provider, upstreamPath, baseHeaders, body, re
       headers = await accountUpstreamHeaders(provider, acct, baseHeaders, { anthropicUpstream, model: scopeModel });
     } catch (e) {
       log(`account ${provider.id}#${acct.id} 凭据不可用：${e && e.message}`);
+      // 瞬时失败（网络抖动 / 刷新端点 5xx / 非 JSON 错误页）只记一笔就走下一家，
+      // 不写账户冷却 —— 否则一次抖动就把这家的凭据锁 60 分钟（审计 s08/4181）。
+      if (e && e.transient) continue;
       markAccountFailure(provider.id, acct, 'session', e && e.message);
       continue;
     }
@@ -5235,8 +5661,20 @@ function applyOpenAIQuirks(body, provider, opts) {
   // ② 首条必须是 system：缺失时补一条（仅当确实没有 system 时才补，顺序不动）
   if (quirks.has('prepend-system')) {
     const msgs = Array.isArray(out.messages) ? out.messages : null;
+    const input = !msgs && responsesMode && Array.isArray(out.input) ? out.input : null;
     if (msgs && !(msgs[0] && msgs[0].role === 'system')) {
       detach().messages = [{ role: 'system', content: 'You are a helpful assistant.' }, ...msgs];
+    } else if (input) {
+      // 审计 s09：Responses 请求体用的是 `input` 数组、没有 `messages`，旧实现只认 `messages`
+      // → 该 quirk 在 /v1/responses 路径上**静默失效**（上游照旧 400，且毫无提示）。
+      // 这里按 Responses 的 item 形状补一条同义 system，判据仍是"确实没有 system/developer"。
+      const hasSystem = input.some(it => it && (it.role === 'system' || it.role === 'developer'));
+      if (!hasSystem) {
+        detach().input = [
+          { role: 'system', content: [{ type: 'input_text', text: 'You are a helpful assistant.' }] },
+          ...input,
+        ];
+      }
     }
   }
   // ③ 上游只接受流式：强制 stream=true；客户端要非流式 → 由调用方聚合后回单条 JSON
@@ -5353,7 +5791,9 @@ async function aggregateOpenAIStream(upstream, headBytes) {
       const { done, value } = await reader.read();
       if (done) break;
       const text = decoder.decode(value, { stream: true });
-      if (text.includes('[DONE]')) sawDone = true;
+      // ⚠ 不要在**整块文本**里 `includes('[DONE]')` 判结束（审计 s10）：
+      //   正文里出现字面量 `[DONE]` 就会误判"上游说完了"，把真正的腰斩吞成正常结束。
+      //   `feed()` 里已按 `payload === '[DONE]'` 精确判定并置 sawDone（见其注释）。
       feed(text);
     }
   } catch (e) {
@@ -5928,6 +6368,13 @@ function upstreamRequestHeaders(reqHeaders, apiKey, clientUA, anthropic, clientP
     'te', 'trailer', 'content-type', 'accept', 'accept-encoding',
     'x-api-key', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto',
     'cookie', 'origin', 'referer',
+    // ⚠ 审计 s10：这几个是**本网关的车道选择标记**，由网关自己按配置补（见
+    //   opencodeClientHeaders / addOpencodeLaneHeaders）。旧实现会原样透传客户端带来的值，
+    //   于是任意客户端只要塞一个 `x-opencode-client: desktop` 就能自己挑"免费车道"
+    //   （上游据此改写 stream、塞占位工具），既绕过配置也是计费口径的漏洞。
+    'x-opencode-client', 'x-opencode-session', 'x-opencode-request', 'x-opencode-project',
+    // 会话亲和提示只在本网关内部生效，不该外泄给上游
+    'x-session-id', 'x-session-affinity',
   ]);
 
   // Cline 的 `x-task-id` 用客户端的会话 id（有就带、没有就不带）。
@@ -6408,19 +6855,22 @@ function translateResponsesBody(body, provider) {
   const wbScope = isWorkBuddyAuth(provider) ? wbIdentityScrubScope(provider) : 'off';
   if (wbScope !== 'off') {
     let hits = 0;
+    let fps = 0;
     if (typeof out.instructions === 'string') {
-      const r = scrubWorkbuddyIdentityText(out.instructions);
-      if (r.n) { detach().instructions = r.text; hits += r.n; }
+      // ⚠ 审计 s11（高）：必须过 TextPair（身份句 + 提示词句式），不能只过身份句 ——
+      // 上游是两道独立校验，只改身份句时 /v1/responses 仍旧 400/11128。
+      const r = scrubWorkbuddyTextPair(out.instructions);
+      if (r.n || r.f) { detach().instructions = r.text; hits += r.n; fps += r.f; }
     }
     if (Array.isArray(out.input)) {
       const s = scrubResponsesItems(out.input, wbScope);
-      if (s) { detach().input = s.items; hits += s.n; }
+      if (s) { detach().input = s.items; hits += s.n; fps += s.f; }
     } else if (wbScope === 'all' && typeof out.input === 'string') {
-      const r = scrubWorkbuddyIdentityText(out.input);
-      if (r.n) { detach().input = r.text; hits += r.n; }
+      const r = scrubWorkbuddyTextPair(out.input);
+      if (r.n || r.f) { detach().input = r.text; hits += r.n; fps += r.f; }
     }
-    if (hits) {
-      log(`WorkBuddy 渠道身份改写（Responses/instructions，范围 ${wbScope}）：${hits} 处 → 「${WB_NEUTRAL_IDENTITY}」`
+    if (hits || fps) {
+      log(`WorkBuddy 渠道身份改写（Responses/instructions，范围 ${wbScope}）：身份句 ${hits} 处 / 句式指纹 ${fps} 处`
         + `｜不改则上游必回 400/11128（关闭：DSH_GATEWAY_WB_IDENTITY=0，全角色：=all）`);
     }
   }
@@ -6432,21 +6882,30 @@ function translateResponsesBody(body, provider) {
  * @returns { items, n } 或 null（无改动） */
 function scrubResponsesItems(items, scope) {
   let hits = 0;
+  let fps = 0;
   const next = items.map((it) => {
     if (!it || typeof it !== 'object' || Array.isArray(it)) return it;
     const isSystemItem = it.role === 'system' || it.role === 'developer';
     if (!isSystemItem && scope !== 'all') return it;
     let n = it;
     let localHits = 0;
-    const hit = (r) => { if (r.n) { localHits += r.n; return r.text; } return null; };
+    let localFps = 0;
+    // ⚠ 审计 s11（高）：这里原来只过 `scrubWorkbuddyIdentityText`（身份句），
+    // 而 chat 路径过的是 `scrubWorkbuddyTextPair`（身份句 **+ 提示词句式指纹**）。
+    // 上游对这两者是**两道独立校验**，于是"chat 客户端已经能通、Codex（/v1/responses）
+    // 照样 400/11128"。与文件顶部"两处实现漏一处"的老坑同源 —— 统一到 TextPair。
+    const hit = (r) => {
+      if (r.n || r.f) { localHits += r.n; localFps += r.f; return r.text; }
+      return null;
+    };
     if (typeof n.content === 'string') {
-      const t = hit(scrubWorkbuddyIdentityText(n.content));
+      const t = hit(scrubWorkbuddyTextPair(n.content));
       if (t !== null) n = { ...n, content: t };
     } else if (Array.isArray(n.content)) {
       let partsChanged = false;
       const parts = n.content.map((pt) => {
         if (pt && typeof pt === 'object' && !Array.isArray(pt) && typeof pt.text === 'string') {
-          const t = hit(scrubWorkbuddyIdentityText(pt.text));
+          const t = hit(scrubWorkbuddyTextPair(pt.text));
           if (t !== null) { partsChanged = true; return { ...pt, text: t }; }
         }
         return pt;
@@ -6454,17 +6913,18 @@ function scrubResponsesItems(items, scope) {
       if (partsChanged) n = { ...n, content: parts };
     }
     if (typeof n.output === 'string') {
-      const t = hit(scrubWorkbuddyIdentityText(n.output));
+      const t = hit(scrubWorkbuddyTextPair(n.output));
       if (t !== null) n = { ...n, output: t };
     }
     if (typeof n.arguments === 'string') {
-      const t = hit(scrubWorkbuddyIdentityText(n.arguments));
+      const t = hit(scrubWorkbuddyTextPair(n.arguments));
       if (t !== null) n = { ...n, arguments: t };
     }
     hits += localHits;
+    fps += localFps;
     return n;
   });
-  return hits ? { items: next, n: hits } : null;
+  return (hits || fps) ? { items: next, n: hits, f: fps } : null;
 }
 
 /** Responses input item 数组：developer→system（R5 role 兼容）+ 文本打码（R9）。
@@ -6494,6 +6954,18 @@ function maskResponsesItems(items) {
     if (typeof n.output === 'string') {
       const m = maskSecretTokens(n.output);
       if (m !== n.output) detach().output = m;
+    } else if (Array.isArray(n.output)) {
+      // ⚠ 审计 s11（中）：`function_call_output.output` 可以是**内容分片数组**
+      // （`[{type:'input_text', text:'…'}]`，工具输出很长时客户端就这么发），
+      // 旧实现只认字符串形态 → 数组形态的秘密令牌**原样出网**。
+      const parts = n.output.map((pt) => {
+        if (pt && typeof pt === 'object' && !Array.isArray(pt) && typeof pt.text === 'string') {
+          const m = maskSecretTokens(pt.text);
+          if (m !== pt.text) { changed = true; return { ...pt, text: m }; }
+        }
+        return pt;
+      });
+      if (parts.some((pt, i) => pt !== n.output[i])) detach().output = parts;
     }
     return n;
   });
@@ -6781,6 +7253,26 @@ const DSML_CALLS_RE = /<\s*[|｜]\s*DSML\s*[|｜]\s*calls\s*>([\s\S]*?)<\s*\/\s*
 const DSML_INVOKE_RE = /<\s*[|｜]\s*DSML\s*[|｜]\s*invoke\s+name\s*=\s*"([^"]*)"\s*>([\s\S]*?)<\s*\/\s*[|｜]\s*DSML\s*[|｜]\s*invoke\s*>/gi;
 const DSML_PARAM_RE = /<\s*[|｜]\s*DSML\s*[|｜]\s*parameter\s+name\s*=\s*"([^"]*)"\s*>([\s\S]*?)<\s*\/\s*[|｜]\s*DSML\s*[|｜]\s*parameter\s*>/gi;
 
+/** DSML 参数值：文本 → 尽可能还原成 JSON 标量（审计 s11 中）。
+ *
+ * 上游把工具调用写成 DSML 文本时，`<parameter name="count">3</parameter>` 里的 `3` 是**字符串**。
+ * 直接 `String(...)` 原样塞进 args，客户端按 tool schema（`count: integer`）校验就会失败，
+ * 或把 `true` 当字符串真值用（`"false"` 是 truthy）。这里只还原**能无损解析**的标量：
+ * JSON.parse 成功且结果是 number/boolean/null 才用类型值，否则保留（trim 后的）原文。
+ * 注意 `0012` 会被 JSON.parse 拒绝 → 保留字符串，不丢前导零。 */
+function dsmlParamValue(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if (s === 'null') return null;
+  if (/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n)) return n;
+  }
+  return s;
+}
+
 /** 从一段（可能含多个 invoke 的）DSML 正文里解析出调用列表 */
 function parseDsmlInvokes(body) {
   const calls = [];
@@ -6795,7 +7287,7 @@ function parseDsmlInvokes(body) {
     while ((p = DSML_PARAM_RE.exec(m[2] || '')) !== null) {
       const k = String(p[1] || '').trim();
       if (!k) continue;
-      args[k] = String(p[2] || '');
+      args[k] = dsmlParamValue(p[2]);
     }
     calls.push({ name, args });
   }
@@ -7423,10 +7915,22 @@ function repairToolPairingAnthropic(messages) {
     const filler = missing.map((u) => ({ type: 'tool_result', tool_use_id: String(u.id), content: TOOL_PAIR_PLACEHOLDER }));
     added += filler.length;
     if (nextBlocks) {
-      // 已有 user 轮：把占位块并进去（放在最前，保持"结果紧跟调用"的顺序）
-      out[out.length - 1] = next;
-      messages[i + 1] = { ...next, content: [...filler, ...nextBlocks] };
-      out.push(messages[i + 1]);
+      // 把占位块并进紧随的 user 轮（放在最前，保持"结果紧跟调用"的顺序）。
+      // ⚠ 审计 s12（高）：旧实现在这里多了一行 `out[out.length - 1] = next;` ——
+      //   它把**刚 push 的 assistant 轮覆盖成 user 轮**，于是 assistant(tool_use) 整条消失，
+      //   历史里留下两条连续的 user 消息，Anthropic 上游对此**永久 400**
+      //   （不是偶发：只要有一条 assistant 调用了工具且结果缺失，该会话此后每一轮都失败）。
+      //   同时那条 `i += 1` 让这轮的 tool_result 跳过了 ① 段的孤儿过滤，这里一并做掉。
+      const keptBlocks = nextBlocks.filter((b) => {
+        if (!b || typeof b !== 'object' || b.type !== 'tool_result') return true;
+        const tid = String(b.tool_use_id ?? '');
+        if (tid && declared.has(tid)) return true;
+        dropped += 1;
+        return false;
+      });
+      const merged = { ...next, content: [...filler, ...keptBlocks] };
+      messages[i + 1] = merged;
+      out.push(merged);
       i += 1;
     } else {
       // 没有紧随的 user 轮（会话末尾就是一次未完成的调用）→ 补一条
@@ -7652,7 +8156,16 @@ const MIN_DECODE_WINDOW_MS = 500;
 
 /** 建一个计量器：喂进上游字节，最后取一次读数。 */
 function makeDecodeMeter() {
-  return { tail: '', firstContentAt: 0, endAt: 0, usage: null };
+  return {
+    tail: '', firstContentAt: 0, firstByteAt: 0, endAt: 0, usage: null,
+    // 审计 s13（高）：直通路径的用量以前只从**尾部 8KB 窗口**里捞。
+    // 长响应（尤其收尾帧巨大的 Responses `response.completed`）会把窗口顶掉，
+    // 于是 input / cache_read 记成 0 —— 报表看起来"这家没用量"。
+    // 这里逐块增量合并（内存恒定，与流长度无关），记账优先用它。
+    usageAcc: { inTok: 0, outTok: 0, cacheRead: 0, cacheWrite: 0, inTokIncludesCache: false },
+    usageFlags: { sawPrompt: false, sawInputDetails: false, sawAnthropicCache: false },
+    usageSeen: 0,
+  };
 }
 
 /** 尾部保留窗口：usage 帧可能跨 chunk 到达，保留尾部即可拼出完整 JSON。 */
@@ -7661,11 +8174,18 @@ const DECODE_TAIL_CHARS = 8192;
 /**
  * 增量喂入一个上游 chunk。
  * 识别两类帧：正文（content / text_delta）与 usage。
- * 只做字符串扫描，不 JSON.parse 整帧 —— 转发热路径上不能有额外开销。
- * 内存上界是 DECODE_TAIL_CHARS（不随流长度增长）。
+ * 只做字符串扫描，不 JSON.parse 整帧。
+ *
+ * usage 扫描用**append-only 缓冲 + 游标**（`scanBuf` / `scanPos`）：
+ * 旧实现每块都在 `tail + chunk` 上 `exec` 一次，于是**同一个** usage 帧会被反复合并 ——
+ * 实测事故：Anthropic 的 message_start 里就带 `output_tokens: 1`，尾帧 message_delta 给出真实的
+ * `output_tokens: 50`；只要 message_start 还在 8KB 窗口内，下一块就把它又合并一遍 → 输出恒为 1。
+ * 游标保证每个 usage 对象**只合并一次**。内存上界仍是常量（消费过的前缀会丢弃）。
  */
 function feedDecodeMeter(meter, chunkText) {
   if (!meter || !chunkText) return;
+  // 审计 s13（中）：`firstByteAt` 一直被 `forward()` 的记账读、却从来没人写 → ttfbMs 恒 0。
+  if (!meter.firstByteAt) meter.firstByteAt = Date.now();
   const fresh = meter.tail + chunkText;
   // 首字：OpenAI 的 delta.content 有非空值，或 Anthropic 的 text_delta
   if (!meter.firstContentAt) {
@@ -7673,22 +8193,39 @@ function feedDecodeMeter(meter, chunkText) {
     const anthContent = /"type"\s*:\s*"text_delta"/.test(fresh);
     if (openaiContent || anthContent) meter.firstContentAt = Date.now();
   }
-  // usage：从起点做括号配平取完整对象（配平失败说明还没收全，等下一块）
-  const um = /"usage"\s*:\s*\{/.exec(fresh);
-  if (um) {
-    const start = fresh.indexOf('{', um.index);
+  meter.tail = fresh.length > DECODE_TAIL_CHARS ? fresh.slice(-DECODE_TAIL_CHARS) : fresh;
+
+  let buf = (meter.scanBuf || '') + chunkText;
+  let pos = meter.scanPos || 0;
+  if (pos > buf.length) pos = 0;   // 防御：不该发生
+  for (;;) {
+    const at = buf.indexOf('"usage"', pos);
+    if (at < 0) { pos = buf.length; break; }
+    const start = buf.indexOf('{', at);
+    if (start < 0) { pos = at; break; }
     let depth = 0;
     let end = -1;
-    for (let i = start; i < fresh.length; i += 1) {
-      const c = fresh[i];
+    for (let i = start; i < buf.length; i += 1) {
+      const c = buf[i];
       if (c === '{') depth += 1;
       else if (c === '}') { depth -= 1; if (depth === 0) { end = i + 1; break; } }
     }
-    if (end > 0) {
-      try { meter.usage = JSON.parse(fresh.slice(start, end)); } catch { /* 形状异常：忽略 */ }
-    }
+    if (end < 0) { pos = at; break; }   // 这帧还没收全：下次从这里接着配平
+    try {
+      const parsed = JSON.parse(buf.slice(start, end));
+      meter.usage = parsed;
+      if (meter.usageAcc && meter.usageFlags) mergeUsageObject(parsed, meter.usageAcc, meter.usageFlags);
+      meter.usageSeen = (meter.usageSeen || 0) + 1;
+    } catch { /* 形状异常：跳过这一帧 */ }
+    pos = end;
   }
-  meter.tail = fresh.length > DECODE_TAIL_CHARS ? fresh.slice(-DECODE_TAIL_CHARS) : fresh;
+  // 丢弃已消费的前缀（保留 1 字节余量，避免把 `"usage"` 的引号切断）
+  if (pos > 65536) {
+    buf = buf.slice(pos - 1);
+    pos = 1;
+  }
+  meter.scanBuf = buf;
+  meter.scanPos = pos;
 }
 
 /**
@@ -7985,7 +8522,33 @@ function recordUsage(rec) {
 }
 
 /**
- * 从**响应尾部窗口**里取用量（直通路径用）。
+ * 把一个 `usage` 对象**逐字段**合并进 `out`（后出现的非缺省字段覆盖先出现的）。
+ *
+ * 为什么逐字段而不是"取最后一个对象"：anthropic 流式的 `input_tokens` 在**首帧**
+ * message_start、`output_tokens` 在**尾帧** message_delta —— 只取最后一个对象会把
+ * 输入 token 和缓存读**全丢成 0**（单元测试当场抓到）。
+ * 判据用"键是否存在"而不是"值是否非 0"：上游明确回 0 时要如实采信。
+ */
+function mergeUsageObject(u, out, flags) {
+  if (!u || typeof u !== 'object') return;
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  if ('input_tokens' in u) out.inTok = num(u.input_tokens);
+  if ('output_tokens' in u) out.outTok = num(u.output_tokens);
+  if ('cache_read_input_tokens' in u) { out.cacheRead = num(u.cache_read_input_tokens); flags.sawAnthropicCache = true; }
+  if ('cache_creation_input_tokens' in u) { out.cacheWrite = num(u.cache_creation_input_tokens); flags.sawAnthropicCache = true; }
+  // OpenAI chat 形状
+  if ('prompt_tokens' in u) { out.inTok = num(u.prompt_tokens); flags.sawPrompt = true; }
+  if ('completion_tokens' in u) out.outTok = num(u.completion_tokens);
+  const d = u.prompt_tokens_details || u.input_tokens_details;
+  if (d && typeof d === 'object' && 'cached_tokens' in d) {
+    out.cacheRead = num(d.cached_tokens);
+    if (u.input_tokens_details) flags.sawInputDetails = true;
+  }
+  if ('cache_write_tokens' in u) out.cacheWrite = num(u.cache_write_tokens);
+}
+
+/**
+ * 从**响应尾部窗口**里取用量（直通路径的兜底口径）。
  *
  * 为什么从尾部取：SSE 的 usage 出现在**收尾帧**（anthropic 的 `message_delta`、
  * chat 的 `choices:[] + usage`），而直通路径本来就是字节透明的、不解析整个响应 ——
@@ -8029,25 +8592,16 @@ function usageFromTail(text) {
     try { u = JSON.parse(text.slice(open, end + 1)); } catch { continue; }
     if (!u || typeof u !== 'object') continue;
     seen++;
-    // ⚠ **逐字段**取"最后一次出现的值"，不是"取最后一个 usage 对象"。
-    //
-    // 实测踩到：anthropic 流式的 `input_tokens` 在**首帧** message_start、
-    // `output_tokens` 在**尾帧** message_delta —— 只取最后一个对象会把输入 token
-    // 和缓存读**全丢成 0**（单元测试当场抓到）。
-    // 判据用"键是否存在"而不是"值是否非 0"：上游明确回 0 时要如实采信。
-    if ('input_tokens' in u) out.inTok = num(u.input_tokens);
-    if ('output_tokens' in u) out.outTok = num(u.output_tokens);
-    if ('cache_read_input_tokens' in u) { out.cacheRead = num(u.cache_read_input_tokens); sawAnthropicCache = true; }
-    if ('cache_creation_input_tokens' in u) { out.cacheWrite = num(u.cache_creation_input_tokens); sawAnthropicCache = true; }
-    // OpenAI chat 形状
-    if ('prompt_tokens' in u) { out.inTok = num(u.prompt_tokens); sawPrompt = true; }
-    if ('completion_tokens' in u) out.outTok = num(u.completion_tokens);
-    const d = u.prompt_tokens_details || u.input_tokens_details;
-    if (d && typeof d === 'object' && 'cached_tokens' in d) {
-      out.cacheRead = num(d.cached_tokens);
-      if (u.input_tokens_details) sawInputDetails = true;
+    // ⚠ 逐字段合并（不是"取最后一个 usage 对象"）：anthropic 的 input_tokens 在首帧、
+    // output_tokens 在尾帧，只取最后一个会把输入与缓存读全丢成 0（单元测试当场抓到）。
+    // 具体合并规则见 mergeUsageObject（与增量累加器共用同一份实现）。
+    {
+      const flags = { sawPrompt, sawInputDetails, sawAnthropicCache };
+      mergeUsageObject(u, out, flags);
+      sawPrompt = flags.sawPrompt;
+      sawInputDetails = flags.sawInputDetails;
+      sawAnthropicCache = flags.sawAnthropicCache;
     }
-    if ('cache_write_tokens' in u) out.cacheWrite = num(u.cache_write_tokens);
   }
   // 判定"这个 inTok 含不含缓存"，交给 recordUsage 做那一次减法。
   // Anthropic 的缓存字段一旦出现就说明是 Anthropic 语义（不含）—— 优先级最高，
@@ -8938,7 +9492,11 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
         log(`upstream ${provider.id} HTTP ${upstream.status} 响应体没有任何错误说明`
           + `（${maskSecrets(String(detail || '')).slice(0, 60) || '空体'}）→ 判定为"这一发没成、请求本身没问题"`
           + ' → 继续 failover（不熔断该家、不冷却账户）');
-        breakerRecordSuccess(provider.id, bModel);
+        // ⚠ 审计 s14（中）：这里原来调 `breakerRecordSuccess` —— 等于把一次 4xx 记成**成功**。
+        // 后果：一个只会回"空体 400"的坏上游永远不会被熔断（fails 每次被清零），
+        // 而且半开探测会被当作成功关闭。语义上这既不是成功也不是故障，
+        // 只该**交还**半开名额（与上面「不支持该线协议」同一处置）。
+        breakerReleaseSlot(provider.id, bModel);
         return rawMode ? { retryable: upstream.status } : false;
       }
       // 「该模型不支持这条线协议」（2026-11-12，agentrouter 三款 GPT 实测）。
@@ -9091,9 +9649,14 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
       const peekReader = bodyStream.getReader();
       const chunks = [];
       let total = 0;
+      // 审计 s14（高）：偷看首事件原来是无超时的 `read()` —— 上游回了 200 然后**再不吐一个字节**
+      // （挂住/被墙/半开连接）时，这里永久等下去，客户端一个响应头都拿不到，日志也没有任何行。
+      // 偷看本该在毫秒级完成，给一个远小于流空闲阈值的上限（30s）就够了；超时按"流已损坏"处理，
+      // 走下面的 catch → 取消 body 并换下一家（此时尚未向客户端写任何字节，failover 安全）。
+      const peekIdleMs = Math.min(STREAM_IDLE_MS, 30_000);
       while (total < 8192) {
         // eslint-disable-next-line no-await-in-loop
-        const { done, value } = await peekReader.read();
+        const { done, value } = await readWithIdle(peekReader, peekIdleMs);
         if (done) break;
         const buf = Buffer.from(value);
         chunks.push(buf);
@@ -9179,6 +9742,14 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
       // 用 sink 回传而不是直接在这里记：用量要等响应翻完才知道。
       const mxUsage = {};
       const mxRet = await forwardMatrixResponse({ res, upstream, bodyStream, ctype, pendingHead, mx, usageSink: mxUsage });
+      // 审计 s18（中）：`broken`（上游流中途炸／超时而我们已 destroy 客户端）与 `truncated`
+      // （上游腰斩、就地回了 502）以前都落成 status=ok —— 事故在用量报表里完全看不见。
+      // 记账口径分开表示，便于事后区分"上游断了"与"上游答完了"。
+      if (mxRet && (mxRet.broken || mxRet.truncated)) {
+        log(`[matrix] ${mx.model}: 上游流${mxRet.broken ? '中断（broken）' : '被腰斩（truncated）'}，按失败记账`);
+        // 上游把流切断是这家的问题 → 记一次模型级失败（半开名额已在成功分支交还过，这里只加计数）。
+        try { breakerRecordFail(provider.id, 0, 0, false, bModel); } catch { /* 记账不该影响转发 */ }
+      }
       try {
         recordUsage({
           ts: startedAt,
@@ -9187,7 +9758,10 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
           model: logicalModelOf(provider, mx.model || (body && body.model)) || '',
           provider: provider.id,
           endpoint: upstreamPath,
-          status: mxRet === false ? 'fail' : (mxRet && mxRet.stop ? 'fail:' + (mxRet.stop.status || '') : 'ok'),
+          status: mxRet === false ? 'fail'
+            : (mxRet && mxRet.stop ? 'fail:' + (mxRet.stop.status || '')
+              : (mxRet && mxRet.broken ? 'fail:broken'
+                : (mxRet && mxRet.truncated ? 'fail:truncated' : 'ok'))),
           stream: !!mx.clientStream,
           durMs: Date.now() - startedAt,
           ttfbMs: 0,
@@ -9501,7 +10075,11 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
   // 但为了截断检测已经滚了 8KB 尾部窗口 —— 顺带把 usage 取出来记账，零额外成本。
   // 放在 `res.end()` **之后**：记账不能挡在客户端前面。
   try {
-    const u = usageFromTail(tail);
+    // 审计 s13（高）：优先用**逐块增量累加**的用量（覆盖整条流、与尾部窗口大小无关）；
+    // 尾部窗口只在累加器一次都没命中时兜底（例如上游把 usage 塞在非标准位置）。
+    const u = (meter && meter.usageSeen)
+      ? { ...meter.usageAcc, inTokIncludesCache: (meter.usageFlags.sawPrompt || meter.usageFlags.sawInputDetails) && !meter.usageFlags.sawAnthropicCache }
+      : usageFromTail(tail);
     recordUsage({
       ts: startedAt,
       // 2026-10-16 修复：记账必须折回**逻辑模型名**，否则使用记录里同一个模型会被拆成好几行。
@@ -9890,10 +10468,19 @@ function responsesToChatRequest(body) {
     out.tools = b.tools.map((t) => {
       if (!t || typeof t !== 'object') return null;
       if (t.function && typeof t.function === 'object') return t;   // 已经是 chat 形状
+      // 审计 s15（中）：Responses 的**内置工具**（web_search / file_search / code_interpreter…）
+      // 没有 name 字段，旧实现会造出 `{type:'function', function:{name:''}}` ——
+      // 上游一律 400（name 是必填），整条请求报废，而用户根本没用函数工具。
+      // chat 上游没有内置工具的概念，只能丢弃，但必须在日志里说清楚丢了什么。
+      if (!t.name) {
+        log(`[matrix] Responses 内置工具 ${String(t.type || '?')} 在 chat 上游无对应概念，已丢弃`
+          + '（如需该能力请换用支持它的上游）');
+        return null;
+      }
       return {
         type: 'function',
         function: {
-          name: String(t.name || ''),
+          name: String(t.name),
           description: String(t.description || ''),
           parameters: t.parameters && typeof t.parameters === 'object' ? t.parameters : { type: 'object', properties: {} },
         },
@@ -9930,6 +10517,16 @@ function responsesToChatRequest(body) {
   return out;
 }
 
+/** system/developer 消息的 content → 纯文本（字符串原样；分片数组只取 text 分片）。 */
+function systemTextOf(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((p) => p && typeof p === 'object' && typeof p.text === 'string')
+    .map((p) => p.text)
+    .join('');
+}
+
 /** canonical(chat) 请求体 → Anthropic 请求体。 */
 function chatToAnthropicRequest(body) {
   const b = body && typeof body === 'object' ? body : {};
@@ -9939,19 +10536,29 @@ function chatToAnthropicRequest(body) {
   for (const m of msgs) {
     if (!m || typeof m !== 'object') continue;
     if (m.role === 'system' || m.role === 'developer') {
-      if (typeof m.content === 'string' && m.content) systemParts.push(m.content);
+      // 审计 s15（中）：分片数组形态的 system 同样不能丢（见 systemTextOf 处的说明）。
+      const sysText = systemTextOf(m.content);
+      if (sysText) systemParts.push(sysText);
       continue;
     }
     if (m.role === 'tool') {
-      // chat 的 role:tool → Anthropic 的 user + tool_result 块
-      out.push({
-        role: 'user',
-        content: [{
-          type: 'tool_result',
-          tool_use_id: String(m.tool_call_id || ''),
-          content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content == null ? '' : m.content),
-        }],
-      });
+      // chat 的 role:tool → Anthropic 的 user + tool_result 块。
+      // 审计 s15（高）：**并行工具调用的结果**在 chat 里是连续多条 role:tool ——
+      // 一条一个 user 消息会让 Anthropic 收到"连续两条 user"或把 tool_result 拆散，
+      // 上游直接 400（Anthropic 要求同一轮的 tool_result 合并在**同一条** user 消息里）。
+      // 这里与上一条 user（且以 tool_result 开头）合并。
+      const block = {
+        type: 'tool_result',
+        tool_use_id: String(m.tool_call_id || ''),
+        content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content == null ? '' : m.content),
+      };
+      const prev = out[out.length - 1];
+      if (prev && prev.role === 'user' && Array.isArray(prev.content)
+          && prev.content.length && prev.content.every((x) => x && x.type === 'tool_result')) {
+        prev.content.push(block);
+      } else {
+        out.push({ role: 'user', content: [block] });
+      }
       continue;
     }
     const blocks = [];
@@ -10022,7 +10629,11 @@ function chatToResponsesRequest(body) {
   for (const m of (Array.isArray(b.messages) ? b.messages : [])) {
     if (!m || typeof m !== 'object') continue;
     if (m.role === 'system' || m.role === 'developer') {
-      if (typeof m.content === 'string' && m.content) instructions = instructions ? instructions + '\n\n' + m.content : m.content;
+      // 审计 s15（中）：content 是**分片数组**时旧实现整条消息丢弃（只认字符串）。
+      // 客户端（含本项目的 Anthropic 侧）常把 system 发成 [{type:'text'},…]，丢掉等于把
+      // 人设/约束全删了 —— 不报错、只是模型行为不对，最难察觉。这里把文本分片拼起来。
+      const sysText = systemTextOf(m.content);
+      if (sysText) instructions = instructions ? instructions + '\n\n' + sysText : sysText;
       continue;
     }
     if (m.role === 'tool') {
@@ -10045,10 +10656,26 @@ function chatToResponsesRequest(body) {
     }
     const text = typeof m.content === 'string' ? m.content
       : (Array.isArray(m.content) ? m.content.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('') : '');
+    // 审计 s15（高）：数组形态的 content 里**图片分片被静默丢弃**（旧实现只取 .text）。
+    // 多模态请求经此转换后变成纯文本请求 —— 上游不报错，只是模型看不见图。
+    // Responses 的图片块是 `{type:'input_image', image_url}`（相对 chat 的 image_url 块少一层嵌套）。
+    const imageParts = [];
+    if (Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (!part || typeof part !== 'object') continue;
+        if (part.type !== 'image_url' && part.type !== 'input_image') continue;
+        const url = typeof part.image_url === 'string' ? part.image_url
+          : (part.image_url && part.image_url.url) || part.image_url || '';
+        if (url) imageParts.push({ type: 'input_image', image_url: String(url) });
+      }
+    }
     input.push({
       type: 'message',
       role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: [{ type: m.role === 'assistant' ? 'output_text' : 'input_text', text }],
+      content: [
+        { type: m.role === 'assistant' ? 'output_text' : 'input_text', text },
+        ...imageParts,
+      ],
     });
   }
   const out = { model: b.model, input, stream: !!b.stream };
@@ -10152,6 +10779,15 @@ function anthropicMessageToChatCompletion(json, model) {
   if (thinking) msg.reasoning_content = thinking;
   if (calls.length) msg.tool_calls = calls;
   const u = j.usage || {};
+  // 审计 s16（高）：Anthropic 的 `input_tokens` **不含**缓存读/写，而 chat 的
+  // `prompt_tokens` **含**（cached 是子集）。旧实现照抄 input_tokens，于是
+  //   ① 客户端看到的 prompt_tokens 偏小（缓存命中的越长差得越远）；
+  //   ② 网关账本的"总输入"少记了整段缓存命中。
+  // 这里换算成 OpenAI 语义，并把两桶放进 prompt_tokens_details。
+  const cacheRead = Number(u.cache_read_input_tokens) || 0;
+  const cacheWrite = Number(u.cache_creation_input_tokens) || 0;
+  const inTok = (Number(u.input_tokens) || 0) + cacheRead + cacheWrite;
+  const outTok = Number(u.output_tokens) || 0;
   return {
     id: String(j.id || 'chatcmpl-' + Math.random().toString(36).slice(2, 12)),
     object: 'chat.completion',
@@ -10159,9 +10795,15 @@ function anthropicMessageToChatCompletion(json, model) {
     model,
     choices: [{ index: 0, message: msg, finish_reason: finishFromStopReason(j.stop_reason) }],
     usage: {
-      prompt_tokens: Number(u.input_tokens) || 0,
-      completion_tokens: Number(u.output_tokens) || 0,
-      total_tokens: (Number(u.input_tokens) || 0) + (Number(u.output_tokens) || 0),
+      prompt_tokens: inTok,
+      completion_tokens: outTok,
+      total_tokens: inTok + outTok,
+      ...(cacheRead || cacheWrite ? {
+        prompt_tokens_details: {
+          ...(cacheRead ? { cached_tokens: cacheRead } : {}),
+          ...(cacheWrite ? { cache_creation_input_tokens: cacheWrite } : {}),
+        },
+      } : {}),
     },
   };
 }
@@ -10214,7 +10856,14 @@ function responsesToChatCompletion(json, model) {
     created: Math.floor((Number(j.created_at) || (Date.now() / 1000))),
     model,
     choices: [{ index: 0, message: msg, finish_reason: finish }],
-    usage: { prompt_tokens: inTok, completion_tokens: outTok, total_tokens: Number(u.total_tokens) || (inTok + outTok) },
+    usage: {
+      prompt_tokens: inTok, completion_tokens: outTok,
+      total_tokens: Number(u.total_tokens) || (inTok + outTok),
+      // ⚠ 审计 s16（低）：缓存命中量必须一起翻译，否则 chat 客户端看到的命中率恒为 0%
+      ...(Number(u.input_tokens_details && u.input_tokens_details.cached_tokens) > 0
+        ? { prompt_tokens_details: { cached_tokens: Number(u.input_tokens_details.cached_tokens) } }
+        : {}),
+    },
   };
 }
 
@@ -10312,12 +10961,25 @@ function upstreamPathOfWire(wire) {
 
 /** 建一个上游 SSE 解码器：帧 → canonical 事件。 */
 function makeStreamDecoder(wire) {
-  const st = { tools: new Map(), nextSlot: 0 };
+  const st = { tools: new Map(), nextSlot: 0, lastSlot: null };
 
   const toolSlot = (key, id, name) => {
     // 有些上游不给 index，只给 id；两种都要能落槽，否则参数会串到别的调用上
-    const k = key !== undefined && key !== null && key !== '' ? String(key) : (id ? 'id:' + id : 'n:' + st.nextSlot);
-    if (!st.tools.has(k)) st.tools.set(k, st.nextSlot++);
+    const hasKey = key !== undefined && key !== null && key !== '';
+    const k = hasKey ? String(key) : (id ? 'id:' + id : 'n:' + st.nextSlot);
+    // ⚠ 审计 s16（低）：既不给孩子 index、也不给 id 的**后续**参数帧（有些中转只在
+    // 第一帧带 id/name，后面的 `arguments` 分片什么都不带）原来会每帧新建一个槽 →
+    // 一次工具调用被拆成 N 个"空名函数"，参数散落。这里退回到**最近一次开过的槽**：
+    // 单工具调用（绝大多数情况）因此能正确归并；真的并行多工具又不给 index 时，
+    // 本来也无从区分，归并到最近一个至少不会造出幻影工具。
+    if (!st.tools.has(k) && !hasKey && !id && st.lastSlot !== null && st.lastSlot !== undefined) {
+      return st.lastSlot;
+    }
+    if (!st.tools.has(k)) {
+      const slot = st.nextSlot++;
+      st.tools.set(k, slot);
+      st.lastSlot = slot;
+    }
     return st.tools.get(k);
   };
 
@@ -10361,9 +11023,16 @@ function makeStreamDecoder(wire) {
           // Anthropic 原生把缓存字段放在 message_start（服务端开跑前就知道前缀命中多少）——
           // 这条路径（上游就是 anthropic）要原样带出去。
           if (u.input_tokens || u.cache_read_input_tokens || u.cache_creation_input_tokens) {
+            // ⚠ 口径统一（审计 s16/s18）：canonical 事件里的 `in` 一律采用 **OpenAI 语义**
+            //   —— 含缓存命中（chat 的 `prompt_tokens` 就是这么定义的）。Anthropic 的
+            //   `input_tokens` **不含** cache_read / cache_creation，直接透出去会有两处后果：
+            //     ① 目标协议是 chat 时客户端拿到的 `prompt_tokens` 偏小（缓存越多差得越远）；
+            //     ② Anthropic 编码器算 `realIn = in - cached - cacheWrite` 时会多减一遍
+            //        → 夹到 0（实测就是这么"吃掉"整段输入的）。
+            //   `cached`/`cacheWrite` 仍单独给出，供编码器拆解。
             ev.push({
               t: 'usage',
-              in: Number(u.input_tokens) || 0,
+              in: (Number(u.input_tokens) || 0) + cachedTokensOf(u) + cacheWriteTokensOf(u),
               out: 0,
               cached: cachedTokensOf(u),
               cacheWrite: cacheWriteTokensOf(u),
@@ -10458,6 +11127,29 @@ function makeStreamEncoder(wire, ctx) {
   const outTools = [];
   const toolBySlot = new Map();   // canonical 槽位 → outTools 里的对象（用于把参数增量拼回同一个调用）
 
+  /* ----------------------------------------------------------------------------------
+   * Responses 的**输出项生命周期**（2026-11-12 修 Codex 丢文本）
+   *
+   * 旧实现只发裸的 `response.output_text.delta`，从不发 `response.output_item.added`
+   * / `response.content_part.added`。Codex 的流状态机是**严格顺序**的：先要
+   * OutputItemAdded 建立 active_item，之后才接受 OutputTextDelta，否则它报
+   *   `codex_core::util: OutputTextDelta without active item`
+   * 并把整条 assistant 消息**丢掉**（会话里连 assistant 消息都没有，用户看到的是空回复）。
+   * 参考：openai/codex issue #15720、#16801。
+   *
+   * 于是这里维护一个"当前打开着哪个输出项"的游标，三条流（text / think / tool）
+   * 各自惰性开场、互相收尾，顺序严格是：
+   *   output_item.added → (content_part.added | reasoning_summary_part.added)
+   *   → *.delta… → (part.done | *.done) → output_item.done
+   *
+   * ⚠ output_index 必须**递增且不重复**：旧实现把思考写死成 -1，把文本写死成 0，
+   *   于是"思考→文本"两个 item 撞在同一个 index 上（Codex 按 index 归并 item，会串）。
+   * -------------------------------------------------------------------------------- */
+  let nextOutIndex = 0;      // 下一个可用 output_index
+  let live = null;           // 当前打开的输出项：{ kind, index, id } 或 null
+  const closedItems = [];    // 已收尾的 item（供 completed.output 回填，顺序与流一致）
+  const fcIdBySlot = new Map();  // canonical 槽位 → 真正发出去的 function_call item id
+
   const start = () => {
     if (started) return;
     started = true;
@@ -10492,6 +11184,91 @@ function makeStreamEncoder(wire, ctx) {
     if (wire !== 'anthropic-messages' || openKind === null) return;
     sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: blockIndex });
     openKind = null;
+  };
+
+  /**
+   * 打开一个 Responses 输出项，并按规范先发齐 `output_item.added` + 对应的 part.added。
+   *
+   * 惰性调用：只有真的来了内容才开场，避免给空回复凭空造一个 item。
+   * 开场前会把上一个还开着的 item 收尾（Responses 一次只能有一个 active item）。
+   */
+  const openItem = (kind, id, fcItem) => {
+    closeItem();
+    live = { kind, index: nextOutIndex++, id, item: fcItem || null };
+    if (kind === 'text') {
+      sseWrite(res, 'response.output_item.added', {
+        type: 'response.output_item.added', output_index: live.index,
+        item: { id, type: 'message', status: 'in_progress', role: 'assistant', content: [] },
+      });
+      sseWrite(res, 'response.content_part.added', {
+        type: 'response.content_part.added', item_id: id, output_index: live.index,
+        content_index: 0, part: { type: 'output_text', text: '', annotations: [] },
+      });
+      return;
+    }
+    if (kind === 'think') {
+      sseWrite(res, 'response.output_item.added', {
+        type: 'response.output_item.added', output_index: live.index,
+        item: { id, type: 'reasoning', status: 'in_progress', summary: [] },
+      });
+      sseWrite(res, 'response.reasoning_summary_part.added', {
+        type: 'response.reasoning_summary_part.added', item_id: id, output_index: live.index,
+        summary_index: 0, part: { type: 'summary_text', text: '' },
+      });
+      return;
+    }
+    // function_call：fcItem 由调用点构造（带 call_id / name / arguments）
+    sseWrite(res, 'response.output_item.added', {
+      type: 'response.output_item.added', output_index: live.index, item: live.item,
+    });
+  };
+
+  /**
+   * 收尾当前打开的输出项：按规范发 `*.done` → `part.done` → `output_item.done`。
+   * 幂等（没开着就什么都不做），并登记进 closedItems 供 completed.output 回填。
+   */
+  const closeItem = () => {
+    if (live === null) return;
+    const cur = live;
+    const { kind, index, id } = cur;
+    live = null;
+    if (kind === 'text') {
+      const text = cur.text || '';
+      sseWrite(res, 'response.output_text.done', {
+        type: 'response.output_text.done', item_id: id, output_index: index, content_index: 0, text,
+      });
+      const part = { type: 'output_text', text, annotations: [] };
+      sseWrite(res, 'response.content_part.done', {
+        type: 'response.content_part.done', item_id: id, output_index: index, content_index: 0, part,
+      });
+      const item = { id, type: 'message', status: 'completed', role: 'assistant', content: [part] };
+      sseWrite(res, 'response.output_item.done', { type: 'response.output_item.done', output_index: index, item });
+      closedItems.push(item);
+      return;
+    }
+    if (kind === 'think') {
+      const text = cur.text || '';
+      sseWrite(res, 'response.reasoning_summary_text.done', {
+        type: 'response.reasoning_summary_text.done', item_id: id, output_index: index, summary_index: 0, text,
+      });
+      const part = { type: 'summary_text', text };
+      sseWrite(res, 'response.reasoning_summary_part.done', {
+        type: 'response.reasoning_summary_part.done', item_id: id, output_index: index, summary_index: 0, part,
+      });
+      // ⚠ 完成的 reasoning item **不带 status**（OpenAI 真机形状；带上反而不一致）
+      const item = { id, type: 'reasoning', summary: [part] };
+      sseWrite(res, 'response.output_item.done', { type: 'response.output_item.done', output_index: index, item });
+      closedItems.push(item);
+      return;
+    }
+    // function_call
+    const item = cur.item;
+    sseWrite(res, 'response.function_call_arguments.done', {
+      type: 'response.function_call_arguments.done', item_id: id, output_index: index, arguments: item.arguments,
+    });
+    const done = { ...item, status: 'completed' };
+    sseWrite(res, 'response.output_item.done', { type: 'response.output_item.done', output_index: index, item: done });
+    closedItems.push(done);
   };
 
   return {
@@ -10553,18 +11330,30 @@ function makeStreamEncoder(wire, ctx) {
         return;
       }
       if (wire === 'openai-responses') {
-        // 与 response.created 用**同一个** respId，并回填真实 output
-        const output = [];
-        if (outThink) output.push({ id: 'rs_out', type: 'reasoning', summary: [{ type: 'summary_text', text: outThink }] });
-        if (outText) output.push({ id: 'msg_out', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: outText, annotations: [] }] });
-        for (const t of outTools) {
-          output.push({ id: t.id || 'fc_out', type: 'function_call', status: 'completed', call_id: t.id || '', name: t.name || '', arguments: t.args || '{}' });
-        }
+        // 先把还开着的输出项收尾（否则客户端会认为 item 永远没结束、文本被丢弃）
+        closeItem();
+        // ⚠ 必须**照流里真实发过的 item 顺序**回填，index 与 item.id 都要和前面的事件一致，
+        // 否则客户端按 output_index 归并时对不上（旧实现恒为 []，还算"错得一致"，现在是必须对齐）。
+        const output = closedItems.slice();
+        // ⚠ 上游被 max_tokens 截断时不能谎报"正常完成"。
+        // 旧实现 status 硬编码 'completed'，于是 Codex 把"被腰斩的回复"当正常答完；
+        // 而非流式路径（chatToResponsesResponse）早就给的是 incomplete + incomplete_details。
+        //
+        // ⚠⚠ 但**不能**改发 `response.incomplete` 事件：Codex 的
+        //   codex-api/src/sse/responses.rs 会把它转成 ApiError::Stream，而 Stream 是
+        //   **可重试**错误 —— 于是每次截断都会被整轮重采样（见 openai/codex#38831）。
+        // 所以事件类型保持 response.completed（客户端正常收尾、不重试），
+        // 截断事实通过 response.status + incomplete_details 表达（与 OpenAI 非流式的语义一致）。
+        const truncated = stopReason === 'length' || stopReason === 'max_tokens';
         sseWrite(res, 'response.completed', {
           type: 'response.completed',
           response: {
             id: respId,
-            object: 'response', status: 'completed', model: ctx.model, output,
+            object: 'response',
+            status: truncated ? 'incomplete' : 'completed',
+            model: ctx.model,
+            output,
+            ...(truncated ? { incomplete_details: { reason: 'max_output_tokens' } } : {}),
             usage: {
               input_tokens: usageIn,
               output_tokens: usageOut,
@@ -10609,15 +11398,32 @@ function makeStreamEncoder(wire, ctx) {
       const msg = String(message || '上游响应被中断');
       try {
         if (wire === 'anthropic-messages') {
-          // Anthropic 协议有专门的 error 事件，客户端会把它当真正的错误显示
+          // Anthropic 协议有专门的 error 事件，客户端会把它当真正的错误显示。
+          //
+          // ⚠ 审计 s17：旧实现直接发 `error` + `message_stop`，**没有 message_start**，
+          // 也**不关**已经打开的内容块 → 官方 SDK 的流式状态机按 `message_start` 建消息、
+          // 按 `content_block_start/stop` 配对；错误帧挂在一个"没有开头"的流上时，
+          // 一部分客户端会抛"unexpected message_stop"或干脆把这条错误吞掉。
+          // 这里先补开场（start 幂等）与块收尾，保证整条流的语法是完整的。
+          start();
+          closeAnthropicBlock();
           sseWrite(res, 'error', { type: 'error', error: { type: 'api_error', message: msg } });
           sseWrite(res, 'message_stop', { type: 'message_stop' });
           return;
         }
         if (wire === 'openai-responses') {
+          // ⚠ 截断也要先把手上的 item 收尾：否则已经收到的文本对客户端来说"没有归属"，
+          // 直接丢 —— 这正是用户报告的现象（会话里连 assistant 消息都没有）。
+          // 收尾后 output 里保留已生成的部分，再报 failed，客户端至少能看到半截内容+错误。
+          start();   // 保证 failed 之前一定有 response.created（客户端按它建立 turn 上下文）
+          closeItem();
           sseWrite(res, 'response.failed', {
             type: 'response.failed',
-            response: { id: respId, object: 'response', status: 'failed', model: ctx.model, error: { code: 'upstream_truncated', message: msg } },
+            response: {
+              id: respId, object: 'response', status: 'failed', model: ctx.model,
+              output: closedItems.slice(),
+              error: { code: 'upstream_truncated', message: msg },
+            },
           });
           return;
         }
@@ -10670,9 +11476,13 @@ function makeStreamEncoder(wire, ctx) {
             const slot = toolSlots.get(e.i);
             if (slot) sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: slot.blockIndex, delta: { type: 'input_json_delta', partial_json: e.d } });
           } else if (e.t === 'stop') {
-            stopReason = e.r === 'tool_calls' ? 'tool_use' : stopReasonFromFinish(e.r);
-            if (e.r === 'tool_calls') stopReason = 'tool_use';
-            else if (e.r === 'length') stopReason = 'max_tokens';
+            // ⚠ 审计 s17（中）：旧实现把"不是 tool_calls / length"的一切都写成 `end_turn`，
+            // 于是上游的 `content_filter` / `refusal`（内容被安全策略拦下）在 Anthropic 客户端
+            // 眼里变成"正常答完"——用户只看到半句话、没有任何拒绝标记。refusal 有对应语义。
+            const r = String(e.r || '').toLowerCase();
+            if (r === 'tool_calls' || r === 'tool_use') stopReason = 'tool_use';
+            else if (r === 'length' || r === 'max_tokens') stopReason = 'max_tokens';
+            else if (r === 'content_filter' || r === 'refusal') stopReason = 'refusal';
             else stopReason = 'end_turn';
           } else if (e.t === 'usage') {
             if (e.in) usageIn = e.in;
@@ -10685,12 +11495,47 @@ function makeStreamEncoder(wire, ctx) {
           continue;
         }
         if (wire === 'openai-responses') {
-          if (e.t === 'text') sseWrite(res, 'response.output_text.delta', { type: 'response.output_text.delta', item_id: 'msg_out', output_index: 0, delta: e.d });
-          else if (e.t === 'think') sseWrite(res, 'response.reasoning_summary_text.delta', { type: 'response.reasoning_summary_text.delta', item_id: 'rs_out', output_index: -1, delta: e.d });
-          else if (e.t === 'tool') sseWrite(res, 'response.output_item.added', { type: 'response.output_item.added', output_index: e.i, item: { id: e.id || 'fc_out', type: 'function_call', status: 'in_progress', call_id: e.id || '', name: e.name || '', arguments: '' } });
-          else if (e.t === 'args') sseWrite(res, 'response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta', item_id: 'fc_out', output_index: e.i, delta: e.d });
-          else if (e.t === 'usage') { if (e.in) usageIn = e.in; if (e.out) usageOut = e.out; }
-          else if (e.t === 'stop') stopReason = e.r;
+          if (e.t === 'text') {
+            // ⚠ 审计 s17（中）：id 不能写死 `msg_out`。一条流里 text→think→text 这种交替
+            // 会让同一个 item id 出现两次（output_index 却不同），客户端按 id 归并时会把
+            // 两段并成一段、或认不出第二段。completed.output 用的是 closedItems 里的真实
+            // id，所以这里换一次性 id 不会造成"事件 id 与终态 id 不一致"。
+            if (!live || live.kind !== 'text') openItem('text', 'msg_' + Math.random().toString(36).slice(2, 10));
+            live.text = (live.text || '') + e.d;
+            sseWrite(res, 'response.output_text.delta', {
+              type: 'response.output_text.delta', item_id: live.id, output_index: live.index,
+              content_index: 0, delta: e.d,
+            });
+          } else if (e.t === 'think') {
+            if (!live || live.kind !== 'think') openItem('think', 'rs_' + Math.random().toString(36).slice(2, 10));
+            live.text = (live.text || '') + e.d;
+            sseWrite(res, 'response.reasoning_summary_text.delta', {
+              type: 'response.reasoning_summary_text.delta', item_id: live.id, output_index: live.index,
+              summary_index: 0, delta: e.d,
+            });
+          } else if (e.t === 'tool') {
+            // ⚠ item id 与 args 增量必须**指向同一个** item。旧实现 added 用 e.id、args 写死 'fc_out'，
+            // 一旦有多个工具调用，参数就被拼到了错误的 item 上（客户端拿到的参数是串的）。
+            const id = e.id || ('call_' + Math.random().toString(36).slice(2, 12));
+            const fcItem = { id, type: 'function_call', status: 'in_progress', call_id: id, name: e.name || '', arguments: '' };
+            openItem('tool', id, fcItem);
+            fcIdBySlot.set(e.i, { index: live.index, id, item: fcItem });
+          } else if (e.t === 'args') {
+            const rec = fcIdBySlot.get(e.i);
+            if (rec) {
+              rec.item.arguments += e.d;
+              sseWrite(res, 'response.function_call_arguments.delta', {
+                type: 'response.function_call_arguments.delta', item_id: rec.id, output_index: rec.index, delta: e.d,
+              });
+            }
+          } else if (e.t === 'usage') {
+            if (e.in) usageIn = e.in;
+            if (e.out) usageOut = e.out;
+            // ⚠ 旧实现这一支**只取 in/out**，把 cached / cacheWrite 丢了 —— 于是 Codex 看到的
+            // 缓存命中恒为 0，`input_tokens_details.cached_tokens` 根本不出现（实测 4224 变 0）。
+            if (e.cached) usageCached = e.cached;
+            if (e.cacheWrite) usageCacheWrite = e.cacheWrite;
+          } else if (e.t === 'stop') stopReason = e.r;
           else if (e.t === 'end') this.finish();
           continue;
         }
@@ -10734,8 +11579,59 @@ function makeStreamEncoder(wire, ctx) {
  * recordUsage 按这个标记决定要不要做那一次减法。
  */
 function matrixUsage(encoder, upstreamWire) {
+  // 审计 s16/s18：解码器已把 anthropic 的 `input_tokens` 归一化成"含缓存"的 OpenAI 语义
+  //（见 makeStreamDecoder 的 message_start 分支），所以这里一律 true —— 否则
+  // recordUsage 会再做一次减法，把整段缓存命中从输入里抠掉（虚拟输入量偏小）。
   return Object.assign(encoder.usage(), {
-    inTokIncludesCache: upstreamWire !== 'anthropic-messages',
+    inTokIncludesCache: true,
+  });
+}
+
+/**
+ * 流式读取的**空闲看门狗**阈值（审计 s18）。
+ *
+ * 为什么必须有：`reader.read()` 的 Promise 在上游"回了 200 头、然后一个字节都不再发"时
+ * **永远不会 settle**。直通路径的 `forward()` 有首包超时，翻译路径（pumpMatrixStream /
+ * drainCanonicalStream）此前**没有任何定时器** —— 上游卡死的表现是请求永久挂起、
+ * 日志一行不记、客户端一直转圈，排障时完全看不出卡在哪。
+ * 这里只兜"完全没有字节"的空闲，不限制总时长（长回答可以跑很久）。
+ */
+const STREAM_IDLE_MS = (() => {
+  const n = Number(process.env.LLM_GATEWAY_STREAM_IDLE_MS || 0);
+  return Number.isFinite(n) && n > 0 ? n : 120_000;
+})();
+
+/** 读一帧；超过 ms 没有任何字节就抛出（调用方的 catch 会按"上游流中断"处理）。 */
+async function readWithIdle(reader, ms) {
+  let timer = null;
+  const idle = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`上游流空闲超过 ${Math.round(ms / 1000)}s（最后一帧之后不再有任何字节）`)),
+      ms,
+    );
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  try {
+    return await Promise.race([reader.read(), idle]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 等 drain 或 close。审计 s18（低）：旧写法每轮挂两个 `once`、只有一个会触发，
+ * 另一个（`drain` 先到后残留的 `close`，或反之）**从不摘除** → 长回答 + 慢客户端时
+ * 监听器无界累积（Node 还会打 MaxListenersExceededWarning）。这里两个都摘。
+ */
+function waitDrainOrClose(res) {
+  return new Promise((resolve) => {
+    const done = () => {
+      res.off('drain', done);
+      res.off('close', done);
+      resolve();
+    };
+    res.once('drain', done);
+    res.once('close', done);
   });
 }
 
@@ -10837,7 +11733,7 @@ async function pumpMatrixStream({ res, upstream, upstreamWire, clientWire, model
   try {
     for (;;) {
       if (clientGone) { await cancelUpstream(); break; }
-      const { done, value } = await reader.read();
+      const { done, value } = await readWithIdle(reader, STREAM_IDLE_MS);
       if (done) break;
       buf += td.decode(value, { stream: true });
       flush();
@@ -10847,7 +11743,7 @@ async function pumpMatrixStream({ res, upstream, upstreamWire, clientWire, model
       // ⚠ 背压：直通路径 res.write()===false 时会等 drain（否则慢客户端 + 快上游
       // 会把整段响应堆在 Node 缓冲里）。翻译路径一直没等 —— 这里补上。
       if (res.writableNeedDrain && !clientGone) {
-        await new Promise((r) => { res.once('drain', r); res.once('close', r); });
+        await waitDrainOrClose(res);
       }
       if (res.destroyed || res.writableEnded) { clientGone = true; }
     }
@@ -10997,7 +11893,12 @@ async function drainCanonicalStream({ upstream, upstreamWire, collector, headByt
       if (line.startsWith('event:')) { curEvent = line.slice(6).trim(); continue; }
       if (!line.startsWith('data:')) { if (line === '') curEvent = ''; continue; }
       const payload = line.slice(5).trim();
-      if (!payload || payload === '[DONE]') continue;
+      if (!payload) continue;
+      // ⚠ 审计 s18（高）：这里原来直接 `continue`，于是 `[DONE]` **既不算终止信号也不喂
+      //   collector** —— 而不少中转只发 `[DONE]`、不给 `finish_reason`。结果一条完全正常的
+      //   回复被 `col.sawTerminal()` 判成"上游被腰斩"，客户端拿到 502
+      //  （没有 finish_reason 的流式上游 + 非流式客户端 = 必现）。pumpMatrixStream 那边是对的。
+      if (payload === '[DONE]') { collector.feed([{ t: 'end' }]); continue; }
       let json = null;
       try { json = JSON.parse(payload); } catch { continue; }
       collector.feed(decoder.feed(curEvent, json));
@@ -11005,7 +11906,7 @@ async function drainCanonicalStream({ upstream, upstreamWire, collector, headByt
   };
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readWithIdle(reader, STREAM_IDLE_MS);
       if (done) break;
       buf += td.decode(value, { stream: true });
       flush();
@@ -11149,9 +12050,10 @@ async function forwardMatrixResponse({ res, upstream, bodyStream, ctype, pending
     usageSink.cacheRead = num(det.cached_tokens) || num(u.cache_read_input_tokens);
     usageSink.cacheWrite = num(u.cache_creation_input_tokens);
     // 这里的 inTok 取自上游：chat 的 `prompt_tokens` / Responses 的 `input_tokens`
-    // **含**缓存命中；anthropic 的 `input_tokens` **不含**。按上游协议判定，
-    // 不能无条件 true（否则 anthropic 上游会被减成 0 —— 实测踩到过）。
-    usageSink.inTokIncludesCache = mx.upstreamWire !== 'anthropic-messages';
+    // **含**缓存命中。审计 s16/s18 之后 anthropic 的转换结果也统一成这个口径
+    //（anthropicMessageToChatCompletion 把 cache_read/cache_creation 加进 prompt_tokens），
+    // 所以这里一律 true，不再按上游协议分支（分支会导致 anthropic 上游少记输入）。
+    usageSink.inTokIncludesCache = true;
   }
   // ⚠ 客户端要流式、而上游给了完整 JSON（上游不支持流式 / 我们翻译时没带上 stream）：
   // **仍然要按客户端协议合成一条 SSE 流**，不能回非流式 JSON ——
@@ -11940,6 +12842,15 @@ async function forwardAnthropicViaOpenAI(provider, upstreamBaseHeaders, body, re
       // 与直通路径共用同一套账户头构造（凭据 / 身份头 / Bearer / 自定义头，避免两处漂移）
       headers = await accountUpstreamHeaders(provider, acct, upstreamBaseHeaders, { anthropicUpstream: false, model: scopeModel });
     } catch (e) {
+      // 凭据解析失败要分型（审计 s08/4181）：`e.transient` 是刷新令牌时的网络抖动/5xx/HTML 错误页，
+      // **不代表**这把号坏了 —— 记 'session' 会把整家锁 60 分钟（WorkBuddy 通常只有一个 auto 账户）。
+      if (e && e.transient) {
+        log(`provider ${provider.id} 凭据刷新瞬时失败（${acct ? acct.id : '-'}，不冷却该账户）：${e && e.message}`);
+        if (acct) { clearTimeout(timer); continue; }
+        clearTimeout(timer);
+        breakerRecordFail(provider.id, 401, 0, false, bModel);
+        return false;
+      }
       log(`provider ${provider.id} 凭据不可用（${acct ? acct.id : '-'}）：${e && e.message}`);
       if (acct) { clearTimeout(timer); markAccountFailure(provider.id, acct, 'session', e && e.message); continue; }
       clearTimeout(timer);
@@ -12366,9 +13277,11 @@ async function forwardAnthropicViaOpenAI(provider, upstreamBaseHeaders, body, re
           const peekReader = upstream.body.getReader();
           const chunks = [];
           let total = 0;
+          // 审计 s14（高）：同直通路径那处 —— 偷看不能无限等（上游 200 后不吐字节会永久挂起）。
+          const peekIdleMs = Math.min(STREAM_IDLE_MS, 30_000);
           while (total < 8192) {
             // eslint-disable-next-line no-await-in-loop
-            const { done, value } = await peekReader.read();
+            const { done, value } = await readWithIdle(peekReader, peekIdleMs);
             if (done) break;
             const buf = Buffer.from(value);
             chunks.push(buf);
@@ -12442,6 +13355,10 @@ async function forwardAnthropicViaOpenAI(provider, upstreamBaseHeaders, body, re
           };
           const r = await translateOpenAIStreamToAnthropic({ res, upstream, model: body.model, inputTokens, aggregateOnly: false, headBytes, writeHeadOnce });
           recUsage(r && r.usage, r && r.ok ? 'ok' : 'fail');
+          // 审计 s19（高）：上面的 breakerRecordSuccess 是在 HTTP 200 时记的（那时一个响应体字节都还没读）。
+          // 流翻了一半就断的上游不能算成功 —— 这里补一次模型级失败记账，否则"200 然后立刻断流"
+          // 这种最坏的供应商永远不会被熔断，每个请求都要白等一次。
+          if (!r.ok) { try { breakerRecordFail(provider.id, 0, 0, false, bModel); } catch { /* 记账不影响转发 */ } }
           return r.ok ? true : false;
         }
         // 客户端要非流式（或下游是 Responses 聚合）：把流收完再回一条完整 message
@@ -12455,6 +13372,9 @@ async function forwardAnthropicViaOpenAI(provider, upstreamBaseHeaders, body, re
         //     把"已拿到部分内容"说成"所有上游不可用"，更误导。
         // 两者都不对。正解是**就地回一个明确的错误**（不是 failover），让客户端知道该重试。
         if (agg.truncated) {
+          // 审计 s19（中）：这里 `return true` 让调用方按"已成功交付"记账（写会话亲和、用量记 ok），
+          // 而实际上这家把流切断了。交付上确实不能 failover（见下），但**失败**必须记下来。
+          try { breakerRecordFail(provider.id, 0, 0, false, bModel); } catch { /* 记账不影响交付 */ }
           json(res, 502, {
             type: 'error',
             error: { type: 'api_error', message: '上游响应被中断（未收到结束信号）—— 这条回复不完整，请重试' },
@@ -12700,7 +13620,9 @@ async function handleCompletion(cfg, req, res, body, upstreamPath, opts) {
   // 多模态（2026-09-16）：请求里带图片时，只保留声明了图片能力的候选
   //（否则会被路由到纯文本家，上游报错或图片被忽略）
   const imgStats = imageBlockStats(body);
-  if (imgStats.total > 0) {
+  // 审计修复（s07）：判定结果只算一次，路由过滤与模型映射共用（旧版每候选/每次 attempt 都重扫整个 messages）
+  const hasImage = imgStats.total > 0;
+  if (hasImage) {
     const vf = filterVisionCandidates(eligible, reasons, model);
     if (vf.dropped > 0) {
       log(`[route] ${model}: 请求含图片（本轮 ${imgStats.lastTurn} 张 / 历史 ${imgStats.history} 张）`
@@ -12825,6 +13747,8 @@ async function handleCompletion(cfg, req, res, body, upstreamPath, opts) {
   // 所以"连续 8 轮一模一样的工具调用 + 一样的输出"在发上游之前就看得见。
   // 现场（magpie 实测）：Codex 在 WorkBuddy 上半小时读同一段代码 308 次、当晚白烧 537 credits。
   // 处置是**本地作答**：既不烧钱，也不会让 agent 卡在一个永远不会变化的观察上。
+  // ⚠ 例外（审计修复 s06）：`previous_response_id` 有状态模式下 body 里只有本轮增量，
+  // 历史不在请求体内 → 本守卫判不出来（见下方一次性提示日志）。
   if (ACTIVE_TOOL_LOOP) {
     const wire = responsesMode ? 'openai-responses' : 'openai-chat';
     const loop = detectToolLoop(body, wire);
@@ -12841,6 +13765,19 @@ async function handleCompletion(cfg, req, res, body, upstreamPath, opts) {
       if (stream) return serveLocalAnswer(res, wire, model, text);
       return json(res, 200, localWholeBody(wire, model, text));
     }
+    // 审计修复（s06）：previous_response_id 有状态模式下 body.input 只有本轮增量，
+    // toolExchanges 拿不到"调用 + 结果"配对 → 这里恒判不出死循环，且此前**完全无声**。
+    // 无法可靠判定时至少留一条可发现的日志（同一 response.id 只记一次，防刷屏）。
+    if (responsesMode && typeof body.previous_response_id === 'string' && body.previous_response_id
+      && toolExchanges(body, 'openai-responses').length === 0) {
+      const rid = body.previous_response_id;
+      if (!loopUndetectableLogged.has(rid)) {
+        if (loopUndetectableLogged.size >= 256) loopUndetectableLogged.clear();
+        loopUndetectableLogged.add(rid);
+        log('[loop] previous_response_id 模式：本轮 body 只有增量条目，死循环无法判定'
+          + '（如需保护请关闭有状态模式或把历史放进 input）');
+      }
+    }
   }
 
   for (const p of tryOrder) {
@@ -12855,7 +13792,7 @@ async function handleCompletion(cfg, req, res, body, upstreamPath, opts) {
     triedCount++;
     // 模型映射：把逻辑名换成该供应商的上游真实 ID（未声明映射 → 原样透传）；
     // 带图片时优先选声明了 vision 的那条上游 ID（见 upstreamIdFor）
-    const attemptBody = bodyForProvider(body, p, model, bodyHasImage(body));
+    const attemptBody = bodyForProvider(body, p, model, hasImage);
     const upModel = attemptBody.model;
     log(`try ${p.id} for ${model}${upModel !== model ? ' → ' + upModel : ''}`);
     // 透传 dsh 原始请求标识（K1 防屏蔽）/ 仿真模式（V2: clientProfile）：clientHeaders = req.headers
@@ -12866,7 +13803,7 @@ async function handleCompletion(cfg, req, res, body, upstreamPath, opts) {
     // 同协议 → 完全走原来的透传路径（一个字节都不多绕）；不同协议 → 翻译请求体 + 换上游路径，
     // 并把 matrix 传给 forward，由它把响应翻回客户端的形状。
     const clientWire = responsesMode ? 'openai-responses' : 'openai-chat';
-    const upWire = resolveUpstreamWire(p, model, bodyHasImage(body)) || clientWire;
+    const upWire = resolveUpstreamWire(p, model, hasImage) || clientWire;
     const translating = upWire !== clientWire;
     let sendBody = attemptBody;
     let sendPath = upstreamPath.replace(/^\/v1/, '');
@@ -13172,7 +14109,9 @@ async function handleMessages(cfg, req, res, body) {
   let { eligible, reasons, tierSizes } = selectCandidates(candidates, catalogResults, model);
   // 多模态（2026-09-16）：请求里带图片时，只保留声明了图片能力的候选
   const imgStats = imageBlockStats(body);
-  if (imgStats.total > 0) {
+  // 审计修复（s07）：判定结果只算一次，路由过滤与模型映射共用（旧版每候选/每次 attempt 都重扫整个 messages）
+  const hasImage = imgStats.total > 0;
+  if (hasImage) {
     const vf = filterVisionCandidates(eligible, reasons, model);
     if (vf.dropped > 0) {
       log(`[route] ${model}: 请求含图片（本轮 ${imgStats.lastTurn} 张 / 历史 ${imgStats.history} 张）`
@@ -13224,6 +14163,27 @@ async function handleMessages(cfg, req, res, body) {
     rrCounters.set(model, n + 1);
     const start = n % ordered.length;
     if (start > 0) tryOrder = [...ordered.slice(start), ...ordered.slice(0, start)];
+  }
+
+  // 会话亲和（缓存友好）：与 handleCompletion 同一套语义（2026-11 审计 s03-①：这条路径
+  // 原来完全没接亲和，于是 Claude Code / DSH 最常走的 /v1/messages 永远命中不了上游缓存）。
+  // ⚠ 必须传**打码前**的原始 body：亲和键由 system + 首条用户消息哈希而成，
+  //   用 outBody 会让同一段对话在"含密钥"与"不含密钥"两轮之间换键。
+  // 位置在 roomy 之前：与 handleCompletion 的"亲和 → roomy"顺序一致，
+  // 且亲和表达的是"最好回这家"，语义强于体积。
+  const sessKey = sessionAffinityEnabled(cfg) ? sessionKeyOf(body, req) : null;
+  if (sessKey) {
+    const owner = sessionAffinityGet(sessKey);
+    if (owner) {
+      const i = tryOrder.findIndex((x) => x.id === owner);
+      if (i > 0) {
+        tryOrder = [tryOrder[i], ...tryOrder.slice(0, i), ...tryOrder.slice(i + 1)];
+        log(`[route] ${model}: 会话亲和 → ${owner} 提到首位（缓存热度；失败仍照常 failover）`);
+      } else if (i < 0) {
+        // 上次成功的那家这次不在候选里（被停用 / 不再声明该模型）→ 本轮重新学习即可
+        log(`[route] ${model}: 会话亲和的 ${owner} 已不在候选中 → 本轮重新选路`);
+      }
+    }
   }
 
   // ── 整体预算（2026-10-17）：见 requestBudgetMs 上方的事故说明 ──
@@ -13281,12 +14241,12 @@ async function handleMessages(cfg, req, res, body) {
     triedCount++;
     // 模型映射：逻辑名 → 该供应商的上游真实 ID（Anthropic 路径同样处理）；
     // 带图片时优先选声明了 vision 的那条上游 ID（见 upstreamIdFor）
-    const attemptBody = bodyForProvider(outBody, p, model, bodyHasImage(body));
+    const attemptBody = bodyForProvider(outBody, p, model, hasImage);
     const upModel = attemptBody.model;
     // 上游线协议：**逐模型 `api`** → 供应商 `protocol` → 跟随客户端（即 Anthropic 直通）。
     // 逐模型这一层是协议矩阵的前提：同一个供应商里不同模型可能分属不同协议
     //（实测 opencode-go：29 个 chat + 2 个 anthropic + 4 个 responses）。
-    const upWire = resolveUpstreamWire(p, model, bodyHasImage(body)) || 'anthropic-messages';
+    const upWire = resolveUpstreamWire(p, model, hasImage) || 'anthropic-messages';
     const toOpenAI = upWire === 'openai-chat';
     const toResponses = upWire === 'openai-responses';
     // 日志措辞刻意保持原样：直通时仍是 `(anthropic)`，只有真的跨协议才加 `→xxx`。
@@ -13333,6 +14293,8 @@ async function handleMessages(cfg, req, res, body) {
       log(`served ${model} via ${viaTag(p.id)} (anthropic)`);
       // 成功即自愈：撤掉可能存在的"这家不提供该模型"记忆（2026-10-29）。
       clearModelNotOffered(p.id, model);
+      // 写回会话亲和（与 handleCompletion 同一处语义）：下轮同会话优先回到这家。
+      if (sessKey) sessionAffinitySet(sessKey, p.id);
       logCall(`via=${viaTag(p.id)}`, 'ok');
       return;
     }
@@ -13459,6 +14421,22 @@ function upstreamBase(baseURL) {
 }
 
 function startServer(cfg) {
+  // 2026-11 审计 s02-② 的告警半边：authorized() 已经把占位 Key 判伪（fail-closed），
+  // 但那样用户只会看到"所有请求莫名 401" —— 必须在启动时**明说**原因。
+  // 只告警、不拒绝启动：宿主首启会拿示例配置播种（其中就是该占位值），
+  // 拒绝启动会让全新安装的网关永远起不来。网关照常起来供界面展示状态即可。
+  {
+    const k = typeof cfg.apiKey === 'string' ? cfg.apiKey.trim() : '';
+    if (!k || PLACEHOLDER_UPSTREAM_KEYS.has(k.toLowerCase())) {
+      const msg = (!k
+        ? 'apiKey 未设置'
+        : `apiKey 仍是示例占位值 ${k}`)
+        + ' → 所有 /v1 请求都会返回 401（该值是公开的，不能作为网关口令）。'
+        + '请编辑 ' + CONFIG_PATH + ' 里的 apiKey 后重启网关。';
+      try { log('[auth] ' + msg); } catch (_) { /* 日志本身失败不影响启动 */ }
+      try { console.error('[gateway] ' + msg); } catch (_) { /* 忽略 */ }
+    }
+  }
   // 工具数上限（见 trimToolsForUpstream 的说明）。顶层 `maxTools`：>0 启用裁剪、0 关闭、未设用缺省值。
   {
     const raw = Number(cfg && cfg.maxTools);
@@ -13544,7 +14522,8 @@ function startServer(cfg) {
           log(`[egress] ⚠ 配了 ${info.count} 个出口，但本进程没有 NODE_USE_ENV_PROXY=1`
             + ' → Node 不会使用 env 代理，轮换不会生效（需要宿主注入该变量）');
         } else {
-          log(`[egress] 出口轮换已启用：${info.count} 个出口，当前 ${info.active}，`
+          // s05-①：log() 不脱敏，这里对出口 URL 再兜一层（info.active 已经脱敏，双保险）
+          log(`[egress] 出口轮换已启用：${info.count} 个出口，当前 ${maskOutletUrl(info.active)}，`
             + `失败冷却 ${Math.round(outletCooldownMs / 60_000)} 分钟`);
         }
       }
@@ -14083,9 +15062,14 @@ function upsertGatewayInPatch(text, block) {
 }
 
 function writeDshConfig(args) {
+  // ⚠ 与模块级 argvGet 同一套校验（2026-11 审计 s02-⑤）：
+  // `--write-dsh --config --settings X` 这种漏传值时，旧写法会把 `--settings` 当成配置路径。
   const get = (flag) => {
     const i = args.indexOf(flag);
-    return i >= 0 && i + 1 < args.length ? args[i + 1] : undefined;
+    if (i < 0) return undefined;
+    const v = args[i + 1];
+    if (v === undefined || v === '' || v.startsWith('-')) return undefined;
+    return v;
   };
   const cfgPath = get('--config') || CONFIG_PATH;
   // 第四轮审计修复：尊重 DSH_HOME（与 plugin-snapshot / default-plugins / market / watchdog 一致）。
@@ -14339,11 +15323,60 @@ if (process.argv.includes('--write-dsh')) {
 } else {
   // 服务启动：--config / --log 可覆盖默认的 %APPDATA%\DSHDesktop 路径，
   // 使 dsh-app/桌面助手能把配置与日志指向自己的数据目录（否则误读/写旧位置）
+  //
+  // ⚠ 2026-11 审计 s02-⑤：**区分"没传开关"与"传了但没给值"**。
+  // 实验：`model-gateway.mjs --config --log x.log` 会在 cwd 里生成一个名叫 `--log` 的
+  // 配置模板，然后报"配置无法加载（--config --log）"—— 用户看到的是一个莫名的文件名，
+  // 而真正的原因是启动脚本里的变量展开成了空串、参数顺序拼错。这类"参数没写对"
+  // 绝不能降级成"配置文件坏了"，更不能带着默认路径继续跑、在别处写出垃圾文件。
+  const usage = '用法：model-gateway.mjs [--config <path>] [--log <path>]（或用 --write-dsh 写 dsh 配置）';
+  for (const flag of ['--config', '--log']) {
+    if (argvHas(flag) && argvGet(flag) === undefined) {
+      const msg = flag + ' 需要一个路径 —— ' + usage;
+      try { log(msg); } catch (_) { /* 日志本身失败也要退出 */ }
+      try { console.error('[gateway] ' + msg); } catch (_) { /* 忽略 */ }
+      process.exit(2);
+    }
+    // 不支持 `--config=<path>` 这种 `=` 形态（历史上就没支持过）。若不专门拦，
+    // argvGet 找不到该 token 会**静默回落到默认路径** —— 用户以为已指定，实际在写别处。
+    // 与其猜，不如直接说清楚该写成什么样子。
+    const eq = process.argv.find((a) => typeof a === 'string' && a.startsWith(flag + '='));
+    if (eq) {
+      const msg = '不支持 "' + eq + '" 这种写法，请改成 ' + flag + ' <path> —— ' + usage;
+      try { log(msg); } catch (_) { /* 日志本身失败也要退出 */ }
+      try { console.error('[gateway] ' + msg); } catch (_) { /* 忽略 */ }
+      process.exit(2);
+    }
+  }
   const cfgFromArg = argvGet('--config');
   if (cfgFromArg) CONFIG_PATH = cfgFromArg;
   const logFromArg = argvGet('--log');
   if (logFromArg) LOG_PATH = logFromArg;
+  // s02-④：LOG_PATH 到这里才是最终值（--log 会改掉它）→ 此时建目录，
+  // 否则默认的 `<APP_DIR>/logs/` 根本不存在，所有日志会被静默丢弃。
+  logDirReady = false;
+  ensureLogDir();
   const cfg = loadConfig();
+  // 2026-11 审计 s02-①③：**三支**，不能再用"真值/假值"二分。
+  // 旧实现把"刚生成模板"和"配置解析失败"挤进同一个 else，于是首次运行明明成功了，
+  // 却以 exit 2 + "配置无法加载"上报，stdout 与 stderr 自相矛盾，
+  // 宿主也把它记成"命令行/配置错误"（describeExitCode(2)）。
+  if (cfg && cfg.__created) {
+    // 模板已落盘：这不是故障，但也**不能改成 exit 0** ——
+    // describeExitCode(0) = "正常退出"，宿主会认为网关自己退了（M13 那个静默问题的反面）。
+    // 保持非 0，用专门文案说清"接下来该做什么"。
+    const msg = '已生成配置模板 ' + CONFIG_PATH + ' —— 请编辑 apiKey 与 providers 后重启网关（本次未启动服务）。';
+    try { log(msg); } catch (_) { /* 日志本身失败也要退出 */ }
+    try { console.error('[gateway] ' + msg); } catch (_) { /* 忽略 */ }
+    process.exit(2);
+  }
+  if (cfg && cfg.__error === 'config-template-write-failed') {
+    const msg = '无法写入配置模板 ' + CONFIG_PATH + '：' + (cfg.detail || '未知错误')
+      + ' → 请检查该路径的父目录是否可写（父路径指向已存在的文件时必然失败），或用 --config 指定其它位置。';
+    try { log(msg); } catch (_) { /* 日志本身失败也要退出 */ }
+    try { console.error('[gateway] ' + msg); } catch (_) { /* 忽略 */ }
+    process.exit(2);
+  }
   if (cfg) startServer(cfg);
   else {
     // ⚠⚠ 配置读不出来时**必须**以非 0 退出（2026-11-12 审计 M13）。
