@@ -46,7 +46,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 // 仅用于 WorkBuddy 的"静态加密凭据"：密钥必须由 WorkBuddy **自己的** Electron 二进制取回
 // （见 openWorkBuddyAuthText 的注释），本进程无法直接拿到。
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 
 // ⚠ 本文件是 dsh-app 网关引擎的**原样副本**（llm-gateway 拆分时整体搬入，功能一字未减）。
 // 与 dsh-app 版本的**唯一差异**是下面这一行的目录名：默认回退目录由 'DSHDesktop' 改为
@@ -4216,7 +4216,13 @@ function parseWorkBuddyAuth(text) {
  * `src/desktop-credential-protection.ts`，含活体验证记录）。
  */
 const WORKBUDDY_AT_REST_HELPER =
-  'process.stdout.write(String(process._linkedBinding(\'electron_browser_workbuddy_storage\').loggerGet()))';
+  '(async () => {'
+  + ' let v = process._linkedBinding(\'electron_browser_workbuddy_storage\').loggerGet();'
+  // ① 有的构建里 loggerGet() 返回的是 Promise（异步读 keychain），不 await 就会写出 "{}"。
+  + ' if (v && typeof v.then === \'function\') v = await v;'
+  // ② 有的构建返回对象而不是字符串，早先 String(v) 会写成 "[object Object]"。
+  + ' process.stdout.write(typeof v === \'string\' ? v : JSON.stringify(v));'
+  + '})()';
 
 /** 允许显式指定 WorkBuddy 的主程序（装机位置不标准时用）。 */
 const WORKBUDDY_ELECTRON_BIN_ENV = 'WORKBUDDY_ELECTRON_BIN';
@@ -4247,6 +4253,21 @@ function workbuddyElectronCandidates() {
     out.push(path.join(pf, 'WorkBuddy', 'WorkBuddy.exe'));
     out.push(path.join(pf86, 'WorkBuddy', 'WorkBuddy.exe'));
     if (lad) out.push(path.join(lad, 'Programs', 'WorkBuddy', 'WorkBuddy.exe'));
+    // 固定三条只是**快路径**；装在自选目录时全靠下面两条兜底（见各自注释）。
+    // 顺序：显式环境变量 → 固定路径 → 注册表 → 目录扫描。靠前的优先命中。
+    for (const p of workbuddyRegistryCandidates()) out.push(p);
+    for (const p of workbuddyScannedCandidates()) out.push(p);
+    // 去重：注册表与目录扫描必然与固定路径重叠，重复的候选会让同一次探测
+    // 把同一个 exe spawn 两遍（白等两个超时）。Windows 路径大小写不敏感。
+    const seen = new Set();
+    const uniq = [];
+    for (const p of out) {
+      const k = String(p || '').toLowerCase();
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      uniq.push(p);
+    }
+    return uniq;
   } else if (process.platform === 'darwin') {
     // 实测确认的名字在前（Electron），WorkBuddy 作为兜底
     out.push('/Applications/WorkBuddy.app/Contents/MacOS/Electron');
@@ -4255,6 +4276,111 @@ function workbuddyElectronCandidates() {
     if (homeApps) {
       out.push(path.join(homeApps, 'WorkBuddy.app', 'Contents', 'MacOS', 'Electron'));
       out.push(path.join(homeApps, 'WorkBuddy.app', 'Contents', 'MacOS', 'WorkBuddy'));
+    }
+  }
+  return out;
+}
+
+/**
+ * 从注册表里找 WorkBuddy 的安装位置（Windows）。
+ *
+ * ⚠ 为什么不能只靠固定路径：实测 WorkBuddy 5.11.3 的卸载项 `InstallLocation`
+ * **是空字符串**，真正可用的线索只有 `DisplayIcon`（`C:\Program Files\WorkBuddy\WorkBuddy.exe,0`）。
+ * 装在非默认盘/非默认目录（很常见：用户自选安装位置、绿色版、或者同时装了国内版与国际版）
+ * 时，固定三条路径全部不命中 → 表现为"别的电脑上 workbuddy 渠道永远不可用"，
+ * 而日志只会说"取不到静态加密密钥"，完全指不到安装位置。
+ *
+ * 这里用 `reg query`（系统自带，不引第三方依赖）读三个 hive，失败一律静默：
+ * 拿不到注册表不应该让整个探测报错。
+ */
+function workbuddyRegistryCandidates() {
+  if (process.platform !== 'win32') return [];
+  const keys = [
+    'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+    'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+    'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+  ];
+  /** 一个卸载项下可能出现的可执行文件路径字段。 */
+  const pathFields = ['DisplayIcon', 'InstallLocation', 'UninstallString'];
+  const seen = new Set();
+  const out = [];
+  const push = (p) => {
+    const v = String(p || '').trim();
+    if (!v) return;
+    const key = v.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(v);
+  };
+  for (const root of keys) {
+    let text = '';
+    try {
+      // 只取含 WorkBuddy 的 REG_SZ 值：`/s` 整棵树扫一遍要 700+ms（本机实测 70372 字符），
+      // 带 `/f` 后只剩几百字符。不存在的 hive 会以非零码退出 —— 静默跳过。
+      text = String(execFileSync('reg', ['query', root, '/s', '/f', 'WorkBuddy', '/t', 'REG_SZ'],
+        { timeout: 8_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' }) || '');
+    } catch { continue; }
+    // ⚠ 卸载项的子键名是**纯 GUID**，关键字只出现在值里（DisplayName / Comments / DisplayIcon …）。
+    // 本机实测：按"键名里有没有 WorkBuddy"判定时 registry 恒为空，功能等于没写 —— 必须按整段内容判定。
+    for (const block of text.split(/\r?\n(?=HKEY_)/)) {
+      if (!/workbuddy|codebuddy/i.test(block)) continue;
+      for (const line of block.split(/\r?\n/)) {
+        const m = /^\s+([A-Za-z]+)\s+REG_SZ\s+(.+?)\s*$/.exec(line);
+        if (!m) continue;
+        if (!pathFields.includes(m[1])) continue;
+        const v = m[2].replace(/^"|"$/g, '').replace(/,\s*-?\d+$/, '').trim();
+        if (!v) continue;
+        if (m[1] === 'UninstallString') {
+          // 天然形如 `"C:\…\Uninstall WorkBuddy.exe" /allusers`：去掉引号与 `.exe` 之后的尾巴，
+          // 再砍掉最后一段文件名，剩下的就是安装目录 → 允许拼主程序名。
+          // 直接拿整串当路径 existsSync 必然 false，白占一条候选（本机实测就是这种情况）。
+          const dir = v.replace(/^"+/, '').replace(/\.exe"?.*$/i, '').replace(/[\\/][^\\/]*$/, '');
+          if (!dir || !/[\\/]/.test(dir)) continue;
+          for (const dirName of ['WorkBuddy', 'WorkBuddy AI', 'CodeBuddy']) {
+            push(path.join(dir, dirName + '.exe'));
+          }
+          continue;
+        }
+        // InstallLocation 是目录（实测 WorkBuddy 5.11.3 为空串）→ 拼可执行文件名。
+        if (m[1] === 'InstallLocation' || !/\.exe$/i.test(v)) {
+          push(path.join(v, 'WorkBuddy.exe'));
+          push(path.join(v, 'WorkBuddy AI.exe'));
+          continue;
+        }
+        push(v);
+      }
+    }
+  }
+  return out;
+}
+/**
+ * 扫常见安装目录（Windows）。
+ *
+ * 只读一层子目录名、**不做递归**：安装位置再怪，也总是落在
+ * `%LOCALAPPDATA%\Programs`、`%ProgramFiles%`、`%ProgramFiles(x86)%` 这几处的某个子目录里，
+ * 名字可能带版本后缀/渠道后缀（`WorkBuddy 5.11.3`、`WorkBuddyAI`、`CodeBuddy*`）。
+ * 递归扫描会让每次冷启动都遍历整块磁盘，代价远大于收益。
+ */
+function workbuddyScannedCandidates() {
+  if (process.platform !== 'win32') return [];
+  const roots = [
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs') : '',
+    process.env.LOCALAPPDATA || '',
+    process.env.ProgramFiles || 'C:\\Program Files',
+    process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+  ].filter(Boolean);
+  const exeNames = ['WorkBuddy.exe', 'WorkBuddy AI.exe', 'CodeBuddy.exe'];
+  const out = [];
+  for (const root of roots) {
+    let entries = [];
+    try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (!/workbuddy|codebuddy/i.test(ent.name)) continue;
+      for (const exe of exeNames) {
+        const full = path.join(root, ent.name, exe);
+        try { if (fs.existsSync(full)) out.push(full); } catch { /* 权限不足等，忽略 */ }
+      }
     }
   }
   return out;
@@ -4296,6 +4422,91 @@ const WORKBUDDY_AT_REST_TIMEOUT_MS = (() => {
   const n = Number(process.env.DSH_GATEWAY_WB_KEY_TIMEOUT_MS);
   return Number.isFinite(n) && n > 0 ? n : 15_000;
 })();
+
+/**
+ * 一句话给出**这次失败该怎么处理**。
+ *
+ * ⚠ 原来无论什么原因都只说"可设环境变量 WORKBUDDY_ELECTRON_BIN"，于是
+ * "装了新版 WorkBuddy 但装到了自选目录"和"根本没装 WorkBuddy"得到同一句提示，
+ * 用户只能去猜。这里按尝试结果的形状分流：
+ *   · 全是"不存在"        → 根本没装（或装在移动盘/网络盘上没挂载）→ 先装 WorkBuddy
+ *   · 有"spawn 失败/超时"  → exe 在但跑不起来（被杀软拦、权限、32/64 位不匹配）→ 手动指路径
+ *   · 有"payload 形状不对" → 装了但版本过旧/未登录 → 升级并登录一次 WorkBuddy
+ */
+function workbuddyProbeHint(tried) {
+  const hasBadBinding = tried.some((t) => /binding|loggerGet|_linkedBinding/i.test(t));
+  const hasBadPayload = tried.some((t) => /payload|version|无输出|不是 JSON/i.test(t));
+  const hasSpawnErr = tried.some((t) => /spawn|ENOENT|EACCES|timed? ?out|超时|失败/i.test(t) && !/不存在/.test(t));
+  const tail = `也可在该账户配置里直接写 apiKey（绕过桌面凭据，最省事）。`;
+  if (hasBadBinding) {
+    // 典型：`No such binding was linked` / `Cannot read properties of undefined (reading 'loggerGet')`。
+    // 说明那个 exe **不是** WorkBuddy（或版本差异太大，私有绑定改了名）。
+    return '找到的程序里没有 WorkBuddy 的私有存储绑定（loggerGet）—— 多半指错了程序或版本过旧：'
+      + '请升级 WorkBuddy 到最新版并登录一次；'
+      + `若 WorkBuddy 装在非默认目录，设环境变量 ${WORKBUDDY_ELECTRON_BIN_ENV} 指向 WorkBuddy.exe。` + tail;
+  }
+  if (hasBadPayload) {
+    return '候选程序都跑起来了但拿不到 version:1 payload —— 多半是 WorkBuddy 版本过旧或尚未登录：'
+      + '请打开 WorkBuddy 登录一次并升级到最新版，再重启本网关。'
+      + `若仍不行，设环境变量 ${WORKBUDDY_ELECTRON_BIN_ENV} 指向 WorkBuddy 主程序。` + tail;
+  }
+  if (hasSpawnErr) {
+    return '候选程序存在但启动失败（杀软拦截/权限不足/位数不匹配）：'
+      + `请设环境变量 ${WORKBUDDY_ELECTRON_BIN_ENV} 指向 WorkBuddy 主程序。` + tail;
+  }
+  return '这些位置都没有 WorkBuddy 主程序 —— 若确实装了，说明装在非默认目录：'
+    + `请设环境变量 ${WORKBUDDY_ELECTRON_BIN_ENV} 指向 WorkBuddy.exe。` + tail;
+}
+
+/**
+ * 把"拿到了 stdout 但不是 version:1 payload"翻译成人能看懂的一句话。
+ *
+ * ⚠ 原来这里只有一句 `返回的不是 version:1 payload`，于是用户在**别的机器**上
+ * 只能看到这句话，完全无法区分下面这几种完全不同的故障：
+ *   · 那个 exe 根本不是 WorkBuddy（用户自己指了个别的 Electron 程序）
+ *   · WorkBuddy 版本过旧 / 打包方式不同 → 绑定里没有 `loggerGet`
+ *   · WorkBuddy 装了但没登录 → payload 是 `{"version":1}` 却没有 `atRestSecretKey`
+ *   · payload 是别的形状（例如 `{error:...}` / 字符串 / 已废弃的字段名）
+ * 这三种的处置方式完全不同（换程序 / 升级 / 登录），所以必须把 stdout 的
+ * **形状**（长度、是否 JSON、有哪些键、前若干可见字符）带进错误信息。
+ *
+ * 只输出头部片段，且这里的内容本来就只在用户点开"账户详情"时才看得到 ——
+ * payload 里的 `atRestSecretKey` 永远不会出现在这里（命中 `version:1` + 有 key
+ * 的分支在上面已经 return 了）。
+ */
+function describeWorkbuddyBadPayload(stdout, payload) {
+  const text = String(stdout || '').trim();
+  if (!text) {
+    // ⚠ 空 stdout 有**两种**完全不同的原因，旧文案把它们混成一句"不是 version:1 payload"：
+    //   ① 这个 exe 根本不是 Electron 程序（用户指错了）；
+    //   ② 它是 Electron，但构建时**关掉了 `ELECTRON_RUN_AS_NODE` fuse**（新版本为了
+    //      防"拿任意 JS 跑进 App 进程"把它关了）→ 我们传的脚本被忽略、进程拉起 GUI、
+    //      stdout 一个字节都没有。
+    //   ②在用户看来和"WorkBuddy 没装"一模一样，但处置方式完全不同（换/降级版本 vs 指路径）。
+    return '无输出（进程起来了但 stdout 为空）：这个 exe 要么不是 Electron 程序，'
+      + '要么它的构建关闭了 ELECTRON_RUN_AS_NODE（新版 WorkBuddy 可能如此）——'
+      + '这种版本无法在进程外取密钥，请在该账户里直接写 apiKey';
+  }
+  if (!payload || typeof payload !== 'object') {
+    return '输出不是 JSON 对象（长度 ' + text.length + '）：' + JSON.stringify(text.slice(0, 120));
+  }
+  const keys = Object.keys(payload).slice(0, 6).join(',');
+  // ⚠ 空对象 `{}` 是本项目真实踩过的坑：某些构建里 `loggerGet()` 返回的是 **Promise**，
+  // 旧 helper 直接 `JSON.stringify(Promise)` 得到 `"{}"` —— 于是用户看到的就是
+  // "返回的不是 version:1 payload"，而真正的原因是"少了 await"。
+  if (!keys) {
+    return 'payload 是空对象 {}：多半是 loggerGet() 返回了 Promise 而没 await'
+      + '（本版已修；若仍出现说明该版本是别的异步形态）——请升级 WorkBuddy 后重试，'
+      + '或直接在该账户里写 apiKey';
+  }
+  if (payload.version !== undefined && payload.version !== 1) {
+    return 'payload version=' + JSON.stringify(payload.version) + '（需要 1），键：' + (keys || '(空)');
+  }
+  if (payload.version === 1 && typeof payload.atRestSecretKey !== 'string') {
+    return 'payload 是 version:1 但没有 atRestSecretKey（WorkBuddy 未登录或密钥未初始化），键：' + (keys || '(空)');
+  }
+  return '返回的不是 version:1 payload（长度 ' + text.length + '，键：' + (keys || '(空)') + '）';
+}
 
 /** 跑一次 WorkBuddy 自己的 exe，取回 payload。 */
 function probeWorkBuddyAtRest() {
@@ -4339,13 +4550,23 @@ function probeWorkBuddyAtRest() {
           }, (err, so) => (err ? reject(err) : resolve(String(so))));
         });
       } catch (e) {
-        tried.push(exe + '(' + ((e && e.message) || 'spawn 失败').slice(0, 60) + ')');
+        // ⚠ 这里带上 stderr：`_linkedBinding` 在**没有那个私有绑定**的版本上会抛
+        //   "No such binding was linked"，而 stdout 是空的 —— 旧实现只在上面那句
+        //   通用的"返回的不是 version:1 payload"里体现，用户完全看不出是"绑定名变了"。
+        //   有了 stderr 摘要，"版本过旧/绑定改名"与"exe 不是 WorkBuddy"就能一眼分开。
+        const errText = String((e && (e.stderr || e.message)) || 'spawn 失败').replace(/\s+/g, ' ').trim();
+        tried.push(exe + '(' + errText.slice(0, 140) + ')');
         continue;
       }
       let payload = null;
       try { payload = JSON.parse(stdout.trim()); } catch { /* 不是 JSON */ }
+      // 双重编码兜底：有些版本/某些打包方式下 `loggerGet()` 返回的是一个**字符串化的 JSON**
+      // （甚至被我们的 helper JSON.stringify 之后再套一层），parse 第一次得到的是 string。
+      if (typeof payload === 'string') {
+        try { payload = JSON.parse(payload); } catch { /* 就真的只是一段文本 */ }
+      }
       if (!payload || payload.version !== 1 || typeof payload.atRestSecretKey !== 'string') {
-        tried.push(exe + '(返回的不是 version:1 payload)');
+        tried.push(exe + '(' + describeWorkbuddyBadPayload(stdout, payload) + ')');
         continue;
       }
       const secret = payload.atRestSecretKey;
@@ -4365,8 +4586,12 @@ function probeWorkBuddyAtRest() {
       return keyId;
     }
     // 全部候选都失败 → 记冷却，避免**每个请求**都把候选串行重跑一遍（见 cooldown 注释）
-    const err = '取不到 WorkBuddy 静态加密密钥。已尝试：' + tried.join('；')
-      + `。可设环境变量 ${WORKBUDDY_ELECTRON_BIN_ENV} 指向 WorkBuddy 主程序。`;
+    //
+    // 候选变多之后这里可能很长（注册表 + 目录扫描会带进来一批"根本不存在"的路径），
+    // 而这条消息会原样出现在 GUI 的账户详情里、并进日志 —— 只保留前 8 条，省略的给个计数。
+    const shown = tried.slice(0, 8).join('；') + (tried.length > 8 ? `；…另 ${tried.length - 8} 个候选未列出` : '');
+    const err = '取不到 WorkBuddy 静态加密密钥。已尝试：' + shown
+      + `。${workbuddyProbeHint(tried)}`;
     workbuddyAtRestLastError = err;
     workbuddyAtRestCooldownUntil = Date.now() + WORKBUDDY_AT_REST_FAIL_COOLDOWN_MS;
     if (WORKBUDDY_AT_REST_FAIL_COOLDOWN_MS > 0) {

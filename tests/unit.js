@@ -2218,4 +2218,99 @@ t('checkOutboundTarget：IPv4-mapped IPv6 不得绕过内网闸门（M10 复核�
   }
 });
 
+t('WorkBuddy 取密钥：helper 必须兼容 loggerGet 返回 Promise/对象（别机"取不到密钥"的真实成因之一）', async () => {
+  // 背景（2026-12-03）：1.0.27 在别人的电脑上报
+  //   `…\Programs\WorkBuddy\WorkBuddy.exe(返回的不是 version:1 payload)`
+  // 而本机一切正常。根因之一是 helper 把 loggerGet() 的返回值**当成字符串**：
+  // 某些构建里它返回 Promise，`JSON.stringify(Promise)` 得到 `"{}"`，
+  // 落进"不是 version:1 payload"分支 —— 错误信息指向 payload 形状，实际是少了 await。
+  //
+  // 这条守卫盯的是**实现形态**：只要有人把 helper 改回同步 `String(v)`，这里就红。
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'gateway', 'model-gateway.mjs'), 'utf8');
+  const start = src.indexOf('const WORKBUDDY_AT_REST_HELPER =');
+  const tail = "'})()';";
+  const end = src.indexOf(tail, start);
+  assert.ok(start > 0 && end > start, '应能在引擎里定位 WORKBUDDY_AT_REST_HELPER');
+
+  // ⚠ 切片以换行开头，直接 `return` + 表达式会被 ASI 截成 `return;` → 必须包一层括号。
+  const expr = src.slice(start + 'const WORKBUDDY_AT_REST_HELPER ='.length, end + tail.length - 1);
+  // eslint-disable-next-line no-new-func
+  const helper = new Function('return (' + expr + '\n)')();
+  assert.strictEqual(typeof helper, 'string', 'helper 必须是可执行的脚本字符串');
+
+  const payload = { version: 1, atRestSecretKey: Buffer.alloc(32, 7).toString('base64') };
+  const runWith = async (ret) => {
+    let out = '';
+    const fakeProcess = {
+      _linkedBinding: () => ({ loggerGet: () => ret }),
+      stdout: { write: (s) => { out += s; } },
+    };
+    // eslint-disable-next-line no-new-func
+    const fn = new Function('process', 'JSON', 'return (async (process, JSON) => ' + helper + ')(process, JSON);');
+    await fn(fakeProcess, JSON);
+    return out;
+  };
+  const parseOk = (out) => {
+    try {
+      const p = JSON.parse(out);
+      return !!p && p.version === 1 && typeof p.atRestSecretKey === 'string';
+    } catch { return false; }
+  };
+
+  assert.ok(parseOk(await runWith(JSON.stringify(payload))), 'loggerGet 返回字符串时必须能解析');
+  assert.ok(parseOk(await runWith(payload)), 'loggerGet 返回对象时必须能解析（旧实现写出 [object Object]）');
+  assert.ok(parseOk(await runWith(Promise.resolve(payload))),
+    'loggerGet 返回 Promise 时必须 await —— 旧实现写出 "{}"，报错会误指向 payload 形状');
+  assert.ok(parseOk(await runWith(Promise.resolve(JSON.stringify(payload)))), 'Promise<string> 同样必须能解析');
+});
+
+t('WorkBuddy 取密钥：失败提示必须能区分"没装/指错程序/版本旧/绑了 Promise"', () => {
+  // 直接从源码抽两个纯函数求值（引擎顶层会读配置，不能整体加载）。
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'gateway', 'model-gateway.mjs'), 'utf8');
+  const a = src.indexOf('function workbuddyProbeHint');
+  const b = src.indexOf('/** 跑一次 WorkBuddy 自己的 exe，取回 payload。 */');
+  assert.ok(a > 0 && b > a, '应能在引擎里定位 workbuddyProbeHint / describeWorkbuddyBadPayload');
+  // eslint-disable-next-line no-new-func
+  const mod = new Function(
+    'const WORKBUDDY_ELECTRON_BIN_ENV = "WORKBUDDY_ELECTRON_BIN";\n'
+    + src.slice(a, b)
+    + '\nreturn { workbuddyProbeHint, describeWorkbuddyBadPayload };',
+  )();
+
+  const { workbuddyProbeHint, describeWorkbuddyBadPayload } = mod;
+
+  // ① 三种失败形态必须给出**不同**的处置建议，否则用户只能猜。
+  const missing = workbuddyProbeHint(['C:\\a\\WorkBuddy.exe(不存在)', 'C:\\b\\WorkBuddy.exe(不存在)']);
+  const badBinding = workbuddyProbeHint(['C:\\a\\WorkBuddy.exe(No such binding was linked)']);
+  const badPayload = workbuddyProbeHint(['C:\\a\\WorkBuddy.exe(payload version=2（需要 1），键：version)']);
+  assert.ok(/非默认目录|没装|没有 WorkBuddy 主程序/.test(missing), '全"不存在"应提示装在非默认目录：' + missing);
+  assert.ok(/绑定|版本过旧/.test(badBinding), '绑定缺失应提示版本/指错程序：' + badBinding);
+  assert.ok(/version:1|版本过旧|登录/.test(badPayload), 'payload 形状不对应提示升级/登录：' + badPayload);
+  assert.notStrictEqual(badBinding, badPayload, '不同成因不得给出同一句提示');
+  // 每种提示都必须给出可行动的出路
+  for (const s of [missing, badBinding, badPayload]) {
+    assert.ok(/apiKey/.test(s), '提示里必须包含"直接写 apiKey"这条最省事的出路：' + s);
+  }
+
+  // ② 空 stdout / 空对象 / 缺 key / version 不对，四种形状文案必须互不相同。
+  const empty = describeWorkbuddyBadPayload('', null);
+  const emptyObj = describeWorkbuddyBadPayload('{}', {});
+  const noKey = describeWorkbuddyBadPayload('{"version":1}', { version: 1 });
+  const badVer = describeWorkbuddyBadPayload('{"version":2}', { version: 2 });
+  const texts = [empty, emptyObj, noKey, badVer];
+  assert.strictEqual(new Set(texts).size, 4, '四种坏 payload 必须给出四句不同的说明：' + JSON.stringify(texts));
+  assert.ok(/Promise|await/.test(emptyObj), '空对象必须点名"可能是 Promise 没 await"（本项目真实踩过的坑）：' + emptyObj);
+  assert.ok(/ELECTRON_RUN_AS_NODE|不是 Electron/.test(empty), '空 stdout 必须点名 fuse/非 Electron：' + empty);
+  // 文案里绝不能带出密钥**值**（字段名 atRestSecretKey 出现在"缺 key"的说明里是正常的，
+  // 所以只断言真正的密钥材料不出现：40 字符以上的 base64 串）。
+  const fakeSecret = Buffer.alloc(32, 0x2a).toString('base64');   // 44 字符
+  const withSecret = describeWorkbuddyBadPayload(
+    JSON.stringify({ version: 2, atRestSecretKey: fakeSecret }),
+    { version: 2, atRestSecretKey: fakeSecret },
+  );
+  for (const s of [...texts, withSecret]) {
+    assert.ok(!/[A-Za-z0-9+/]{40,}={0,2}/.test(s), '诊断文案不得回显密钥材料（base64 长串）：' + s);
+  }
+});
+
 run();
