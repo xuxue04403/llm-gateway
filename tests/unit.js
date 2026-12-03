@@ -2313,4 +2313,60 @@ t('WorkBuddy 取密钥：失败提示必须能区分"没装/指错程序/版本�
   }
 });
 
+t('WorkBuddy 取密钥：5.12+ 的 WorkBuddy.exe 是启动器，必须能认出来并优先挑 Electron 主体', () => {
+  // 背景（2026-12-03，真实现场）：另一台电脑上装了 WorkBuddy **5.12.2**，日志是
+  //   C:\Users\xue.xu\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe(
+  //     输出不是 JSON 对象（长度 100）：
+  //     "activation-log launch version=5.12.2 pendingRevision=0
+  //      activation-log launch child-started pid=18060")
+  // 即那个 exe **确实跑起来了**，但它是新版引入的**启动器**，不认 ELECTRON_RUN_AS_NODE，
+  // 只会拉起真身就退出 —— 真正的 Electron 在子目录里（约 150–200 MB）。
+  //
+  // 三个必须同时成立的性质：
+  //   ① 启动器的输出被单独命名（否则用户看到"不是 JSON"无从下手）；
+  //   ② hint 必须指向"去子目录找工作 / 指向那个大文件"，**不能**说成"升级并登录"；
+  //   ③ 候选排序必须让 Electron 主体（有同级 resources/app.asar 的大文件）排在启动器之前 ——
+  //      spawn 启动器的副作用是**在用户机器上真的弹出 WorkBuddy 主界面**。
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'gateway', 'model-gateway.mjs'), 'utf8');
+  const a = src.indexOf('function workbuddyProbeHint');
+  const b = src.indexOf('/** 跑一次 WorkBuddy 自己的 exe，取回 payload。 */');
+  assert.ok(a > 0 && b > a, '应能定位 workbuddyProbeHint / describeWorkbuddyBadPayload');
+  // eslint-disable-next-line no-new-func
+  const mod = new Function('const WORKBUDDY_ELECTRON_BIN_ENV = "WORKBUDDY_ELECTRON_BIN";\n'
+    + src.slice(a, b) + '\nreturn { workbuddyProbeHint, describeWorkbuddyBadPayload };')();
+  const { workbuddyProbeHint, describeWorkbuddyBadPayload } = mod;
+
+  const launcherOut = 'activation-log launch version=5.12.2 pendingRevision=0\n'
+    + 'activation-log launch child-started pid=18060';
+  const desc = describeWorkbuddyBadPayload(launcherOut, null);
+  assert.ok(/启动器/.test(desc), '启动器输出必须被单独识别成"启动器"：' + desc);
+  assert.ok(!/不是 JSON 对象/.test(desc), '不应再笼统地说"不是 JSON 对象"：' + desc);
+
+  const hint = workbuddyProbeHint(['C:\\x\\WorkBuddy.exe(' + desc + ')']);
+  assert.ok(/启动器/.test(hint), 'hint 必须点明这是启动器：' + hint);
+  assert.ok(/WORKBUDDY_ELECTRON_BIN/.test(hint), 'hint 必须给出显式指定路径这条出路：' + hint);
+  assert.ok(/子目录|150|200/.test(hint), 'hint 必须告诉用户真身在子目录/体积多大：' + hint);
+  assert.ok(!/升级到最新版/.test(hint), '启动器问题不是"版本过旧"，不得给出升级建议：' + hint);
+  assert.ok(/apiKey/.test(hint), 'hint 仍须保留"直接写 apiKey"这条最省事的出路：' + hint);
+
+  // 排序：Electron 主体（体积够大 + 同级 app.asar）必须严格排在启动器/修复器之前。
+  const c = src.indexOf('function workbuddyElectronCandidates');
+  const d = src.indexOf('/** 自留副本路径');
+  assert.ok(c > 0 && d > c, '应能定位候选构造区');
+  // ⚠ 切片起点必须取 `function workbuddyElectronCandidates`，不能取 MIN_BYTES 的注释块：
+  // 那个常量定义在候选函数**之后**，从它开始切会把真正要检查的排序语句切掉（曾因此假红）。
+  const body = src.slice(c, d);
+  assert.ok(/workbuddyElectronScore/.test(body), '候选区必须有体积/asar 判据');
+  // 断言排序**本身**：仓库里别处也有 `.sort(`，用 /sort\(/ 兜会永远绿。
+  // 这里钉的是「按 rank 降序、同分保持原序」这条具体实现。
+  assert.ok(/\.sort\(\(a, b\) => \(b\.r - a\.r\) \|\| \(a\.i - b\.i\)\)/.test(body),
+    '候选必须按 Electron 主体优先排序（否则会先 spawn 启动器、真的弹出主界面）');
+  // 阈值本身要落在合理区间：不能小到把启动器(0.3 MB)/辅助程序当 Electron，
+  // 也不能大到把 150–200 MB 的真身排除掉。
+  const th = /WORKBUDDY_ELECTRON_MIN_BYTES = (\d+) \* 1024 \* 1024/.exec(body);
+  assert.ok(th, '阈值必须是可读的 N * 1024 * 1024 形式');
+  const mb = Number(th[1]);
+  assert.ok(mb >= 40 && mb <= 100, '阈值应在 40–100 MB 之间（实测真身 195 MB、启动器 0.3 MB）：' + mb);
+});
+
 run();

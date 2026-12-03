@@ -4254,9 +4254,12 @@ function workbuddyElectronCandidates() {
     out.push(path.join(pf86, 'WorkBuddy', 'WorkBuddy.exe'));
     if (lad) out.push(path.join(lad, 'Programs', 'WorkBuddy', 'WorkBuddy.exe'));
     // 固定三条只是**快路径**；装在自选目录时全靠下面两条兜底（见各自注释）。
-    // 顺序：显式环境变量 → 固定路径 → 注册表 → 目录扫描。靠前的优先命中。
+    // 顺序：显式环境变量 → 固定路径 → 注册表 → 目录扫描 → 邻居/子目录展开。
     for (const p of workbuddyRegistryCandidates()) out.push(p);
     for (const p of workbuddyScannedCandidates()) out.push(p);
+    // 最后一步：从上面所有候选的**所在目录**再找一层，把真正的 Electron 主体挖出来。
+    // 没有它，5.12+ 的机器会一直拿启动器当 Electron 试（见 workbuddyExpandedCandidates 的注释）。
+    for (const p of workbuddyExpandedCandidates(out.slice())) out.push(p);
     // 去重：注册表与目录扫描必然与固定路径重叠，重复的候选会让同一次探测
     // 把同一个 exe spawn 两遍（白等两个超时）。Windows 路径大小写不敏感。
     const seen = new Set();
@@ -4267,7 +4270,16 @@ function workbuddyElectronCandidates() {
       seen.add(k);
       uniq.push(p);
     }
-    return uniq;
+    // ⚠ 排序：**像 Electron 主体的排前面**。
+    // 这条不只是性能 —— 5.12+ 的启动器被 spawn 时会在用户机器上真的拉起 WorkBuddy 主界面
+    //（`child-started pid=…`），而且必然拿不到 payload，白等到超时。
+    // 显式指定的路径永远排第一（用户说哪个就试哪个，哪怕体积不像）。
+    const explicitKey = explicit.toLowerCase();
+    const rank = (p) => (String(p).toLowerCase() === explicitKey ? 4 : workbuddyElectronScore(p));
+    return uniq
+      .map((p, i) => ({ p, i, r: rank(p) }))
+      .sort((a, b) => (b.r - a.r) || (a.i - b.i))
+      .map((x) => x.p);
   } else if (process.platform === 'darwin') {
     // 实测确认的名字在前（Electron），WorkBuddy 作为兜底
     out.push('/Applications/WorkBuddy.app/Contents/MacOS/Electron');
@@ -4386,6 +4398,90 @@ function workbuddyScannedCandidates() {
   return out;
 }
 
+/**
+ * Electron 主体的**最小体积**。
+ *
+ * ⚠ 为什么需要这条判据：WorkBuddy 5.12.x 起，装进
+ * `%LOCALAPPDATA%\Programs\WorkBuddy\WorkBuddy.exe` 的那个 exe **不再是 Electron 本体**，
+ * 而是新版引入的**启动器**：它只打印
+ *   `activation-log launch version=5.12.2 pendingRevision=0`
+ *   `activation-log launch child-started pid=18060`
+ * 然后拉起真正的子进程就退出。启动器**不认** `ELECTRON_RUN_AS_NODE`，
+ * 所以它永远不会吐出 payload —— 现场日志里"输出不是 JSON 对象（长度 100）"就是这个原因。
+ * 而旧版的真身是一个 195 MB 的 Electron 二进制，两者体积差 600 倍以上，可作廉价判据。
+ *
+ * 本机实测（5.11.3，Program Files）：`WorkBuddy.exe` 195.1 MB（Electron 真身）、
+ * `RepairApp.exe` 0.3 MB、`Uninstall WorkBuddy.exe` 0.3 MB。
+ * 阈值取 60 MB：比任何 Electron 构建都小得多，又远大于启动器/修复器。
+ */
+const WORKBUDDY_ELECTRON_MIN_BYTES = 60 * 1024 * 1024;
+
+/**
+ * 给一个候选 exe 打分，用来决定**先试哪个**。
+ *
+ *   3 = 体积像 Electron 主体，且同级有 `resources/app.asar`（最像真身）
+ *   2 = 体积像 Electron 主体
+ *   1 = 存在但体积不像 Electron（多半是启动器/修复器/卸载器）
+ *   0 = 不存在或读不到
+ *
+ * 排序是必须的：启动器一旦被先 spawn，除了必然失败，还会**在用户机器上真的拉起
+ * WorkBuddy 主界面**（`child-started pid=…`），并且要等到超时才收尾。
+ */
+function workbuddyElectronScore(exe) {
+  let st = null;
+  try { st = fs.statSync(exe); } catch { return 0; }
+  if (!st.isFile() || st.size < WORKBUDDY_ELECTRON_MIN_BYTES) return 1;
+  let hasAsar = false;
+  try { hasAsar = fs.existsSync(path.join(path.dirname(exe), 'resources', 'app.asar')); } catch { /* 忽略 */ }
+  return hasAsar ? 3 : 2;
+}
+
+/**
+ * 从候选 exe 的**所在目录**再往外找一层，把真正的 Electron 主体揪出来。
+ *
+ * 背景见 {@link WORKBUDDY_ELECTRON_MIN_BYTES}：5.12+ 的安装目录里，被注册表/目录扫描
+ * 带出来的 `WorkBuddy.exe` 可能只是门面，真身在带版本号的子目录里
+ *（`app-5.12.2\WorkBuddy.exe` 这类 electron-updater 布局）。
+ *
+ * 只读**一层**子目录：再多就得遍历整块盘，代价远大于收益。
+ */
+function workbuddyExpandedCandidates(seeds) {
+  if (process.platform !== 'win32') return [];
+  const dirs = new Set();
+  for (const p of seeds) {
+    const d = path.dirname(String(p || ''));
+    if (!d || d === '.' ) continue;
+    try { if (fs.statSync(d).isDirectory()) dirs.add(d); } catch { /* 目录不存在 → 跳过 */ }
+  }
+  const out = [];
+  const seen = new Set();
+  const consider = (full) => {
+    const k = full.toLowerCase();
+    if (seen.has(k)) return;
+    seen.add(k);
+    if (workbuddyElectronScore(full) >= 2) out.push(full);
+  };
+  for (const dir of dirs) {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    // ① 同目录（最常见：升级把启动器放在真身旁边）
+    for (const ent of entries) {
+      if (ent.isFile() && /\.exe$/i.test(ent.name)) consider(path.join(dir, ent.name));
+    }
+    // ② 一层子目录（electron-updater 的 `app-<版本>` 布局）
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const sub = path.join(dir, ent.name);
+      let inner = [];
+      try { inner = fs.readdirSync(sub, { withFileTypes: true }); } catch { continue; }
+      for (const e2 of inner) {
+        if (e2.isFile() && /\.exe$/i.test(e2.name)) consider(path.join(sub, e2.name));
+      }
+    }
+  }
+  return out;
+}
+
 /** keyId → 已解出的 atRestSecretKey（只在内存里）。 */
 const workbuddyAtRestKeys = new Map();   // keyId → Buffer
 let workbuddyAtRestProbe = null;         // 单飞：并发请求共享一次探测
@@ -4435,9 +4531,19 @@ const WORKBUDDY_AT_REST_TIMEOUT_MS = (() => {
  */
 function workbuddyProbeHint(tried) {
   const hasBadBinding = tried.some((t) => /binding|loggerGet|_linkedBinding/i.test(t));
+  // ⚠ 启动器要**先于** hasBadPayload 判定：它的输出（`activation-log launch …`）也算"不是 JSON"，
+  // 会被 hasBadPayload 命中，于是给出"升级并登录"这种完全无关的建议。
+  const hasLauncher = tried.some((t) => /activation-log|child-started|launch version/i.test(t));
   const hasBadPayload = tried.some((t) => /payload|version|无输出|不是 JSON/i.test(t));
   const hasSpawnErr = tried.some((t) => /spawn|ENOENT|EACCES|timed? ?out|超时|失败/i.test(t) && !/不存在/.test(t));
   const tail = `也可在该账户配置里直接写 apiKey（绕过桌面凭据，最省事）。`;
+  if (hasLauncher) {
+    return '找到的 WorkBuddy.exe 是**启动器**而不是 Electron 本体'
+      + '（它只打印 activation-log 然后拉起子进程，不认 ELECTRON_RUN_AS_NODE）——'
+      + '新版本（5.12+）把启动器放在了安装目录根部，真正的 Electron 在带版本号的子目录里。'
+      + '本版会自动往子目录里找；若仍失败，请把环境变量 '
+      + `${WORKBUDDY_ELECTRON_BIN_ENV} 指向那个**大约 150–200 MB** 的 WorkBuddy.exe。` + tail;
+  }
   if (hasBadBinding) {
     // 典型：`No such binding was linked` / `Cannot read properties of undefined (reading 'loggerGet')`。
     // 说明那个 exe **不是** WorkBuddy（或版本差异太大，私有绑定改了名）。
@@ -4488,6 +4594,13 @@ function describeWorkbuddyBadPayload(stdout, payload) {
       + '这种版本无法在进程外取密钥，请在该账户里直接写 apiKey';
   }
   if (!payload || typeof payload !== 'object') {
+    // ⚠ 5.12+ 的启动器专有形态：拉子进程前往 stdout 吐两行 `activation-log launch …`。
+    //   认出来就能直接说清"这不是 Electron 本体"，而不是让用户去猜"为什么不是 JSON"。
+    if (/activation-log|child-started/i.test(text)) {
+      return '这个 exe 是 WorkBuddy 的启动器（只打印 activation-log 就拉起子进程），不是 Electron 本体——'
+        + '它不认 ELECTRON_RUN_AS_NODE，拿不到 payload。真身在安装目录的子目录里（约 150–200 MB）'
+        + '（长度 ' + text.length + '）';
+    }
     return '输出不是 JSON 对象（长度 ' + text.length + '）：' + JSON.stringify(text.slice(0, 120));
   }
   const keys = Object.keys(payload).slice(0, 6).join(',');
@@ -4536,7 +4649,19 @@ function probeWorkBuddyAtRest() {
       throw new Error(msg);
     }
     const tried = [];
-    for (const exe of workbuddyElectronCandidates()) {
+    // ⚠ 先筛一层：只要候选里**有真正的 Electron 主体**（体积判据见
+    //   WORKBUDDY_ELECTRON_MIN_BYTES），就完全不 spawn 那几个"启动器/修复器/卸载器"。
+    //   不是为了省时间 —— 5.12+ 的启动器被 spawn 会**在用户机器上真的弹出 WorkBuddy 主界面**
+    //   并留下子进程（现场日志里的 `child-started pid=18060`），对用户是明显的副作用。
+    const candidates = workbuddyElectronCandidates();
+    // 三档收窄，尽量不让"长得像但不是"的程序被 spawn：
+    //   ① 有 resources/app.asar 同级（真正的 Electron 主应用，本机得分 3）
+    //   ② 仅体积像（得分 2）—— 例如 share-target 之类 88 MB 的辅助程序
+    //   ③ 什么都没有 → 退回原始列表（只可能是启动器，至少把诊断信息带回来）
+    const withAsar = candidates.filter((p) => workbuddyElectronScore(p) >= 3);
+    const bigOnes = candidates.filter((p) => workbuddyElectronScore(p) >= 2);
+    const toTry = withAsar.length > 0 ? withAsar : (bigOnes.length > 0 ? bigOnes : candidates);
+    for (const exe of toTry) {
       if (!exe || !fs.existsSync(exe)) { tried.push(exe + '(不存在)'); continue; }
       let stdout = '';
       try {
