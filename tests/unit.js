@@ -2369,4 +2369,200 @@ t('WorkBuddy 取密钥：5.12+ 的 WorkBuddy.exe 是启动器，必须能认出�
   assert.ok(mb >= 40 && mb <= 100, '阈值应在 40–100 MB 之间（实测真身 195 MB、启动器 0.3 MB）：' + mb);
 });
 
+
+t('工具输出压缩：只压工具结果、错误结果不压、失败必放行', () => {
+  // 背景（2026-12-03）：客户端每一轮都把**完整历史**重发一遍，而一条 40KB 的 `git diff`
+  // 会在后续每一轮里重复计费、把早期噪音永远压在上下文里。这里从源码抽 TOOL_SAVER 求值
+  // （引擎顶层会读配置，不能整体加载）。
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'gateway', 'model-gateway.mjs'), 'utf8');
+  const a = src.indexOf('const TOOL_SAVER = (() => {');
+  const end = src.indexOf('\n})();\n', a);
+  assert.ok(a > 0 && end > a, '应能在引擎里定位 TOOL_SAVER');
+  // eslint-disable-next-line no-new-func
+  const TOOL_SAVER = new Function(src.slice(a, end) + '\n})();\nreturn TOOL_SAVER;')();
+
+  const diffBody = 'diff --git a/x.js b/x.js\n@@ -1,100 +1,100 @@\n'
+    + Array.from({ length: 300 }, (_, i) => '+added line ' + i).join('\n');
+  const longText = diffBody;
+
+  // ① chat 形态：只压 role === 'tool' 的内容，user/assistant 正文一字不动。
+  const chat = {
+    messages: [
+      { role: 'user', content: longText },
+      { role: 'assistant', content: longText },
+      { role: 'tool', content: longText },
+    ],
+  };
+  const c1 = TOOL_SAVER.compressRequest(chat, 'chat');
+  assert.ok(c1.stats.saved > 0, '工具结果必须被压：' + JSON.stringify(c1.stats));
+  assert.ok(c1.stats.bytesAfter < c1.stats.bytesBefore, '压完必须更小');
+  assert.strictEqual(chat.messages[0].content, longText, '用户正文绝不能被改写');
+  assert.strictEqual(chat.messages[1].content, longText, 'assistant 正文绝不能被改写');
+
+  // ② messages（Anthropic）形态：tool_result 压，但 is_error === true 的不许动 ——
+  //    错误文本是用户排查问题的唯一线索。
+  const blocks = {
+    messages: [
+      { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: 't1', content: longText },
+        { type: 'tool_result', tool_use_id: 't2', content: longText, is_error: true },
+      ] },
+    ],
+  };
+  const c2 = TOOL_SAVER.compressRequest(blocks, 'messages');
+  assert.ok(c2.stats.saved > 0, 'tool_result 应被压');
+  assert.strictEqual(blocks.messages[0].content[1].content, longText, 'is_error 的工具结果必须原样保留');
+
+  // ③ responses 形态：只压 function_call_output.output。
+  const resp = { input: [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: longText }] },
+    { type: 'function_call_output', call_id: 'c1', output: longText },
+  ] };
+  const c3 = TOOL_SAVER.compressRequest(resp, 'responses');
+  assert.ok(c3.stats.saved > 0, 'function_call_output 应被压');
+  assert.strictEqual(resp.input[0].content[0].text, longText, '用户输入分片绝不能被改写');
+
+  // ④ 小文本不动（500 字节以下碰都不碰），避免把短输出压成噪音。
+  const small = { messages: [{ role: 'tool', content: 'ok' }] };
+  assert.strictEqual(TOOL_SAVER.compressRequest(small, 'chat').stats.saved, 0, '短输出不应被压');
+
+  // ⑤ 失败必放行：畸形输入绝不能抛（抛了就是整条请求 500）。
+  for (const bad of [null, undefined, 42, { messages: 'nope' }, { input: [null, 1] }]) {
+    assert.doesNotThrow(() => TOOL_SAVER.compressRequest(bad, 'chat'), '畸形输入必须放行：' + JSON.stringify(bad));
+  }
+
+  // ⑥ 可关：配置 tokenSaver:false 或环境变量必须整体回退。
+  const old = process.env.DSH_GATEWAY_TOKEN_SAVER;
+  try {
+    delete process.env.DSH_GATEWAY_TOKEN_SAVER;
+    assert.strictEqual(TOOL_SAVER.enabled({}), true, '默认必须开');
+    assert.strictEqual(TOOL_SAVER.enabled({ tokenSaver: false }), false, '配置可关');
+    process.env.DSH_GATEWAY_TOKEN_SAVER = '0';
+    assert.strictEqual(TOOL_SAVER.enabled({}), false, '环境变量可关');
+  } finally {
+    if (old === undefined) delete process.env.DSH_GATEWAY_TOKEN_SAVER;
+    else process.env.DSH_GATEWAY_TOKEN_SAVER = old;
+  }
+});
+
+t('空 body 的 5xx：文案必须能自证原因，且不得凭空造出账户类关键词', () => {
+  // 背景（2026-12-03）：上游回 5xx 但响应体是空的时候，旧实现只能引用空字符串，
+  // 用户看到 "HTTP 502: " 后面什么都没有，无从判断是网关问题还是上游挂了。
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'gateway', 'model-gateway.mjs'), 'utf8');
+  const a = src.indexOf('function emptyBodyFailure');
+  const b = src.indexOf('function stopFailoverMessage', a);
+  assert.ok(a > 0 && b > a, '应能在引擎里定位 emptyBodyFailure');
+  // eslint-disable-next-line no-new-func
+  const emptyBodyFailure = new Function(src.slice(a, b) + '\nreturn emptyBodyFailure;')();
+
+  const plain = emptyBodyFailure(502, false);
+  assert.ok(/502/.test(plain), '必须点名状态码：' + plain);
+  assert.ok(/empty body/i.test(plain), '必须说清响应体是空的：' + plain);
+  assert.ok(/retry|another provider/i.test(plain), '必须给出可行动建议：' + plain);
+
+  const withImage = emptyBodyFailure(500, true);
+  assert.ok(/image|vision/i.test(withImage), '带图请求必须提示上游可能不支持视觉输入：' + withImage);
+  assert.notStrictEqual(plain, withImage, '带图与不带图不得给同一句话');
+
+  // ⚠ 这段文本会进 classifyAccountFailure / 多个正则判定路径：
+  // 凭空出现 "insufficient_quota" "rate limit" "unauthorized" 会把"上游挂了"
+  // 误判成"账户欠费/被限流"，进而把账户打入冷却。
+  const BANNED = /insufficient_quota|rate\s*limit|unauthorized|quota exceeded|credit/i;
+  for (const s of [plain, withImage]) {
+    assert.ok(!BANNED.test(s), '空体诊断不得含账户类关键词（会被误分类）：' + s);
+  }
+});
+
+t('有界恢复：续写消息必须按上游协议成形，判据必须挡掉"已经答完/要调工具/超预算"的流', () => {
+  // 背景（2026-12-03）：用户报"任务跑到一半只输出思考就停"。那类上游是**正常收尾**的
+  //（finish_reason=stop + [DONE] 齐全），任何"腰斩"判据都不命中，只能靠"只有思考、没有正文、
+  // 没有工具调用"这条业务判据识别。本用例钉住两件容易改坏的事：
+  //   ① appendRecoveryMessage 三种协议的 body 形状（chat / anthropic messages / responses）；
+  //   ② recoveryEligible 的每一道闸门（少一道就会把正常的"思考后直接答完"再打一次上游）。
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'gateway', 'model-gateway.mjs'), 'utf8');
+  const a = src.indexOf('const RECOVERY_ENABLED = (() => {');
+  const b = src.indexOf('function waitDrainOrClose', a);
+  assert.ok(a > 0 && b > a, '应能在引擎里定位有界恢复区段');
+  const oldMax = process.env.DSH_GATEWAY_RECOVERY_MAX;
+  delete process.env.DSH_GATEWAY_RECOVERY_MAX;
+  // eslint-disable-next-line no-new-func
+  const fn = new Function(src.slice(a, b) + '\nreturn { appendRecoveryMessage, recoveryEligible, RECOVERY_INSTRUCTION, RECOVERY_MAX, RECOVERY_ENABLED };');
+  let M;
+  try { M = fn(); } finally {
+    if (oldMax === undefined) delete process.env.DSH_GATEWAY_RECOVERY_MAX;
+    else process.env.DSH_GATEWAY_RECOVERY_MAX = oldMax;
+  }
+
+  // 默认配置必须**真的开着**：历史上 `Number(env || 0)` 把默认 1 吃成 0，
+  // 判据全绿却永远不触发（2026-12-03 实测踩到）。
+  assert.strictEqual(M.RECOVERY_MAX, 1, '默认必须允许 1 次恢复');
+  assert.strictEqual(M.RECOVERY_ENABLED, true, '默认必须开启');
+  assert.ok(/checkpoint/i.test(M.RECOVERY_INSTRUCTION), '续写指令要提及 checkpoint');
+  assert.ok(/Do not call tools/i.test(M.RECOVERY_INSTRUCTION), '续写指令必须禁止再调工具');
+
+  // ① chat：追加一条 user 消息
+  const chatBody = { model: 'm', messages: [{ role: 'user', content: 'hi' }] };
+  const chatNext = M.appendRecoveryMessage(chatBody, 'chat', '想了一半');
+  assert.strictEqual(chatNext.messages.length, 2, 'chat 应追加一条消息');
+  assert.strictEqual(chatNext.messages[1].role, 'user');
+  assert.ok(chatNext.messages[1].content.includes('想了一半'), 'chat 续写消息要带 checkpoint');
+  assert.strictEqual(chatBody.messages.length, 1, '不得就地修改原 body');
+
+  // ② anthropic messages：content 是分片数组
+  const anthBody = { model: 'm', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] };
+  const anthNext = M.appendRecoveryMessage(anthBody, 'messages', '想了一半');
+  assert.strictEqual(anthNext.messages.length, 2);
+  assert.ok(Array.isArray(anthNext.messages[1].content), 'anthropic 的 content 必须是分片数组');
+  assert.strictEqual(anthNext.messages[1].content[0].type, 'text');
+  assert.ok(anthNext.messages[1].content[0].text.includes('想了一半'));
+
+  // ③ responses：input 是 item 数组
+  const respBody = { model: 'm', input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] }] };
+  const respNext = M.appendRecoveryMessage(respBody, 'responses', '想了一半');
+  assert.strictEqual(respNext.input.length, 2);
+  assert.strictEqual(respNext.input[1].role, 'user');
+  assert.strictEqual(respNext.input[1].content[0].type, 'input_text');
+  assert.ok(respNext.input[1].content[0].text.includes('想了一半'));
+  // input 是字符串时也得能补（Codex 的短请求就是这种形状）
+  const respStr = M.appendRecoveryMessage({ model: 'm', input: 'hi' }, 'responses', '想了一半');
+  assert.strictEqual(respStr.input.length, 2);
+  assert.ok(respStr.input[1].content[0].text.includes('想了一半'));
+  assert.strictEqual(M.appendRecoveryMessage({ model: 'm' }, 'messages', 'x'), null, '没有 messages 数组时返回 null');
+
+  // ④ 判据闸门：每一项单独关掉都必须不触发
+  const base = {
+    enabled: true, used: 0, clientGone: false, loopTripped: false,
+    thinkChars: 12, textChars: 0, toolCount: 0,
+    checkpoint: '想了一半', deadline: Date.now() + 60_000,
+  };
+  assert.strictEqual(M.recoveryEligible(base), true, '基线必须可恢复');
+  const off = (patch) => M.recoveryEligible({ ...base, ...patch });
+  assert.strictEqual(off({ enabled: false }), false, '关掉开关不得恢复');
+  assert.strictEqual(off({ used: 1 }), false, '超过次数上限不得恢复');
+  assert.strictEqual(off({ clientGone: true }), false, '客户端走了不得恢复');
+  assert.strictEqual(off({ loopTripped: true }), false, '死循环拦截触发时不得恢复');
+  assert.strictEqual(off({ thinkChars: 0 }), false, '没有思考不得恢复');
+  assert.strictEqual(off({ textChars: 3 }), false, '已有正文不得恢复');
+  assert.strictEqual(off({ toolCount: 1 }), false, '要调工具不得恢复');
+  assert.strictEqual(off({ checkpoint: '   ' }), false, '空 checkpoint 不得恢复');
+  assert.strictEqual(off({ deadline: Date.now() - 1 }), false, '超预算不得恢复');
+});
+
+t('有界恢复：术语帧必须延后到恢复之后才收尾（否则续写正文落在终止帧之后被丢弃）', () => {
+  // 这是实现里最容易改回去的一处：原先 `[DONE]` 直接 encoder.finish()，
+  // 一旦恢复把新流接在同一条客户端 SSE 上，正文就排在 message_stop/completed 之后，
+  // 客户端按状态机直接丢掉（真机表现就是"还是没有正文"）。
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'gateway', 'model-gateway.mjs'), 'utf8');
+  const a = src.indexOf('async function pumpMatrixStream');
+  const b = src.indexOf('function canonicalToChatCompletion', a);
+  assert.ok(a > 0 && b > a, '应能定位 pumpMatrixStream');
+  const body = src.slice(a, b);
+  assert.ok(/payload === '\[DONE\]'/.test(body), '仍要识别 [DONE]');
+  assert.ok(/sawEnd = true;\s*continue;/.test(body), '[DONE] 必须只记终止标记、当场 continue（不得立即 finish）');
+  assert.ok(!/sawEnd = true;\s*encoder\.finish\(\)/.test(body), '不得在 [DONE] 处立即 encoder.finish()');
+  assert.ok(/if \(!clientGone && rec\)/.test(body), '恢复分支必须存在');
+  assert.ok(/await startRecovery\(\)/.test(body), '必须真的补发续写请求');
+  assert.ok(/if \(!clientGone\) encoder\.finish\(\);/.test(body), '收尾必须无条件交给统一的 finish（只要客户端还在）');
+});
+
 run();

@@ -765,17 +765,39 @@ let upstreamPort = 0;
       //   fetch 一个本地服务，服务端收到的头里就带这三个，与调用方写没写毫无关系。
       // 也就是说它们不是"我们发的国内专属头"，而是**传输层指纹**，国内国际两边一样。
       // 真正属于"国内头集"、也确实能把两套头区分开的，是下面这几个（官方国际客户端不产）。
-      for (const cnOnly of ['x-model-id', 'x-product-code', 'x-product-version', 'x-env-id',
-        'x-agent-intent']) {
+      // ⚠ 2026-12-03 修正：x-agent-intent 从这份「国内专属」名单里移出了。
+      //   之前把它当国内独有是错的 —— Zhengyuuuui/workbuddy2api 的抓包（codebuddy_proxy.py
+      //   :1705 与 :1725）显示国内与**国际**都发 x-agent-intent: craft，它是两区共有的头。
+      //   继续断言「国际不得有它」会把一个正确行为钉成 bug。
+      for (const cnOnly of ['x-model-id', 'x-product-code', 'x-product-version', 'x-env-id']) {
         assert.strictEqual(intl[cnOnly], undefined,
           '国际端点不得发国内专属头 ' + cnOnly + '（上游官方客户端不产该头），实际 ' + intl[cnOnly]);
       }
-      // 反向保护：国际版仍必须是**官方那套 accept**，不能被 `upstreamRequestHeaders()`
-      // 的兜底值（`application/json, text/event-stream`）顶掉。
-      // 第一版就是这么错的：`base` 的 accept 覆盖了官方值，`base` 的 accept-language 又
-      // 绕过 `dropHeaderCI` 漏到上游 —— 真因是 workbuddy 分支继承了客户端透传头。
-      assert.strictEqual(intl['accept'], 'application/json, text/plain, */*',
-        '国际版 accept 必须是官方 workbuddy 值，实际 ' + intl['accept']);
+      // 国际版专属头集（2026-12-03 补齐；出处同上，codebuddy_proxy.py:599-622）
+      assert.strictEqual(intl['x-agent-intent'], 'craft', 'x-agent-intent 两区都应为 craft');
+      assert.strictEqual(intl['x-agent-purpose'], 'conversation',
+        '国际版缺 x-agent-purpose: conversation，实际 ' + intl['x-agent-purpose']);
+      assert.strictEqual(intl['x-agent-type'], 'main', '国际版缺 x-agent-type: main');
+      assert.strictEqual(intl['x-private-data'], 'true', '国际版缺 x-private-data: true');
+      assert.strictEqual(intl['x-codebuddy-request'], '1', '国际版缺 x-codebuddy-request: 1');
+      assert.ok(/^workbuddy-ai\/\d+\.\d+\.\d+ workbuddy-ai\/\d+\.\d+\.\d+ CLI\/\d+\.\d+\.\d+$/.test(String(intl['user-agent'])),
+        '国际版 UA 必须是全小写 workbuddy-ai/<v> ... CLI/<v> 形态，实际 ' + intl['user-agent']);
+      // 国际版的 x-request-id 与 x-conversation-**message**-id 同值（国内版才是 request-id）：
+      // 出处 codebuddy_proxy.py:1736-1738。
+      assert.strictEqual(intl['x-request-id'], intl['x-conversation-message-id'],
+        '国际版 x-request-id 必须与 x-conversation-message-id 同值，实际 '
+        + intl['x-request-id'] + ' vs ' + intl['x-conversation-message-id']);
+      // B3 / W3C trace 四件套（国内国际都发，出处 codebuddy_proxy.py:1739-1745）
+      for (const tk of ['x-b3-traceid', 'x-b3-spanid', 'x-b3-parentspanid', 'x-b3-sampled',
+        'b3', 'x-trace-id', 'traceparent']) {
+        assert.ok(intl[tk], '缺 trace 头 ' + tk + '（官方客户端无条件发）');
+      }
+      // 反向保护：国际版仍必须是**官方那套 accept**，不能被 upstreamRequestHeaders()
+      // 的兜底值（application/json, text/event-stream）顶掉。
+      // 2026-12-03 修正：国际版官方就是纯 application/json（抓包 codebuddy_proxy.py:1712），
+      // 与国内版的 service 不同 —— 旧断言把国内值当成两区通用。
+      assert.strictEqual(intl['accept'], 'application/json',
+        '国际版 accept 必须是官方 workbuddy-ai 的纯 application/json，实际 ' + intl['accept']);
       // 而国际版 5.7+ 必需的 X-Root-Request-ID 必须在这里出现
       assert.ok(intl['x-root-request-id'], '国际版缺 x-root-request-id（5.7+ 会回 11128）');
       assert.strictEqual(intl['x-root-request-id'], intl['x-conversation-request-id'],
@@ -3837,9 +3859,14 @@ let upstreamPort = 0;
       assert.ok(up.st.calls >= 1, '应真的调用上游，实际 ' + up.st.calls);
       const chatIdx = up.st.paths.findIndex((p) => /chat\/completions$/.test(p));
       assert.ok(chatIdx >= 0, '应有 chat 请求：' + JSON.stringify(up.st.paths));
-      // 国际版身份：产品名 WorkBuddy AI + Origin/Referer 指向 www.workbuddy.ai
-      assert.ok(/WorkBuddy AI\//.test(up.st.headers[chatIdx]['user-agent'] || ''),
-        '国际版 chat UA 应含 WorkBuddy AI 产品名：' + up.st.headers[chatIdx]['user-agent']);
+      // 国际版身份：UA 是官方 workbuddy-ai 形态（**全小写**、与国内版 WorkBuddy/CodeBuddy IDE 完全不同），
+      // Origin/Referer 指向 www.workbuddy.ai。
+      // 2026-12-03 修正：旧断言找 `/WorkBuddy AI\//`（"WorkBuddy AI" 带空格的产品名）—— 那是本网关
+      // 早期自己拼的写法，不是官方客户端的形态。官方国际版抓包（Zhengyuuuui/workbuddy2api 的
+      // codebuddy_proxy.py:380-382）是 `workbuddy-ai/<v> workbuddy-ai/<v> CLI/<v>`，全小写。
+      assert.ok(/^workbuddy-ai\/\d+\.\d+\.\d+ workbuddy-ai\/\d+\.\d+\.\d+ CLI\/\d+\.\d+\.\d+$/
+        .test(up.st.headers[chatIdx]['user-agent'] || ''),
+        '国际版 chat UA 应为官方 workbuddy-ai/<v> ... CLI/<v> 形态：' + up.st.headers[chatIdx]['user-agent']);
       assert.strictEqual(up.st.headers[chatIdx].origin, 'https://www.workbuddy.ai',
         '国际版 Origin 应为 www.workbuddy.ai：' + up.st.headers[chatIdx].origin);
     } finally { killGw(gw); closeUp(up); }

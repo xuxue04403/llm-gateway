@@ -3589,6 +3589,626 @@ function imageBlockStats(body) {
   return { total, lastTurn, history: Math.max(0, total - lastTurn) };
 }
 
+/* ---------------- 工具输出压缩（2026-12-03，借鉴 OFM 的 RTK 过滤器） ----------------
+ * 动机：客户端每一轮都把**完整历史**重发一遍，因此一条 40KB 的 `git diff` 工具结果会
+ * 在之后每一轮请求里重复计费一次 —— 会话越长，付的钱越多，而且上下文窗口被早期噪音挤爆
+ * （实测最坏情况下单轮 prompt 里 80% 字节是一条早已读完的 npm 安装日志）。
+ *
+ * 做法：在请求**发往上游之前**，就地重写工具结果里的文本（`messages[*].tool_result.content` /
+ * `role:"tool"` 的 `content` / `function_call_output.output`），按输出形态挑一个"结构保留、
+ * 冗余丢弃"的过滤器（git diff / git status / git log / 构建输出 / grep / find / ls / tree /
+ * 重复行 / 长文本截断）。这正是 RTK（rtk-ai/rtk，Apache-2.0）那套命令过滤器做的事情，
+ * 这里的阈值与输出标记形状都照搬其实现，因为**模型是按这些形状训练过的**：改成别的形态，
+ * 模型读起来反而更费 token。
+ *
+ * 四条安全底线（缺一条都会变成"省了 token、丢了正确性"）：
+ *   ① **失败即放行**：任何过滤器抛异常、返回非字符串、或结果不比原文短，一律保留原文
+ *      （见 `safeApply`）。压缩是纯优化，绝不能成为新的失败来源。
+ *   ② **只动工具结果**：用户消息、系统提示、assistant 正文一律不碰 —— 那些是"用户说的话"
+ *      和"模型说过的话"，改写它们等于伪造上下文。
+ *   ③ **不动报错的工具结果**：`tool_result.is_error === true` 时跳过。错误文本常常是用户
+ *      唯一能拿来搜的线索（栈帧、行号、原始报错），压掉就再也搜不到了。
+ *   ④ **可关**：`DSH_GATEWAY_TOKEN_SAVER=0` 或配置里 `tokenSaver: false` 即整体回退到
+ *      "原样透传"的旧行为，不需要降级版本。
+ *
+ * ⚠ 与 OFM 的差异：OFM 是进程内插件，能看见用户真的调用了什么命令；网关只看得见一段文本，
+ *   因此这里**纯靠文本形态识别**（`autoDetectFilter`）。识别不准时的代价只是"没压"，
+ *   因为过滤器自己也会校验形态、不匹配就原样返回（见 grep/find 的 `return input`）。
+ */
+const TOOL_SAVER = (() => {
+  const RAW_CAP = 10 * 1024 * 1024;      // 超过这个大小直接放弃（极端大包不值得在请求路径上扫）
+  const MIN_SIZE = 500;                   // 小输出没有压缩价值，徒增风险
+  const DETECT_WINDOW = 1024;             // 只按开头 1KB 判形态
+  const DIFF_HUNK_MAX_LINES = 100;
+  const DIFF_MAX_LINES = 500;
+  const LOG_MAX_LINES = 200;
+  const DEDUP_LINE_MAX = 2000;
+  const GREP_PER_FILE_MAX = 10;
+  const FIND_PER_DIR_MAX = 10;
+  const FIND_TOTAL_DIR_MAX = 20;
+  const STATUS_MAX_FILES = 10;
+  const STATUS_MAX_UNTRACKED = 10;
+  const LS_EXT_SUMMARY_TOP = 5;
+  const TREE_MAX_LINES = 200;
+  const SEARCH_LIST_PER_DIR_MAX = 10;
+  const SEARCH_LIST_TOTAL_DIR_MAX = 20;
+  const TRUNCATE_HEAD = 120;
+  const TRUNCATE_TAIL = 60;
+  const TRUNCATE_MIN_LINES = 250;
+  const READ_NUMBERED_MIN_RATIO = 0.7;
+  const NOISE_DIRS = new Set([
+    'node_modules', '.venv', 'venv', 'env', '.eggs', '*.egg-info',
+    'dist', 'build', 'target', '.next', '.cache', '.turbo', '.vercel', '.nyc_output',
+    'coverage', '__pycache__', '.pytest_cache', '.mypy_cache', '.tox',
+    '.git', '.idea', '.vscode', '.vs', '.DS_Store', 'Thumbs.db',
+  ]);
+  const DIFF_TRUNCATION_NOTE = '[diff truncated by llm-gateway; disable tokenSaver and request the diff again to see the rest]';
+
+  /** 逐行遍历（避免 split('\n') 在大文本上再复制一份）。 */
+  function eachLine(text, fn) {
+    let offset = 0;
+    for (;;) {
+      const nl = text.indexOf('\n', offset);
+      const end = nl < 0 ? text.length : nl;
+      if (fn(text.slice(offset, end), end >= text.length) === false) return;
+      if (nl < 0) return;
+      offset = nl + 1;
+    }
+  }
+
+  /* ---- git diff ---- */
+  function gitDiff(input, maxLines = DIFF_MAX_LINES) {
+    const out = [];
+    let file = '';
+    let added = 0;
+    let removed = 0;
+    let shown = 0;
+    let omitted = 0;
+    let inHunk = false;
+    let truncated = false;
+    const flushOmitted = () => {
+      if (omitted > 0) { out.push(`  ... (${omitted} lines truncated)`); truncated = true; omitted = 0; }
+    };
+    const flushCounts = () => { if (file && (added > 0 || removed > 0)) out.push(`  +${added} -${removed}`); };
+    eachLine(input, (row) => {
+      if (row.startsWith('diff --git') || row.startsWith('@@')) {
+        flushOmitted();
+        shown = 0;
+        inHunk = row.startsWith('@@');
+        if (inHunk) {
+          out.push(`  ${row}`);
+        } else {
+          flushCounts();
+          const marker = row.indexOf(' b/');
+          file = marker < 0 ? 'unknown' : row.slice(marker + 3);
+          out.push(`\n${file}`);
+          added = 0;
+          removed = 0;
+        }
+      } else if (inHunk) {
+        const isAdd = row[0] === '+' && !row.startsWith('+++');
+        const isDel = row[0] === '-' && !row.startsWith('---');
+        if (isAdd) added += 1;
+        if (isDel) removed += 1;
+        if (isAdd || isDel) {
+          if (shown < DIFF_HUNK_MAX_LINES && out.length < maxLines) { out.push(`  ${row}`); shown += 1; } else { omitted += 1; }
+        } else if (shown > 0 && shown < DIFF_HUNK_MAX_LINES && row[0] !== '\\') {
+          out.push(`  ${row}`);
+        }
+      }
+      return true;
+    });
+    flushOmitted();
+    flushCounts();
+    if (truncated) out.push(DIFF_TRUNCATION_NOTE);
+    const result = out.join('\n');
+    return result && result.length < input.length ? result : input;
+  }
+
+  /* ---- git status ---- */
+  const PORCELAIN_ROW = /^[ MADRCU?!][ MADRCU?!] /;
+  const LONG_FORM_ROW = /^\s*(modified|new file|deleted|renamed|both modified):\s+(.+)$/;
+  function gitStatus(input) {
+    if (!input.includes('\n') && !input.trim()) return 'Clean working tree';
+    const counts = [0, 0, 0];
+    const samples = [[], [], []];
+    let branch = '';
+    let conflicts = 0;
+    eachLine(input, (row) => {
+      const head = /^On branch (\S+)/.exec(row);
+      if (head) { branch = head[1]; return true; }
+      if (row.startsWith('##')) { branch = row.slice(2).trim(); return true; }
+      if (PORCELAIN_ROW.test(row)) {
+        const p = row.slice(3);
+        if (row.startsWith('??')) {
+          counts[2] += 1;
+          if (samples[2].length < STATUS_MAX_UNTRACKED) samples[2].push(p);
+        } else {
+          if ('MADRC'.includes(row[0])) { counts[0] += 1; if (samples[0].length < STATUS_MAX_FILES) samples[0].push(p); }
+          else if (row[0] === 'U') conflicts += 1;
+          if (row[1] === 'M' || row[1] === 'D') { counts[1] += 1; if (samples[1].length < STATUS_MAX_FILES) samples[1].push(p); }
+        }
+        return true;
+      }
+      const d = LONG_FORM_ROW.exec(row);
+      if (d) {
+        const p = d[2].trim();
+        if (d[1] === 'both modified') conflicts += 1;
+        else if (d[1] === 'modified' || d[1] === 'deleted') { counts[1] += 1; if (samples[1].length < STATUS_MAX_FILES) samples[1].push(p); }
+        else { counts[0] += 1; if (samples[0].length < STATUS_MAX_FILES) samples[0].push(p); }
+      }
+      return true;
+    });
+    const out = branch ? [`* ${branch}`] : [];
+    [['+ Staged', 0, STATUS_MAX_FILES], ['~ Modified', 1, STATUS_MAX_FILES], ['? Untracked', 2, STATUS_MAX_UNTRACKED]].forEach(([label, idx]) => {
+      if (counts[idx] === 0) return;
+      out.push(`${label}: ${counts[idx]} files`);
+      samples[idx].forEach((p) => out.push(`   ${p}`));
+      if (counts[idx] > samples[idx].length) out.push(`   ... +${counts[idx] - samples[idx].length} more`);
+    });
+    if (conflicts > 0) out.push(`conflicts: ${conflicts} files`);
+    if (conflicts === 0 && counts.every((c) => c === 0)) out.push('clean — nothing to commit');
+    return out.join('\n');
+  }
+
+  /* ---- git log ---- */
+  const COMMIT_LINE = /^(?:commit [0-9a-f]{7,40}$|[*|/\\ ]+commit [0-9a-f]{7,40})/i;
+  const HEADER_LINE = /^[*|/\\ ]*(?:Author|Date):/i;
+  const INDENTED_LINE = /^[*|/\\ ]*    \S/;
+  const DIFFSTAT_LINE = /^\d+ file\w* changed/;
+  const GRAPH_ONLY = /^[*|/\\ ]+$/;
+  const GRAPH_SUBJECT = /^[*|/\\ ]+([0-9a-f]{7,40}\s+.+)/i;
+  function gitLog(input, maxLines = LOG_MAX_LINES) {
+    const out = [];
+    let inCommit = false;
+    let subjectSeen = false;
+    let skipped = 0;
+    eachLine(input, (raw) => {
+      const row = raw.replace(/\s+$/, '');
+      const trimmed = row.trim();
+      let keep;
+      if (COMMIT_LINE.test(trimmed)) { inCommit = true; subjectSeen = false; keep = row; }
+      else if (inCommit) {
+        if (HEADER_LINE.test(trimmed)) keep = trimmed;
+        else if (trimmed) {
+          if (!subjectSeen && INDENTED_LINE.test(row)) { keep = `  Subject: ${trimmed}`; subjectSeen = true; }
+          else if (DIFFSTAT_LINE.test(trimmed)) keep = `  ${trimmed}`;
+          else if (trimmed.startsWith('diff --git ')) keep = '  ... diff body omitted';
+        }
+      } else {
+        const g = GRAPH_SUBJECT.exec(trimmed);
+        if (g) keep = g[1];
+        else if (!GRAPH_ONLY.test(trimmed) || !/[*|/\\]/.test(trimmed)) keep = trimmed;
+      }
+      if (keep !== undefined) {
+        if (out.length < maxLines) out.push(keep); else skipped += 1;
+      }
+      return true;
+    });
+    if (skipped > 0) out.push(`... (${skipped} more lines)`);
+    const result = out.join('\n');
+    return result && result.length <= input.length ? result : input;
+  }
+
+  /* ---- 构建/安装输出 ---- */
+  const SUMMARY_ROW = /^(?:(?:added|removed|changed|audited|installed)\s+\d+\s+package|Finished\s+|BUILD SUCCESS|\d+\s+(?:vulnerabilities|packages?|warnings?|errors?)|Successfully (?:installed|built)|To address .* issues|Run `npm (?:audit|fund)`)|packages are looking for funding/i;
+  const ERROR_ROW = /^(?:npm (?:ERR!|error)|yarn error|\[ERROR\]|BUILD FAILED)/i;
+  const DEPRECATION_ROW = /^npm warn deprecated/i;
+  const WARNING_ROW = /^(?:npm warn|yarn warn|\[WARNING\])/i;
+  const DIAGNOSTIC_START = /^error(?:\[|:)/i;
+  const WARNING_DIAGNOSTIC_START = /^warning(?:\[|:)/i;
+  const DIAGNOSTIC_CONTINUATION = /^\s*(?:-->|\||\d+\s*\||=)/;
+  const COMPILING_ROW = /^Compiling\s+\S+/i;
+  const DOWNLOAD_ROW = /^(?:Downloading\s+\S+|Fetching\s+)/i;
+  function buildOutput(input) {
+    const errors = [];
+    const warnings = [];
+    const deprecated = [];
+    const summaries = [];
+    let warningCount = 0;
+    let deprecationCount = 0;
+    let compiled = 0;
+    let downloaded = 0;
+    let inDiagnostic = false;
+    eachLine(input, (row) => {
+      const text = row.trim();
+      if (inDiagnostic && text !== '' && DIAGNOSTIC_CONTINUATION.test(row)) { errors.push(row); return true; }
+      inDiagnostic = false;
+      if (ERROR_ROW.test(text)) errors.push(row);
+      else if (DEPRECATION_ROW.test(text)) { deprecationCount += 1; if (deprecated.length < 3) deprecated.push(row); }
+      else if (WARNING_ROW.test(text)) { warningCount += 1; if (warnings.length < 5) warnings.push(row); }
+      else if (DIAGNOSTIC_START.test(text) || text.startsWith('error -->')) { errors.push(row); inDiagnostic = true; }
+      else if (WARNING_DIAGNOSTIC_START.test(text) || text.startsWith('warning -->')) { warningCount += 1; if (warnings.length < 5) warnings.push(row); inDiagnostic = true; }
+      else if (COMPILING_ROW.test(text)) compiled += 1;
+      else if (DOWNLOAD_ROW.test(text)) downloaded += 1;
+      else if (SUMMARY_ROW.test(text)) summaries.push(row);
+      return true;
+    });
+    const head = deprecated.slice();
+    if (deprecationCount > 3) head.push(`... +${deprecationCount - 3} more deprecated packages`);
+    if (compiled > 0) head.push(`Compiled ${compiled} packages`);
+    if (downloaded > 0) head.push(`Downloaded ${downloaded} packages`);
+    const lines = head.slice();
+    errors.forEach((r) => lines.push(r));
+    warnings.forEach((r) => lines.push(r));
+    if (warningCount > 5) lines.push(`... +${warningCount - 5} more warnings`);
+    summaries.forEach((r) => lines.push(r));
+    const result = lines.join('\n');
+    return result || input;
+  }
+
+  /* ---- grep / find 的命中行解析 ---- */
+  const DRIVE_PREFIX = /^[A-Za-z]:[\\/]/;
+  const LINE_NUMBER = /^\d+$/;
+  function splitHit(row) {
+    const skip = DRIVE_PREFIX.test(row) ? 2 : 0;
+    const fileEnd = row.indexOf(':', skip);
+    if (fileEnd < 0) return null;
+    const lineEnd = row.indexOf(':', fileEnd + 1);
+    if (lineEnd < 0) return null;
+    return { file: row.slice(0, fileEnd), line: row.slice(fileEnd + 1, lineEnd), content: row.slice(lineEnd + 1) };
+  }
+  function isHit(row) {
+    const h = splitHit(row);
+    if (h === null) return false;
+    if (!LINE_NUMBER.test(h.line)) return false;
+    return /[\\/.]/.test(h.file) && !/\s/.test(h.file);
+  }
+  function parseGrep(text) {
+    const hits = [];
+    eachLine(text, (row) => {
+      if (row.trim()) {
+        const h = splitHit(row);
+        if (h === null || !h.file.trim() || !LINE_NUMBER.test(h.line)) return false;
+        hits.push(h);
+      }
+      return true;
+    });
+    return hits.length > 0 ? hits : null;
+  }
+  function grep(input) {
+    const groups = new Map();
+    let total = 0;
+    let bad = false;
+    eachLine(input, (row) => {
+      if (!row.trim()) return true;
+      const h = splitHit(row);
+      if (!h || !h.file.trim() || !LINE_NUMBER.test(h.line)) { bad = true; return false; }
+      total += 1;
+      let g = groups.get(h.file);
+      if (g === undefined) { g = { count: 0, samples: [] }; groups.set(h.file, g); }
+      g.count += 1;
+      if (g.samples.length < GREP_PER_FILE_MAX) g.samples.push(`  ${h.line.padStart(4)}: ${h.content.trim()}`);
+      return true;
+    });
+    if (bad || total === 0) return input;
+    const out = [`${total} matches in ${groups.size}F:\n`];
+    Array.from(groups.keys()).sort().forEach((file) => {
+      const g = groups.get(file);
+      out.push(`[file] ${file} (${g.count}):`);
+      g.samples.forEach((s) => out.push(s));
+      if (g.count > g.samples.length) out.push(`  +${g.count - g.samples.length}`);
+      out.push('');
+    });
+    return out.join('\n');
+  }
+  function find(input) {
+    const groups = new Map();
+    let total = 0;
+    eachLine(input, (path) => {
+      if (path.trim()) {
+        total += 1;
+        const sep = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+        const dir = sep < 0 ? '.' : (path.slice(0, sep) || '/');
+        let g = groups.get(dir);
+        if (g === undefined) { g = { count: 0, names: [] }; groups.set(dir, g); }
+        g.count += 1;
+        if (g.names.length < FIND_PER_DIR_MAX) g.names.push(path.slice(sep + 1));
+      }
+      return true;
+    });
+    if (total === 0) return input;
+    const dirs = Array.from(groups.keys()).sort();
+    const out = [`${total} files in ${dirs.length} dirs:\n`];
+    dirs.slice(0, FIND_TOTAL_DIR_MAX).forEach((dir) => {
+      const g = groups.get(dir);
+      out.push(`${dir.replace(/\\/g, '/')}/  (${g.count})`);
+      g.names.forEach((n) => out.push(`  ${n}`));
+      if (g.count > g.names.length) out.push(`  +${g.count - g.names.length}`);
+      out.push('');
+    });
+    if (dirs.length > FIND_TOTAL_DIR_MAX) out.push(`+${dirs.length - FIND_TOTAL_DIR_MAX} more dirs`);
+    return out.join('\n');
+  }
+
+  /* ---- 重复行折叠 ---- */
+  function dedupLog(input) {
+    const out = [];
+    let previous;
+    let dupes = 0;
+    let prevBlank = false;
+    eachLine(input, (row) => {
+      const blank = row.trim() === '';
+      if (!blank && row === previous) { dupes += 1; }
+      else {
+        if (blank && !prevBlank) out.push(row);
+        if (dupes > 0) out.push(`  ... (${dupes} duplicate lines)`);
+        dupes = 0;
+        previous = blank ? undefined : row;
+        if (!blank) {
+          out.push(row);
+          if (out.length >= DEDUP_LINE_MAX) { out.push(`... (truncated at ${DEDUP_LINE_MAX} lines)`); return false; }
+        }
+      }
+      prevBlank = blank;
+      return true;
+    });
+    if (dupes > 0) out.push(`  ... (${dupes} duplicate lines)`);
+    return out.join('\n');
+  }
+
+  /* ---- ls 长列表 ---- */
+  const DATE_COLUMN = /\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+(?:\d{4}|\d{2}:\d{2})\s+/;
+  function humanSize(bytes) {
+    if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)}M`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)}K`;
+    return `${bytes}B`;
+  }
+  function ls(input) {
+    let dirRows = '';
+    let fileRows = '';
+    let dirCount = 0;
+    let fileCount = 0;
+    const exts = new Map();
+    eachLine(input, (row) => {
+      const date = row.startsWith('total ') ? null : DATE_COLUMN.exec(row);
+      if (date !== null) {
+        const name = row.slice(date.index + date[0].length);
+        const cols = row.slice(0, date.index).trim().split(/\s+/);
+        if (cols.length >= 4 && name !== '.' && name !== '..' && !NOISE_DIRS.has(name)) {
+          if (cols[0][0] === 'd') { dirRows += `${name}/\n`; dirCount += 1; }
+          else if (cols[0][0] === '-' || cols[0][0] === 'l') {
+            let bytes = 0;
+            for (let i = cols.length - 1; i >= 0; i -= 1) {
+              const n = Number(cols[i]);
+              if (Number.isInteger(n) && String(n) === cols[i]) { bytes = n; break; }
+            }
+            fileRows += `${name}  ${humanSize(bytes)}\n`;
+            fileCount += 1;
+            const dot = name.lastIndexOf('.');
+            const ext = dot > 0 ? name.slice(dot) : 'no ext';
+            exts.set(ext, (exts.get(ext) || 0) + 1);
+          }
+        }
+      }
+      return true;
+    });
+    if (dirCount === 0 && fileCount === 0) return input;
+    let summary = `\nSummary: ${fileCount} files, ${dirCount} dirs`;
+    if (exts.size > 0) {
+      const ranked = Array.from(exts.entries()).sort((a, b) => b[1] - a[1]);
+      const labels = ranked.slice(0, LS_EXT_SUMMARY_TOP).map(([e, c]) => `${c} ${e}`);
+      if (ranked.length > LS_EXT_SUMMARY_TOP) labels.push(`+${ranked.length - LS_EXT_SUMMARY_TOP} more`);
+      summary += ` (${labels.join(', ')})`;
+    }
+    return dirRows + fileRows + summary;
+  }
+
+  /* ---- tree ---- */
+  function tree(input) {
+    const kept = [];
+    let seen = 0;
+    let lastContent = 0;
+    eachLine(input, (row) => {
+      const hasContent = row.trim() !== '';
+      const isSummary = /^\d+ director(?:y|ies), \d+ files?$/.test(row.trim());
+      if (!isSummary && (seen > 0 || hasContent)) {
+        seen += 1;
+        if (hasContent) lastContent = seen;
+        if (kept.length < TREE_MAX_LINES) kept.push(row);
+      }
+      return true;
+    });
+    kept.length = Math.min(kept.length, lastContent);
+    if (lastContent > TREE_MAX_LINES) kept.push(`... +${lastContent - TREE_MAX_LINES} more lines`);
+    return kept.join('\n');
+  }
+
+  /* ---- 长文本窗口截断（文件内容 / 编号读取） ---- */
+  function truncateWindow(input, suffix) {
+    let count = 1;
+    let headEnd = input.length;
+    let pos = input.indexOf('\n');
+    while (pos !== -1) {
+      if (count === TRUNCATE_HEAD) headEnd = pos;
+      count += 1;
+      pos = input.indexOf('\n', pos + 1);
+    }
+    if (count < TRUNCATE_MIN_LINES) return input;
+    let tailStart = input.length;
+    for (let i = 0; i < TRUNCATE_TAIL; i += 1) tailStart = input.lastIndexOf('\n', tailStart - 1);
+    const removed = count - TRUNCATE_HEAD - TRUNCATE_TAIL;
+    return `${input.slice(0, headEnd)}\n... +${removed} lines truncated${suffix}\n${input.slice(tailStart + 1)}`;
+  }
+  const READ_NUMBERED_LINE = /^\s*\d+\|/;
+  function readNumbered(input) { return truncateWindow(input, ' (file continues)'); }
+
+  /* ---- 搜索结果列表（某些 MCP 工具的固定格式） ---- */
+  const SEARCH_LIST_HEADER = /^Result of search in '[^']*' \(total (\d+) files?\):/;
+  function searchList(input) {
+    const headerEnd = input.indexOf('\n');
+    if (headerEnd < 0) return input;
+    const groups = new Map();
+    let total = 0;
+    eachLine(input.slice(headerEnd + 1), (raw) => {
+      const row = raw.trim();
+      if (row.startsWith('- ')) {
+        const p = row.slice(2);
+        const slash = p.lastIndexOf('/');
+        const dir = slash < 0 ? '.' : (p.slice(0, slash) || '/');
+        let g = groups.get(dir);
+        if (g === undefined) { g = { count: 0, names: [] }; groups.set(dir, g); }
+        total += 1;
+        g.count += 1;
+        if (g.names.length < SEARCH_LIST_PER_DIR_MAX) g.names.push(p.slice(slash + 1));
+      }
+      return true;
+    });
+    if (total === 0) return input;
+    const out = [input.slice(0, headerEnd), `${total} files in ${groups.size} dirs:`, ''];
+    const dirs = Array.from(groups.keys()).sort();
+    dirs.slice(0, SEARCH_LIST_TOTAL_DIR_MAX).forEach((dir) => {
+      const g = groups.get(dir);
+      out.push(`${dir}/ (${g.count}):`);
+      g.names.forEach((n) => out.push(`  ${n}`));
+      if (g.count > g.names.length) out.push(`  +${g.count - g.names.length}`);
+      out.push('');
+    });
+    if (dirs.length > SEARCH_LIST_TOTAL_DIR_MAX) out.push(`+${dirs.length - SEARCH_LIST_TOTAL_DIR_MAX} more dirs`);
+    return out.join('\n').replace(/\n+$/, '');
+  }
+
+  /** 形态识别：命中返回过滤器，否则 null（**不压**比压错安全）。 */
+  const OPENING_SIGNALS = [
+    [/^[*|/\\ ]*commit [0-9a-f]{7,40}$/m, gitLog],
+    [/^(?:diff --git |@@ )/m, gitDiff],
+    [/^(?:On branch |nothing to commit|Changes (?:not |to be )|Untracked files:)/m, gitStatus],
+    [/^(?:npm (?:warn|error|ERR!)|yarn (?:warn|error)|\s*Compiling\s+\S+|\s*Downloading\s+\S+|added \d+ package|\[ERROR\]|BUILD (?:SUCCESS|FAILED)|\s*Finished\s+|Successfully (?:installed|built)|ERROR:)/im, buildOutput],
+  ];
+  const LISTING_ROW = /^[-dlbcps][rwx-]{9}/;
+  const PORCELAIN_LINE = /^(?!  )[ MADRCU?!][ MADRCU?!] \S/;
+  const PATH_ROW = /^[A-Za-z]:[\\/]/;
+  function autoDetect(text) {
+    const head = text.slice(0, DETECT_WINDOW);
+    for (const [pattern, filter] of OPENING_SIGNALS) if (pattern.test(head)) return filter;
+    let nonEmpty = 0;
+    let porcelain = 0;
+    let paths = 0;
+    let listings = 0;
+    let numbered = 0;
+    let sampled = 0;
+    const lines = head.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (i < 100 && line.length > 0) { sampled += 1; if (READ_NUMBERED_LINE.test(line)) numbered += 1; }
+      if (LISTING_ROW.test(line)) listings += 1;
+      if (trimmed === '') continue;
+      nonEmpty += 1;
+      if (PORCELAIN_LINE.test(line)) porcelain += 1;
+      if (PATH_ROW.test(trimmed) || (!trimmed.includes(':') && (trimmed.startsWith('.') || trimmed.includes('/')))) paths += 1;
+    }
+    if (nonEmpty >= 3 && porcelain / nonEmpty >= 0.6) return gitStatus;
+    let numericLine = false;
+    let hasPath = false;
+    let n = 0;
+    eachLine(text, (line) => {
+      if (n >= 5) return false;
+      if (line.trim()) { n += 1; const h = splitHit(line); if (h !== null && LINE_NUMBER.test(h.line)) numericLine = true; if (isHit(line)) hasPath = true; }
+      return true;
+    });
+    if (numericLine) return hasPath && parseGrep(text) !== null ? grep : null;
+    if (nonEmpty >= 3 && paths === nonEmpty) return find;
+    if (/[├└]──|│  /.test(head)) return tree;
+    if (/^total \d+$/m.test(head) || listings >= 3) return ls;
+    if (SEARCH_LIST_HEADER.test(head)) return searchList;
+    if (sampled >= 5 && numbered / sampled >= READ_NUMBERED_MIN_RATIO && head.split('\n').length >= TRUNCATE_MIN_LINES) return readNumbered;
+    if (nonEmpty >= 5) return dedupLog;
+    // 最后兜底：超长且无特征 → 只留头尾（`truncateWindow` 自己会拒绝 <250 行）
+    return truncateWindow(text, '') === text ? null : (t) => truncateWindow(t, '');
+  }
+
+  /** **失败即放行**：过滤器抛异常/返回非字符串 → 原样返回。 */
+  function safeApply(filter, text) {
+    try {
+      const result = filter(text);
+      return typeof result === 'string' ? result : text;
+    } catch {
+      return text;
+    }
+  }
+
+  /** 压缩一段工具输出文本；不划算或识别不出形态时原样返回。 */
+  function compressText(text, stats) {
+    const before = text.length;
+    stats.bytesBefore += before;
+    let result = text;
+    if (before >= MIN_SIZE && before <= RAW_CAP) {
+      const filter = autoDetect(text);
+      if (filter !== null) {
+        const candidate = safeApply(filter, text);
+        if (candidate.length > 0 && candidate.length < before) {
+          result = candidate;
+          stats.hits.push({ filter: (filter.filterName || filter.name || 'anonymous'), saved: before - candidate.length });
+        }
+      }
+    }
+    stats.bytesAfter += result.length;
+    return result;
+  }
+
+  function compactField(owner, key, partType, stats) {
+    const content = owner[key];
+    if (typeof content === 'string') { owner[key] = compressText(content, stats); return; }
+    if (!Array.isArray(content)) return;
+    for (const part of content) {
+      if (!part) continue;
+      if (partType !== null && part.type !== partType) continue;
+      if (typeof part.text === 'string') part.text = compressText(part.text, stats);
+    }
+  }
+
+  function walk(items, mode, stats) {
+    if (!Array.isArray(items)) return;
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      if ((mode === 'responses') && item.type === 'function_call_output') {
+        compactField(item, 'output', 'input_text', stats);
+        continue;
+      }
+      if ((mode === 'chat') && item.role === 'tool') {
+        compactField(item, 'content', 'text', stats);
+        continue;
+      }
+      if ((mode === 'messages') && Array.isArray(item.content)) {
+        for (const block of item.content) {
+          if (block && block.type === 'tool_result' && block.is_error !== true) compactField(block, 'content', 'text', stats);
+        }
+      }
+    }
+  }
+
+  /**
+   * 就地压缩请求体里的工具输出。`wire` 取 **上游** 实际协议（'chat' | 'messages' | 'responses'）。
+   * 返回 { stats }；`stats.saved` 为节省的字节数，0 表示什么都没动。
+   */
+  function compressRequest(payload, wire) {
+    const stats = { bytesBefore: 0, bytesAfter: 0, saved: 0, hits: [] };
+    try {
+      if (!payload || typeof payload !== 'object') return { stats };
+      if (wire === 'chat' || wire === 'messages') walk(payload.messages, wire, stats);
+      else if (wire === 'responses') walk(payload.input, wire, stats);
+      else return { stats };
+    } catch {
+      // 半途出错时把已改的部分**照原样保留**是不安全的（可能只压了一半），但我们改的都是
+      // 字符串内容本身、不是结构，所以最坏情形只是"压缩了其中几条"。这里不做回滚。
+      stats.bytesAfter = stats.bytesBefore;
+    }
+    stats.saved = stats.bytesBefore - stats.bytesAfter;
+    return { stats };
+  }
+
+  /** 是否启用（env 优先于配置，便于现场一键关掉）。 */
+  function enabled(cfg) {
+    const env = String(process.env.DSH_GATEWAY_TOKEN_SAVER || '').trim();
+    if (env === '0' || /^(off|false|no)$/i.test(env)) return false;
+    if (env === '1' || /^(on|true|yes)$/i.test(env)) return true;
+    return !(cfg && cfg.tokenSaver === false);
+  }
+
+  return { compressRequest, enabled };
+})();
+
 /**
  * 带图片的请求：只保留声明了图片能力的候选。
  * 若**没有任何候选声明图片能力**，则保持原候选（宁可原样转给上游拿明确报错，也不要凭空 404）。
@@ -5122,14 +5742,37 @@ function wbHex32() {
 function workbuddyConversationHeaders(opts) {
   const intl = !!(opts && opts.intl);
   const requestId = wbHex32();
+  const messageId = wbHex32();
+  const traceId = wbHex32();
+  const spanId = wbHex32().slice(0, 16);
   const h = {
     'x-conversation-id': wbHex32(),
     'x-conversation-request-id': requestId,
-    'x-conversation-message-id': wbHex32(),
-    // 官方抓包原文里 `x-request-id` 与 `x-conversation-request-id` 是**同一个值**；
-    // 我们此前只发后者 —— 少一个官方必带的头同样是特征。
-    'x-request-id': requestId,
+    'x-conversation-message-id': messageId,
+    // `x-request-id` 跟**哪一列**同值是分区域的（Zhengyuuuui/workbuddy2api
+    // `codebuddy_proxy.py:1736-1738` 的抓包注释）：
+    //   国际版 = x-conversation-**message**-id
+    //   国内版 = x-conversation-**request**-id
+    // 旧实现两边都用 requestId —— 国内版是对的，国际版是错的（同一台机器上
+    // 混用两个区域的头集时尤其明显）。这里按区域分开。
+    'x-request-id': intl ? messageId : requestId,
   };
+  // B3 / W3C trace 四件套：官方客户端（sidecar CLI 是 node）无条件发，国内国际都有。
+  // 抓包见 `codebuddy_proxy.py:1739-1745`：x-b3-traceid/spanid/parentspanid/sampled、
+  // b3 紧凑格式、x-trace-id、traceparent。
+  // 关掉：`DSH_GATEWAY_WB_TRACE=0`（极少数中转会把未知 trace 头当异常输入）。
+  if (String(process.env.DSH_GATEWAY_WB_TRACE || '').trim() !== '0') {
+    const parentSpanId = wbHex32().slice(0, 16);
+    Object.assign(h, {
+      'x-b3-traceid': traceId,
+      'x-b3-spanid': spanId,
+      'x-b3-parentspanid': parentSpanId,
+      'x-b3-sampled': '1',
+      b3: `${traceId}-${spanId}-1`,
+      'x-trace-id': traceId,
+      traceparent: `00-${traceId}-${spanId}-01`,
+    });
+  }
   if (intl) h['x-root-request-id'] = requestId;
   return h;
 }
@@ -5368,6 +6011,22 @@ function workbuddyProviderRegion(provider) {
 const WORKBUDDY_FALLBACK_APP_VERSION = '5.5.6';           // 与插件 FALLBACK_CN_APP_VERSION 一致
 const WORKBUDDY_CLI_UA = 'CLI/2.63.2 CodeBuddy/2.63.2';   // 刷新/目录用（插件同款常量）
 
+/* ---------------- 国际版（WorkBuddy AI）身份常量 ----------------
+ * 国内版是「CodeBuddyIDE/<v> CodeBuddy/<v>」，国际版是**另一套产品**：全小写的
+ * `workbuddy-ai/<v> workbuddy-ai/<v> CLI/<v>`。
+ *
+ * 出处：Zhengyuuuui/workbuddy2api 的 `codebuddy_proxy.py:372-382`（2026-10-09 对
+ * 本机 WorkBuddyAI.exe 5.7.6 的 mitm 抓包，原文注释写明旧值
+ * `WorkBuddy/5.5.2 ... CLI/2.137.1` 已过期）。所以国际版**不能**沿用本机
+ * install-manifest.json 的版本号 —— 那是国内版安装包，版本序列与国际版不同步，
+ * 拿它拼 UA 会得到一个"官方从未发布过的版本组合"。
+ *
+ * 两个都能用环境变量覆盖（用户装的是 6.x 时不必等我们发版）：
+ *   WORKBUDDY_INTL_IDE_VERSION / WORKBUDDY_INTL_CLI_VERSION
+ */
+const WORKBUDDY_INTL_IDE_VERSION = String(process.env.WORKBUDDY_INTL_IDE_VERSION || '').trim() || '5.7.6';
+const WORKBUDDY_INTL_CLI_VERSION = String(process.env.WORKBUDDY_INTL_CLI_VERSION || '').trim() || '2.156.0';
+
 /** 候选安装目录（Windows / macOS），env WORKBUDDY_APP_DIR 可覆盖 */
 function workbuddyAppDirs() {
   const out = [];
@@ -5426,13 +6085,23 @@ function workbuddyVersions() {
   return { appVersion: '', cliVersion: '' };
 }
 
-/** 合成 chat 的桌面身份 UA：`WorkBuddy/<app> WorkBuddy/<app> [CLI/<cli>]` */
-function workbuddyChatUserAgent(domain) {
+/**
+ * 合成 chat 的桌面身份 UA。
+ *
+ * 国内版：`WorkBuddy/<app> WorkBuddy/<app> [CLI/<cli>]`（版本取本机安装包，见 workbuddyVersions）
+ * 国际版：`workbuddy-ai/<v> workbuddy-ai/<v> CLI/<v>` —— **全小写**，且版本取国际版常量
+ *         （本机安装包是国内版，版本序列不同步，不能拿来拼国际版 UA）。
+ */
+function workbuddyChatUserAgent(domain, intl) {
+  const d = String(domain || '').toLowerCase();
+  const isIntl = intl === true || d === 'workbuddy.ai' || d.endsWith('.workbuddy.ai');
+  if (isIntl) {
+    const ide = WORKBUDDY_INTL_IDE_VERSION;
+    return `workbuddy-ai/${ide} workbuddy-ai/${ide} CLI/${WORKBUDDY_INTL_CLI_VERSION}`;
+  }
   const { appVersion, cliVersion } = workbuddyVersions();
   if (!appVersion) return WORKBUDDY_CLI_UA;
-  const d = String(domain || '').toLowerCase();
-  const product = (d === 'workbuddy.ai' || d.endsWith('.workbuddy.ai')) ? 'WorkBuddy AI' : 'WorkBuddy';
-  const parts = [`WorkBuddy/${appVersion}`, `${product}/${appVersion}`];
+  const parts = [`WorkBuddy/${appVersion}`, `WorkBuddy/${appVersion}`];
   if (cliVersion) parts.push(`CLI/${cliVersion}`);
   return parts.join(' ');
 }
@@ -5451,7 +6120,15 @@ function workbuddyChatUserAgent(domain) {
  * 而 `0.0.0` 是个明显不合法的版本号，比缺这个头更可疑。
  * 旧实现在这里兜底成 `'0.0.0'`，与上方常量定义处的意图自相矛盾（常量早就存在却没被用上）。
  */
-function workbuddyIdeHeaders() {
+function workbuddyIdeHeaders(intl) {
+  if (intl === true) {
+    // 国际版：X-IDE-Version 与 UA 里的版本必须同源，否则三件套自相矛盾
+    return {
+      'x-ide-type': 'WorkBuddy',
+      'x-ide-name': 'WorkBuddy',
+      'x-ide-version': WORKBUDDY_INTL_IDE_VERSION,
+    };
+  }
   const { appVersion } = workbuddyVersions();
   return {
     'x-ide-type': 'WorkBuddy',
@@ -5498,6 +6175,55 @@ function workbuddyCnIdeExtras(ideVersion, model) {
 }
 
 /**
+ * 国际版官方客户端（workbuddy-ai 桌面 / sidecar CLI）在 `/v2/chat/completions` 上带的头。
+ *
+ * 出处：Zhengyuuuui/workbuddy2api `codebuddy_proxy.py:599-622`（国际版分支）与
+ * `server/test_fingerprint_headers.py`。与国内版的关系是**两套互斥的头集**：
+ *   国际版多发：x-agent-purpose / x-agent-type / x-private-data / x-codebuddy-request
+ *              以及七个 `x-stainless-*`（官方客户端是 node/undici 的 sidecar CLI）
+ *   国际版**不发**：x-model-id / x-product-code / x-product-version / x-env-id /
+ *                  accept-language / sec-fetch-mode / monitor_httpsendtime
+ *   （该项目的 `test_no_accept_encoding_noise` 专门断言"官方没有的头一律不发"）
+ *
+ * `x-stainless-*` 的取舍：抓包里的值是 **MacOS / arm64 / v22.21.1**（官方发布的是
+ * mac 版）。默认按**本机真实环境**填（和 Claude 仿真那条路一致，见 stainlessHeaders）——
+ * 谎报一个与自己不符的 os/arch 反而是另一种特征；想要逐字节对齐抓包可设
+ * `DSH_GATEWAY_WB_INTL_STAINLESS=official`。
+ */
+function workbuddyIntlExtras(ideVersion, cfg) {
+  const h = {
+    accept: 'application/json',
+    'x-requested-with': 'XMLHttpRequest',
+    'x-agent-intent': 'craft',
+    'x-agent-purpose': 'conversation',
+    'x-agent-type': 'main',
+    'x-private-data': 'true',
+    'x-codebuddy-request': '1',
+    'x-product': 'SaaS',
+    // 国际版恒为产品域（国内版这一头承载的是**凭据域**，语义不同，见 cn 分支注释）
+    'x-domain': 'www.workbuddy.ai',
+  };
+  if (ideVersion) h['x-ide-version'] = ideVersion;
+  // ⚠ 国际版**不发** `x-model-id`：抓包里两处国际版请求（:599-622 与 :1700-1713）
+  //   都没有这个头，而国内版无条件下发。这一项是两区头集最容易被漏掉的差异之一。
+  const official = String(process.env.DSH_GATEWAY_WB_INTL_STAINLESS || '').trim() === 'official';
+  if (official) {
+    Object.assign(h, {
+      'x-stainless-arch': 'arm64',
+      'x-stainless-lang': 'js',
+      'x-stainless-os': 'MacOS',
+      'x-stainless-package-version': '6.25.0',
+      'x-stainless-retry-count': '0',
+      'x-stainless-runtime': 'node',
+      'x-stainless-runtime-version': 'v22.21.1',
+    });
+  } else {
+    Object.assign(h, stainlessHeaders(cfg, 0));
+  }
+  return h;
+}
+
+/**
  * 用凭据构造上游请求头（Authorization + 身份头 + 客户端仿真头）
  *
  * ⚠ 所有头名一律**小写**。不是为了好看：`upstreamRequestHeaders()` 里有一条
@@ -5518,7 +6244,10 @@ function workbuddyHeaders(provider, cred, extra, forChat, model) {
   const region = workbuddyDeclaredRegion(provider) || workbuddyRegionOf(cred.domain);
   const intl = region === 'global';
   const h = {
-    accept: 'application/json, text/plain, */*',
+    // 国际版官方客户端发的是纯 `application/json`（抓包原文），国内版才是
+    // `application/json, text/plain, */*` —— 这一头以前两区共用，国际版因此
+    // 多出一个官方不存在的值。
+    accept: intl ? 'application/json' : 'application/json, text/plain, */*',
     'x-requested-with': 'XMLHttpRequest',
     origin,
     referer: origin + '/',
@@ -5531,17 +6260,19 @@ function workbuddyHeaders(provider, cred, extra, forChat, model) {
     // "官方没有的头一律不发"），而我们无论字段在不在都固定带一个 —— 缺值就干脆不发。
     ...(cred.uid ? { 'x-user-id': cred.uid } : {}),
     ...(cred.enterpriseId ? { 'x-enterprise-id': cred.enterpriseId } : {}),
-    ...(cred.domain ? { 'x-domain': cred.domain } : {}),
+    // x-domain：国际版是**产品域**（官方恒发 www.workbuddy.ai）；国内版沿用凭据域语义。
+    ...(intl ? { 'x-domain': 'www.workbuddy.ai' } : (cred.domain ? { 'x-domain': cred.domain } : {})),
     ...(extra || {}),
   };
   // 身份仿真（关键）：chat 用桌面形态 UA + X-IDE-* 三头（使用端归属）；刷新/目录保持 CLI 形态。
   // 配置里的 headers.User-Agent 只作为刷新路径的覆盖，不参与 chat（chat 必须是桌面身份）。
   if (forChat) {
     const add = {};
-    add['user-agent'] = workbuddyChatUserAgent(cred.domain);
-    const ide = workbuddyIdeHeaders();
+    add['user-agent'] = workbuddyChatUserAgent(cred.domain, intl);
+    const ide = workbuddyIdeHeaders(intl);
     Object.assign(add, ide);
-    if (!intl) Object.assign(add, workbuddyCnIdeExtras(ide['x-ide-version'], model));
+    if (intl) Object.assign(add, workbuddyIntlExtras(ide['x-ide-version'], LOADED_CFG));
+    else Object.assign(add, workbuddyCnIdeExtras(ide['x-ide-version'], model));
     // 会话渠道头（参照实现 issue #139 + 国际版 5.7）：国际版缺了任一个就 400/11128
     // "conversation id missing"（5.7 起多要求 x-root-request-id）。
     // 国内版不要求、且官方头集里没有 x-root-request-id → 只在国际版发。
@@ -8655,12 +9386,73 @@ function withThinkingPlaceholders(body) {
  *
  * @param {object} [info] {budgetExhausted, tried, total, budgetMs}
  */
+/**
+ * 这次发往上游的请求里**是否带图片**（只看本轮 body，不做历史推断）。
+ *
+ * 与 {@link imageBlockStats} 的区别：那个函数服务路由（要区分"本轮/历史"），
+ * 这个只回答"失败要不要按'可能不收图'来措辞"，因此复用它的块判定即可 ——
+ * 但注意 body 可能已经在 `bodyForProvider` 里被映射过，这里按原样扫一遍最稳。
+ */
+function hasImageRequest(body) {
+  try {
+    return imageBlockStats(body).total > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 上游回了 5xx 但**响应体是空的**时的可诊断文案（2026-12-03，借鉴 OFM 的
+ * `emptyBodyFailure`）。
+ *
+ * 为什么需要：空 body 的 5xx 是最没有信息量的失败形态 —— 日志里只有
+ * `upstream x HTTP 502: `（冒号后面什么都没有），客户端拿到的是泛化的
+ * "all providers are unavailable"。用户由此只能猜，而实际成因集中在三类，
+ * 每一类的处置都不同：
+ *   ① 中转/网关自己挂了（它前面那层 5xx，body 被吞）：重试或换家；
+ *   ② 该家不支持这次请求的**内容形态**——最常见的是**图片**：很多中转在前面
+ *      收下了 `image_url`，转发给后端纯文本模型时才炸，且炸在自己内部、body 为空；
+ *   ③ 该家对**这个模型**根本不通（模型名写错/下架），前置路由层直接 502。
+ *
+ * ⚠ 措辞里**不能**出现 `insufficient_quota` / `rate limit` / `unauthorized` 这类
+ *   关键词：这段文本会进入 `classifyAccountFailure` 与若干正则的判定路径
+ *   （额度误判成限流、限流误判成欠费都是踩过的坑），凭空造出来的措辞会把
+ *   一个"上游挂了"变成"账户欠费"。
+ *
+ * @param {number} status 上游 HTTP 状态码
+ * @param {boolean} imageContent 本次请求是否含图片
+ */
+function emptyBodyFailure(status, imageContent) {
+  const code = Number(status) || 0;
+  const bits = [`the upstream answered HTTP ${code} with an empty body`];
+  if (imageContent) {
+    bits.push('this request carried image content, and the model behind the upstream may not accept '
+      + 'vision input — the gateway accepted it and the upstream failed after forwarding '
+      + '(map this model to a vision-capable upstream id, or remove the images)');
+  }
+  if (code === 502 || code === 503 || code === 504) {
+    bits.push('that usually means the upstream (or the reverse proxy in front of it) is down, '
+      + 'overloaded, or timing out before it could produce any bytes');
+  } else if (code >= 500) {
+    bits.push('that usually means the upstream crashed or its router rejected the request '
+      + 'before it reached the model (check the model id / upstream protocol in the provider settings)');
+  }
+  bits.push('a retry, or another provider for the same model, will often succeed — '
+    + 'the gateway itself saw no error body to quote');
+  return bits.join(' — ');
+}
+
 function stopFailoverMessage(providerId, model, upstreamStatus, info) {
   // wireUnsupported（2026-11-12，agentrouter 事故）：上游明说"这个模型在这条线协议上不收
   // tools+推理"。这句话若被翻译成"你的请求参数可能有问题"，用户会去翻自己的请求体 ——
   // 而真正的处置是**改供应商配置里该模型的「上游协议」**。措辞必须指过去。
   const wireHint = info && info.wireUnsupported ? String(info.wireHint || 'openai-responses') : '';
-  const hint = wireHint
+  // 空 body 的 5xx（2026-12-03）：见 emptyBodyFailure 的说明。放在最前面判定：
+  // 它比下面那句泛化的"请求参数可能有问题"精确得多，且此时**确实没有**上游原文可引用。
+  const emptyBody = !!(info && info.emptyBody && upstreamStatus >= 500);
+  const hint = emptyBody
+    ? emptyBodyFailure(upstreamStatus, !!info.imageContent)
+    : wireHint
     ? `this provider does not accept tools + reasoning on the current endpoint for this model — `
       + `set this model's upstream protocol to ${wireHint} in the provider settings `
       + `(or disable reasoning), then retry`
@@ -9010,6 +9802,12 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
   // 表现为"分支进了、什么都没发生、客户端拿到 400"（排查花了很久）。
   // 教训：**行号在前 ≠ 作用域可见**；跨块复用必须提到共同的祖先作用域。
   let lastSentBody = null;
+  // 同上一条教训的**第二次犯**：有界恢复需要"上游实际收到的 body"来做续写补发，
+  // 但 `outBody` 声明在下面的 try 块里，矩阵分支（try 外）根本看不见 ——
+  // 2026-12-03 首次实现时直接引用它，`ReferenceError: outBody is not defined`
+  // 被 routeRequest 兜底 catch 包成 400「invalid JSON body」，客户端一个字节都没收到。
+  // 所以这里先提到共同祖先作用域，在序列化处赋值。
+  let outBodyForRecovery = null;
   let needAggregate = false;   // 上游被强制流式、客户端要非流式 → 成功路径需聚合（见 applyOpenAIQuirks）
   try {
     // baseURL 允许“带 /v1”或“不带 /v1”两种写法（OpenAI SDK 惯例 / 用户习惯）：
@@ -9153,9 +9951,33 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
           + `（顶层 maxTools=0 可关闭此裁剪）`);
       }
     }
+    // ── 工具输出压缩（2026-12-03，见 TOOL_SAVER 顶部的说明）──────────────────
+    // 位置很关键：必须在 `JSON.stringify` **之前**、在工具裁剪与配对修复**之后** ——
+    // ① 之后：配对修复可能刚把孤儿结果补成合法形状，先压会把它们漏掉；
+    // ② 之前：压完的才是真正发出去、也才被量节点数的那一份。
+    // 只压**工具结果**，且 `is_error` 的结果一律跳过（那是用户唯一的排查线索）。
+    if (!rawMode && outBody && TOOL_SAVER.enabled(LOADED_CFG)) {
+      // 上游实际收到的协议：矩阵翻译后 body 已经是上游形状，不能按客户端路径推
+      const upWire = (opts && opts.matrix && opts.matrix.upstreamWire)
+        ? opts.matrix.upstreamWire
+        : (isAnthropicPath ? 'anthropic-messages' : (responsesMode ? 'openai-responses' : 'openai-chat'));
+      const wireKind = upWire === 'openai-responses' ? 'responses'
+        : (upWire === 'anthropic-messages' ? 'messages' : 'chat');
+      const { stats } = TOOL_SAVER.compressRequest(outBody, wireKind);
+      if (stats.saved > 0) {
+        const pct = stats.bytesBefore > 0 ? Math.round((stats.saved / stats.bytesBefore) * 100) : 0;
+        const byFilter = stats.hits.reduce((m, h) => { m[h.filter] = (m[h.filter] || 0) + 1; return m; }, {});
+        log(`工具输出压缩：${stats.bytesBefore} → ${stats.bytesAfter} 字节（省 ${stats.saved}，${pct}%）`
+          + `｜上游协议 ${upWire}｜命中 ${stats.hits.length} 处（`
+          + Object.entries(byFilter).map(([k, v]) => `${k}×${v}`).join(' ') + '）'
+          + `｜关闭方式：DSH_GATEWAY_TOKEN_SAVER=0`);
+      }
+    }
     // raw 模式不带 body：显式传 undefined，避免 fetch 在没有 content-length 时挂起等待请求体
     init = { method, headers: upstreamHeaders, signal: controller.signal };
     if (!rawMode) { lastSentBody = JSON.stringify(outBody); init.body = lastSentBody; }
+    // 有界恢复的续写补发要用"真正发出去的那份体"（含工具裁剪/压缩/配对修复的结果）。
+    outBodyForRecovery = rawMode ? null : outBody;
 
     // ── 请求体过大 → 本次调用跳过这家（2026-10-16）──────────────────────────
     //
@@ -9325,6 +10147,28 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
       detail = await readTextWithTimeout(upstream, 5000, 500);
     }
     log(`upstream ${provider.id} HTTP ${upstream.status}: ${maskSecrets(detail)}`);   // V1：日志脱敏
+    // ── 空 body 的 5xx（2026-12-03，借鉴 OFM 的 emptyBodyFailure）──────────────────
+    //
+    // 现场：上游回 5xx 且 `detail` 是空串时，日志只有 `upstream x HTTP 502: `（冒号后为空），
+    // failover 走完后客户端拿到泛化的 "all providers are unavailable" —— 用户无从判断是
+    // "中转挂了"、"该家不支持带图请求"、还是"模型名不对"。判据收得很窄：**只认 5xx + 空 body**，
+    // 非 5xx 的空 body 不动（那仍走原来的确定性 4xx / 通配分支，语义不变）。
+    //
+    // 打标记而不在这里 return：5xx 本来就该继续 failover（下一家可能没事），
+    // 只是把"这次是空体"记进 failureSink，供账户池与最终文案使用。
+    const blankFailure = upstream.status >= 500 && String(detail || '').trim() === '';
+    if (blankFailure) {
+      log(`upstream ${provider.id} HTTP ${upstream.status} 响应体为空 → 继续 failover`
+        + `（${emptyBodyFailure(upstream.status, hasImageRequest(body))}）`);
+      if (opts && opts.failureSink) {
+        opts.failureSink.emptyBody = true;
+        opts.failureSink.status = upstream.status;
+        opts.failureSink.detail = '';
+      }
+      // 还要告诉**最外层**（handleCompletion）：它需要把"空体 5xx"写进最终的 503 文案。
+      // failureSink 是 forwardWithAccounts 每账户新建的局部对象，出不了这一层。
+      if (opts && opts.emptyBodyTracker) opts.emptyBodyTracker.status = upstream.status;
+    }
     // ── 瞬时 429「上游忙」原地重试一次（2026-10-14）────────────────────────────
     //
     // 现场（用户报「ling-3.1-flash 调用不成功」）：commandcode 的免费模型
@@ -10091,7 +10935,18 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
       // 实测 `_scratch/audit-usage-coverage.cjs`：直通 1 条、矩阵 0 条。
       // 用 sink 回传而不是直接在这里记：用量要等响应翻完才知道。
       const mxUsage = {};
-      const mxRet = await forwardMatrixResponse({ res, upstream, bodyStream, ctype, pendingHead, mx, usageSink: mxUsage });
+      // 有界恢复所需的上下文：**上游实际收到的** body（已过 TOOL_SAVER 压缩）与同一组请求头。
+      // 只给流式矩阵路径用；非流式/直通路径不在本函数考虑范围内（它们没有"流中途补发"的概念）。
+      const recWire = mx.upstreamWire === 'openai-responses' ? 'responses'
+        : (mx.upstreamWire === 'anthropic-messages' ? 'messages' : 'chat');
+      const recovery = (!outBodyForRecovery || typeof outBodyForRecovery !== 'object') ? null : {
+        body: outBodyForRecovery,
+        proto: recWire,
+        url: `${upstreamBase(provider.baseURL)}${upstreamPath}`,
+        headers: upstreamHeaders,
+        signal: controller.signal,
+      };
+      const mxRet = await forwardMatrixResponse({ res, upstream, bodyStream, ctype, pendingHead, mx, usageSink: mxUsage, recovery });
       // 审计 s18（中）：`broken`（上游流中途炸／超时而我们已 destroy 客户端）与 `truncated`
       // （上游腰斩、就地回了 502）以前都落成 status=ok —— 事故在用量报表里完全看不见。
       // 记账口径分开表示，便于事后区分"上游断了"与"上游答完了"。
@@ -11415,6 +12270,19 @@ function makeStreamDecoder(wire) {
       if (wire === 'openai-responses') {
         const type = String(evtName || j.type || '');
         if (type === 'response.output_text.delta' && typeof j.delta === 'string') { ev.push({ t: 'text', d: j.delta }); return ev; }
+        // `response.refusal.delta`：模型拒绝时的**正文**增量，与 output_text.delta 同一个
+        // output_index/content_index，只是 content part 的类型是 `refusal`。
+        //
+        // ⚠ 旧实现只认 output_text.delta，于是**整段拒绝文案被丢掉**：上游把
+        //   "I can't help with that" 放在 refusal part 里，网关解码出 0 个 text 事件 →
+        //   客户端拿到一条空回复（`finish_reason: "stop"` + 空 content），日志还记 status=ok。
+        //   现场（2026-12-03，参照 dsh-our-free-model 的 feedResponses：它把 refusal 与
+        //   output_text 合并进同一个 text 槽）复现：Responses 上游回 refusal 时中转客户端空白。
+        // 处置：并入 text 通道。这是**有意**的——canonical 事件流里没有"refusal"这种正交
+        //   通道，客户端（chat/messages）也没有对应字段；把拒绝文案当正文交付，用户至少能看到
+        //   "为什么没有答案"，比拿到一片空白好。stop 原因仍由 response.completed 里的
+        //   `incomplete_details.reason === 'content_filter'` 决定（见下方）。
+        if (type === 'response.refusal.delta' && typeof j.delta === 'string') { ev.push({ t: 'text', d: j.delta }); return ev; }
         if (type === 'response.reasoning_summary_text.delta' && typeof j.delta === 'string') { ev.push({ t: 'think', d: j.delta }); return ev; }
         if (type === 'response.output_item.added') {
           const it = j.item || {};
@@ -11969,6 +12837,109 @@ async function readWithIdle(reader, ms) {
 }
 
 /**
+ * 有界恢复（bounded recovery，2026-12-03，吸收自 OFM 的 `recovery.js`）。
+ *
+ * 现场（用户报"任务中途只输出思考就停"）：模型把整段预算全花在 reasoning 上，
+ * 然后正常收尾 —— `message_stop` / `response.completed` / `[DONE]` 一个不少，
+ * 于是**任何"是否被腰斩"的判据都不会命中**，客户端拿到一条"成功但没有正文"的回复。
+ * 对 Codex/DSH 这类把正文当答案的客户端来说，这就是一次白跑：用户看到任务结束、什么也没有。
+ *
+ * 恢复的做法：在**已经建立的这条 SSE 流上**，向上游补发一次"接着写完"的请求，
+ * 把新流的正文接在同一条流里。四道闸门（缺一不可，见 `recoveryEligible`）：
+ *   ① 只思考、**没有正文**、**没有工具调用** —— 有正文或要调工具就说明它其实干完事了；
+ *   ② 必须有非空 checkpoint（否则续写没有锚点，模型只会从头再来一遍）；
+ *   ③ 时间预算内（`RECOVERY_TOTAL_MS`，默认 30 分钟，从本次请求开始算）；
+ *   ④ **最多恢复一次**（`RECOVERY_MAX`）。恢复本身也计费、也会失败：
+ *      无限续写等于把一次失败变成一条停不下来的账单。
+ *
+ * 关掉：`DSH_GATEWAY_RECOVERY=0`。
+ */
+const RECOVERY_ENABLED = (() => {
+  const v = String(process.env.DSH_GATEWAY_RECOVERY || '').trim();
+  return !/^(0|off|false|no)$/i.test(v);
+})();
+
+/** 一次请求（含恢复）允许的总时长。与 OFM 的 totalTimeoutMs 取同一量级。 */
+const RECOVERY_TOTAL_MS = (() => {
+  const n = Number(process.env.DSH_GATEWAY_RECOVERY_TOTAL_MS || 0);
+  return Number.isFinite(n) && n > 0 ? n : 1_800_000;
+})();
+
+/** 最多恢复几次。默认 1：多一次就多一次不可控的计费与延迟。 */
+const RECOVERY_MAX = (() => {
+  // ⚠ 空串必须当成"没设"：`Number('' || 0)` = 0、而 0 又满足 `>= 0`，
+  // 于是默认值被这个式子吃成 0 → 恢复被永久关掉（2026-12-03 实测：判据全绿却从不触发）。
+  const raw = String(process.env.DSH_GATEWAY_RECOVERY_MAX || '').trim();
+  if (raw === '') return 1;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 1;
+})();
+
+/** checkpoint（拿到的思考正文）最大保留字符数，防止把超长思考原样回灌。 */
+const RECOVERY_CHECKPOINT_LIMIT = 131_072;
+
+/**
+ * 续写指令。刻意写得**短且硬**：长指令本身会再吃掉一段上下文预算，
+ * 而这里要的只是"别再说一遍思路、直接给结论"。
+ */
+const RECOVERY_INSTRUCTION = [
+  'Your previous reply was cut off after analysis and produced no visible answer.',
+  'Continue from the checkpoint below and answer now.',
+  'Do not call tools. Keep it under 800 words. Give the conclusion first.',
+  'Never claim an external action was executed.',
+].join(' ');
+
+/**
+ * 把"续写请求"拼进请求体。返回**新对象**（不改入参）：
+ * 同一个 body 还要用于日志/记账，就地改会让排障时看到的请求体与实际发出去的不一致。
+ *
+ * 三种协议各走各的分支，且都要能容忍"历史是空/是字符串"的畸形形态（返回 null 让调用方放弃恢复，
+ * 绝不因为恢复逻辑本身把请求弄坏）。
+ */
+function appendRecoveryMessage(body, proto, checkpoint) {
+  if (!body || typeof body !== 'object') return null;
+  const text = RECOVERY_INSTRUCTION + '\n\nInterrupted analysis checkpoint:\n' + String(checkpoint || '');
+  if (proto === 'responses') {
+    const input = body.input;
+    if (Array.isArray(input)) {
+      return {
+        ...body,
+        input: [...input, { type: 'message', role: 'user', content: [{ type: 'input_text', text }] }],
+      };
+    }
+    if (typeof input === 'string' && input) {
+      return {
+        ...body,
+        input: [
+          { type: 'message', role: 'user', content: [{ type: 'input_text', text: input }] },
+          { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+        ],
+      };
+    }
+    return { ...body, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text }] }] };
+  }
+  const messages = Array.isArray(body.messages) ? body.messages : null;
+  if (!messages) return null;
+  if (proto === 'messages') {
+    return { ...body, messages: [...messages, { role: 'user', content: [{ type: 'text', text }] }] };
+  }
+  return { ...body, messages: [...messages, { role: 'user', content: text }] };
+}
+
+/** 这次流值不值得恢复（判据见 RECOVERY_* 上方的说明）。 */
+function recoveryEligible(state) {
+  if (!state || !state.enabled) return false;
+  if (state.used >= RECOVERY_MAX) return false;
+  if (state.clientGone || state.loopTripped) return false;
+  if (state.thinkChars <= 0) return false;            // 没有任何思考 → 不是这个病
+  if (state.textChars > 0) return false;              // 已经有正文 → 它答完了
+  if (state.toolCount > 0) return false;              // 要调工具 → 它还要干活
+  if (String(state.checkpoint || '').trim() === '') return false;
+  if (Date.now() >= state.deadline) return false;
+  return true;
+}
+
+/**
  * 等 drain 或 close。审计 s18（低）：旧写法每轮挂两个 `once`、只有一个会触发，
  * 另一个（`drain` 先到后残留的 `close`，或反之）**从不摘除** → 长回答 + 慢客户端时
  * 监听器无界累积（Node 还会打 MaxListenersExceededWarning）。这里两个都摘。
@@ -11985,10 +12956,10 @@ function waitDrainOrClose(res) {
   });
 }
 
-async function pumpMatrixStream({ res, upstream, upstreamWire, clientWire, model, inputTokens, headBytes }) {
+async function pumpMatrixStream({ res, upstream, upstreamWire, clientWire, model, inputTokens, headBytes, recovery }) {
   const decoder = makeStreamDecoder(upstreamWire);
   const encoder = makeStreamEncoder(clientWire, { res, model, inputTokens });
-  const reader = upstream.body.getReader();
+  let reader = upstream.body.getReader();
   const td = new TextDecoder();
   let buf = headBytes ? Buffer.from(headBytes).toString('utf8') : '';
   let curEvent = '';
@@ -12001,6 +12972,15 @@ async function pumpMatrixStream({ res, upstream, upstreamWire, clientWire, model
   let loopText = '';
   // 编码器不对外暴露已发正文长度：这里自己数一份，只用于日志文案
   let textChars = 0;
+  // ── 有界恢复（2026-12-03，判据见 RECOVERY_* 上方那段注释）──
+  // 只有矩阵流式路径会拿到 recovery 上下文（forward 组装）；拿不到就完全按老路走。
+  const rec = (recovery && recovery.body && typeof recovery.body === 'object' && RECOVERY_ENABLED)
+    ? { ...recovery, deadline: recovery.deadline || (Date.now() + RECOVERY_TOTAL_MS) }
+    : null;
+  let recoveryUsed = 0;
+  let thinkChars = 0;     // 这一轮拿到的思考字符数（恢复判据①）
+  let toolCount = 0;      // 这一轮发起的工具调用数（恢复判据①）
+  let checkpoint = '';    // 思考正文（恢复时回灌给上游当锚点）
 
   // ⚠ 必须做成**可重复调用**的：forward 里的"首事件偷看"会把开头那段（对流式短响应来说
   // 往往就是**全部**）先读进 headBytes，于是下面的 read 循环第一次就拿到 done:true ——
@@ -12015,10 +12995,25 @@ async function pumpMatrixStream({ res, upstream, upstreamWire, clientWire, model
       if (!line.startsWith('data:')) { if (line === '') curEvent = ''; continue; }
       const payload = line.slice(5).trim();
       if (!payload) continue;
-      if (payload === '[DONE]') { sawEnd = true; encoder.finish(); continue; }
+      // ⚠ 收尾**延后**到本轮读完之后：有界恢复要先判断"这条流是不是只思考、没正文"，
+      // 一旦在这里调 finish()，之后补发的续写正文就会落在终止帧后面（客户端直接丢弃）。
+      if (payload === '[DONE]') { sawEnd = true; continue; }
       let json = null;
       try { json = JSON.parse(payload); } catch { continue; }
-      const evs = decoder.feed(curEvent, json);
+      let evs = decoder.feed(curEvent, json);
+      // 同理：{t:'end'} 会在编码器里立刻 finish()。先摘掉、只记标志，由末尾统一收尾。
+      if (rec && evs.some((e) => e && e.t === 'end')) {
+        sawEnd = true;
+        evs = evs.filter((e) => !(e && e.t === 'end'));
+      }
+      // 恢复判据要用的计数（只认规范事件，不看原始 JSON）
+      for (const e of evs) {
+        if (!e) continue;
+        if (e.t === 'think' && e.d) {
+          thinkChars += String(e.d).length;
+          if (checkpoint.length < RECOVERY_CHECKPOINT_LIMIT) checkpoint += String(e.d);
+        } else if (e.t === 'tool') toolCount += 1;
+      }
       // ⚠ 跟踪"上游有没有给出结束语义"。这是区分
       // "上游正常答完（只是没发 [DONE]）" 与 "上游被腰斩" 的唯一依据。
       // chat 的 finish_reason / anthropic 的 stop_reason 都会变成 {t:'stop'}；
@@ -12080,7 +13075,48 @@ async function pumpMatrixStream({ res, upstream, upstreamWire, clientWire, model
     try { await reader.cancel(); } catch { /* 忽略 */ }
   };
 
+  /**
+   * 就地补发一次"接着写完"。返回 true 表示新流已接上，调用方继续读。
+   * 失败一律**放行**：宁可让客户端拿到原样收尾，也不能因为恢复把一条已发出的流弄坏。
+   */
+  const startRecovery = async () => {
+    const nextBody = appendRecoveryMessage(rec.body, rec.proto, checkpoint.slice(-RECOVERY_CHECKPOINT_LIMIT));
+    if (!nextBody) { log('[recovery] 请求体形状不支持续写，放弃恢复'); return false; }
+    let payload;
+    try { payload = JSON.stringify(nextBody); } catch { return false; }
+    const left = Math.max(0, Math.round((rec.deadline - Date.now()) / 1000));
+    log(`[recovery] ${upstreamWire} → ${clientWire}：上游正常收尾但只有思考（${thinkChars} 字符）、没有正文`
+      + ` → 就地补发一次"接着写完"（第 ${recoveryUsed + 1}/${RECOVERY_MAX} 次，剩余预算 ${left}s）`);
+    let resp;
+    try {
+      resp = await fetch(rec.url, { method: 'POST', headers: rec.headers, body: payload, signal: rec.signal });
+    } catch (e) {
+      log(`[recovery] 续写请求失败：${e && e.message}（客户端将拿到原样收尾）`);
+      return false;
+    }
+    if (!resp || !resp.ok || !resp.body) {
+      let detail = '';
+      try { detail = await readTextWithTimeout(resp, 5000, 300); } catch { /* 忽略 */ }
+      log(`[recovery] 续写请求被上游拒绝：HTTP ${resp && resp.status} ${maskSecrets(detail)}（客户端将拿到原样收尾）`);
+      return false;
+    }
+    try { await reader.cancel(); } catch { /* 旧流已读完 */ }
+    reader = resp.body.getReader();
+    // 缓冲区与"有没有结束语义"必须全部重置：新流是独立的一条
+    buf = '';
+    curEvent = '';
+    sawEnd = false;
+    sawStop = false;
+    thinkChars = 0;
+    textChars = 0;
+    toolCount = 0;
+    checkpoint = '';
+    recoveryUsed += 1;
+    return true;
+  };
+
   try {
+    for (let round = 0; ; round += 1) {
     for (;;) {
       if (clientGone) { await cancelUpstream(); break; }
       const { done, value } = await readWithIdle(reader, STREAM_IDLE_MS);
@@ -12098,7 +13134,18 @@ async function pumpMatrixStream({ res, upstream, upstreamWire, clientWire, model
       if (res.destroyed || res.writableEnded) { clientGone = true; }
     }
     flush();   // 收尾：偷看过的字节可能整条都在 buf 里（见上面的说明）
-    if (loopTripped) { await cancelUpstream(); }
+    if (loopTripped) { await cancelUpstream(); break; }
+    // ── 有界恢复 ──────────────────────────────────────────────────
+    // 只在"上游正常收尾、但这条流只有思考没有正文"时触发（判据见 recoveryEligible）。
+    if (!clientGone && rec) {
+      const state = {
+        enabled: true, used: recoveryUsed, clientGone, loopTripped,
+        thinkChars, textChars, toolCount, checkpoint, deadline: rec.deadline,
+      };
+      if (recoveryEligible(state) && (await startRecovery())) continue;   // 新流接上了 → 再读一轮
+    }
+    break;
+    }
   } catch (e) {
     // 上游流中途断连：客户端已经收到 200 + 半截 SSE，**不可能**再改状态码了。
     // 唯一诚实的收尾是让连接断掉，客户端据此知道自己拿到的是残帧、可以重试。
@@ -12138,7 +13185,8 @@ async function pumpMatrixStream({ res, upstream, upstreamWire, clientWire, model
   }
   // 上游没有明确的结束帧时（如 Anthropic 的 message_stop 不映射成事件）也要收尾，
   // 否则客户端会一直等 message_stop / response.completed / [DONE]。
-  if (!sawEnd && !clientGone) encoder.finish();
+  // end / [DONE] 事件已被延后（见 flush 里的说明），收尾统一在这里做一次。
+  if (!clientGone) encoder.finish();
   // 把用量带回去给 forward() 记账（矩阵路径此前完全不记，见 encoder.usage() 的说明）
   return { clientGone, usage: matrixUsage(encoder, upstreamWire) };
 }
@@ -12275,7 +13323,7 @@ async function drainCanonicalStream({ upstream, upstreamWire, collector, headByt
  * 调用位置很关键（在 forward 里）：**必须晚于"首事件偷看"**（那时才确认上游给的是正常流），
  * 又**必须早于任何 res.writeHead** —— 一旦写了响应头，形状就改不了了。
  */
-async function forwardMatrixResponse({ res, upstream, bodyStream, ctype, pendingHead, mx, usageSink }) {
+async function forwardMatrixResponse({ res, upstream, bodyStream, ctype, pendingHead, mx, usageSink, recovery }) {
   const isSse = !!bodyStream && /event-stream/i.test(ctype);
   log(`[matrix] 进入响应翻译：upstream=${mx.upstreamWire} client=${mx.clientWire} `
     + `isSse=${isSse} clientStream=${mx.clientStream} ctype=${ctype} head=${pendingHead ? pendingHead.length : 0}B`);
@@ -12291,6 +13339,7 @@ async function forwardMatrixResponse({ res, upstream, bodyStream, ctype, pending
     const pr = await pumpMatrixStream({
       res, upstream, upstreamWire: mx.upstreamWire, clientWire: mx.clientWire,
       model: mx.model, inputTokens: mx.inputTokens, headBytes: pendingHead,
+      recovery: recovery || null,
     });
     if (!res.destroyed && !res.writableEnded) { try { res.end(); } catch { /* 忽略 */ } }
     // 客户端中途走了 → 返回 false，让调用方**别把它记成 status=ok**。
@@ -14073,6 +15122,9 @@ async function handleCompletion(cfg, req, res, body, upstreamPath, opts) {
   // 实际**开始过**的候选数（不是"轮到第几个"）：有候选会被 skip（熔断/体积超限），
   // 两者不同。报错文案里说"试了 N 家"必须用这个真值，否则会误导用户。
   let triedCount = 0;
+  // 本轮是否见过"上游 5xx + 空 body"（2026-12-03）：由 forward 在 opts.emptyBodyTracker 里落笔，
+  // 全部候选失败时用它给出可诊断的 503 文案（见 emptyBodyFailure）。
+  const emptyBodyTracker = {};
 
   // ── roomy（2026-10-25，吸收自 magpie `fallback.go`）──
   // 候选里的窗口差距是真实存在的：同一个 deepseek-v4.1-flash，免费档常见 128K~200K，
@@ -14191,6 +15243,8 @@ async function handleCompletion(cfg, req, res, body, upstreamPath, opts) {
       {
         remainingBudgetMs: Math.max(0, deadline - Date.now()),
         remainingCandidates: tryOrder.length - tryOrder.indexOf(p),
+        // 空 body 5xx 的标记出口（见 emptyBodyFailure）：forward 直接写这个对象
+        emptyBodyTracker,
       },
     );
     const out = await forwardWithAccounts(p, sendPath + search, passthroughHeaders(req.headers, p.apiKey, cfg.clientUA, effectiveClientProfile(cfg, p), cfg), sendBody, res, fwdOpts);
@@ -14261,10 +15315,17 @@ async function handleCompletion(cfg, req, res, body, upstreamPath, opts) {
       + `可调大网关配置的 requestBudgetMs，或检查各家 timeoutMs —— 客户端若已先超时，` +
       `再试下去也不会有人收到结果）`
     : '';
+  // 空 body 的 5xx（2026-12-03）：这是最没有信息量的失败形态，必须单独说清
+  //（`emptyBodyFailure` 的注释里有三类成因与各自的处置）。判据是"本轮至少有一家
+  // 回了空体 5xx" —— 只要有过，多半就是这次失败的真正原因，值得占据文案首位。
+  const emptyBodyNote = emptyBodyTracker.status
+    ? ` —— ${emptyBodyFailure(emptyBodyTracker.status, hasImageRequest(body))}`
+    : '';
   json(res, 503, {
     error: {
       message: `all providers for model "${model}" are unavailable`
         + (budgetExhausted ? ` —— 本轮在 ${Math.round(budgetMs / 1000)} 秒总预算内未成功，已提前停止尝试` : '')
+        + emptyBodyNote
         + budgetNote,
     },
   });
