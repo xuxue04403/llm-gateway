@@ -20,6 +20,7 @@
 'use strict';
 
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
@@ -8502,6 +8503,246 @@ let upstreamPort = 0;
       assert.strictEqual(up.st.calls, 0, '命中死循环后上游应当**一次都没被打**，实际 ' + up.st.calls);
     } finally { killGw(gw); closeUp(up); }
   });
+  t('网关：Freebuff 免费车道 —— 目录/会话/runId/元数据/设备签名全链路（含非流式聚合）', async () => {
+    // Freebuff 与普通 OpenAI 兼容家的区别不是"多几个头"，而是**整条会话链**：
+    //   /api/v1/freebuff/models → 拿 fetchId 与 handle
+    //   /api/v1/freebuff/session/admission → 拿 instanceId（一个账号同时只能绑一个模型）
+    //   /api/v1/agent-runs（START）→ 拿 runId
+    //   /api/v1/chat/completions → 带 codebuff_metadata 与设备签名
+    // 任何一环漏掉，上游都会判成"非官方客户端"（403 free_mode_cli_required）或按付费计费（402）。
+    // 这条用例用一个**假 Freebuff 后端**把整条链钉住，同时钉住"头必须是精确集合、
+    // 不能混进客户端透传头"这条最容易漂移的契约。
+    const seen = { calls: [] };
+    const fake = http.createServer((q, s) => {
+      let b = '';
+      q.on('data', (c) => { b += c; });
+      q.on('end', () => {
+        let j = null; try { j = JSON.parse(b); } catch (_) { /* 忽略 */ }
+        seen.calls.push({ url: q.url, method: q.method, headers: { ...q.headers }, body: j });
+        const json = (code, obj) => {
+          s.writeHead(code, { 'content-type': 'application/json' });
+          s.end(JSON.stringify(obj));
+        };
+        if (q.url === '/api/v1/freebuff/models') {
+          return json(200, {
+            fetchId: 'fbf1.test',
+            rows: [{ key: 'm-aaa', handle: 'fbm1.test', displayName: 'Solar Pro 4', access: 'free' }],
+          });
+        }
+        if (q.url === '/api/v1/freebuff/device-keys') return json(200, { keyId: 'dk1' });
+        if (q.url === '/api/v1/freebuff/session/admission') {
+          return json(200, { status: 'active', instanceId: 'cli:abc-123', expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+        }
+        if (q.url === '/api/v1/agent-runs') {
+          if (j && j.action === 'FINISH') return json(200, { ok: true });
+          return json(200, { runId: 'run-1' });
+        }
+        if (q.url === '/api/v1/chat/completions') {
+          // 上游只回 SSE，且 content-type 就是 event-stream
+          s.writeHead(200, { 'content-type': 'text/event-stream' });
+          s.write('data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"免费"}}]}\n\n');
+          s.write('data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"车道"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}\n\n');
+          s.end('data: [DONE]\n\n');
+          return;
+        }
+        return json(404, { error: 'unexpected ' + q.url });
+      });
+    });
+    await new Promise((r) => fake.listen(0, '127.0.0.1', r));
+
+    // 假登录态：credentials.json + 一对真实 Ed25519 设备密钥（官方就是客户端自证的）
+    const dir = fs.mkdtempSync(path.join(tmp, 'fb-'));
+    const cfgDir = path.join(dir, 'manicode');
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.writeFileSync(path.join(cfgDir, 'credentials.json'), JSON.stringify({
+      default: { authToken: 'fb-token-' + 'a'.repeat(20), userId: 'user-1' },
+    }), 'utf8');
+    const kp = crypto.generateKeyPairSync('ed25519');
+    fs.writeFileSync(path.join(cfgDir, 'device-key.json'), JSON.stringify({
+      version: 1,
+      publicKey: kp.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url'),
+      privateKey: kp.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
+      registrations: {},
+    }), 'utf8');
+
+    const port = await freePort();
+    const cfgPath = path.join(dir, 'c.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      port,
+      apiKey: GATEWAY_KEY,
+      providers: [{
+        id: 'freebuff',
+        baseURL: 'http://127.0.0.1:' + fake.address().port,
+        auth: 'freebuff',
+        protocol: 'openai-chat',
+        models: [],                 // ← 空声明：模型靠上面的目录动态发现
+        priority: 1, enabled: true,
+      }],
+    }, null, 2), 'utf8');
+    const proc = spawn(process.execPath, [MJS, '--config', cfgPath, '--log', path.join(dir, 'g.log'), '--port', String(port)], {
+      stdio: 'ignore', windowsHide: true,
+      env: { ...process.env, FREEBUFF_CONFIG_DIR: cfgDir },
+    });
+    try {
+      const ok = await waitHealth(port, 20000);
+      if (!ok) { console.log('    [SKIP] Freebuff 测试网关未就绪'); return; }
+
+      // ① 目录：/v1/models 必须给出 catalog 的 slug（不是看不懂的 handle）
+      const rm = await call({ port, method: 'GET', p: '/v1/models', body: null });
+      assert.strictEqual(rm.status, 200, '/v1/models 应 200，实际 ' + rm.status + ' ' + rm.text.slice(0, 200));
+      const listed = JSON.parse(rm.text).data.map((m) => m.id);
+      assert.ok(listed.includes('solar-pro-4'), '目录模型应以 slug 形式列出，实际：' + JSON.stringify(listed));
+
+      // ② 非流式客户端请求 → 网关收完上游 SSE 再聚合回单条 JSON
+      const rn = await call({ port, body: { model: 'solar-pro-4', messages: [{ role: 'user', content: 'hi' }] } });
+      assert.strictEqual(rn.status, 200, '非流式应 200，实际 ' + rn.status + ' ' + rn.text.slice(0, 300));
+      const jn = JSON.parse(rn.text);
+      assert.strictEqual(jn.choices[0].message.content, '免费车道', '聚合后的正文应完整，实际：' + JSON.stringify(jn.choices));
+
+      // ③ 流式客户端请求 → 原样透传 SSE
+      const rs = await call({ port, body: { model: 'solar-pro-4', stream: true, messages: [{ role: 'user', content: 'hi' }] } });
+      assert.strictEqual(rs.status, 200, '流式应 200，实际 ' + rs.status);
+      assert.ok(/data: \[DONE\]/.test(rs.text), '流式应正常收尾：' + rs.text.slice(0, 200));
+
+      // ④ 会话链必须完整走一遍，且 chat 的 model 是 catalog 的 handle
+      const chatCalls = seen.calls.filter((c) => c.url === '/api/v1/chat/completions');
+      assert.ok(chatCalls.length >= 1, '假后端应收到 chat 请求：' + JSON.stringify(seen.calls.map((c) => c.url)));
+      assert.ok(seen.calls.some((c) => c.url === '/api/v1/freebuff/models'), '应先拉目录（fetchId 的来源）');
+      assert.ok(seen.calls.some((c) => c.url === '/api/v1/freebuff/session/admission'), '应先申请会话');
+      assert.ok(seen.calls.some((c) => c.url === '/api/v1/agent-runs'), '应先 START 一个 run');
+      for (const c of chatCalls) {
+        assert.strictEqual(c.body.model, 'fbm1.test', 'chat 的 model 必须是 handle，实际：' + c.body.model);
+        assert.strictEqual(c.body.codebuff_metadata.cost_mode, 'free', '缺 cost_mode:"free" 上游会按付费计费');
+        assert.strictEqual(c.body.codebuff_metadata.surface, 'cli', '缺 surface:"cli" 会被判成非官方客户端');
+        assert.strictEqual(c.body.codebuff_metadata.run_id, 'run-1', 'run_id 必须是 START 拿到的那个');
+        assert.strictEqual(c.body.codebuff_metadata.freebuff_instance_id, 'cli:abc-123', 'instance_id 必须来自 admission');
+        assert.strictEqual(c.body.stream, true, '免费车道只接受流式，body 必须是 stream:true');
+      }
+
+      // ⑤ 头集合：与官方 CLI 抓包逐项对齐（多一个少一个都是"非官方"指纹）
+      const h = chatCalls[0].headers;
+      for (const k of ['x-freebuff-client-version', 'x-freebuff-catalog-fetch',
+        'x-freebuff-sse-gzip-recovery', 'x-freebuff-acting-user-id',
+        'x-freebuff-device-key', 'x-freebuff-device-ts', 'x-freebuff-device-sig']) {
+        assert.ok(h[k] !== undefined, '缺官方头 ' + k + '（上游会判非官方客户端）：' + JSON.stringify(Object.keys(h)));
+      }
+      assert.strictEqual(h['x-freebuff-catalog-fetch'], 'fbf1.test', 'catalog-fetch 必须是目录返回的 fetchId');
+      // 2026-12-04 抓官方 CLI（0.2.38）实测：chat 上**没有**这三项，只有目录请求才带。
+      for (const k of ['x-freebuff-catalog-protocol', 'x-freebuff-env', 'x-fb-timezone']) {
+        assert.ok(h[k] === undefined, 'chat 不该带只有目录请求才有的头 ' + k + '：' + JSON.stringify(Object.keys(h)));
+      }
+      for (const k of ['origin', 'referer', 'sec-fetch-mode', 'sec-fetch-site', 'cookie']) {
+        assert.ok(h[k] === undefined, '不得把客户端透传头 ' + k + ' 发给免费车道（头集合是精确指纹）');
+      }
+
+      // ⑤b 入场券：messages[0] 必须是那条 Buffy system 提示词，且**不丢**客户端原有 system 内容。
+      // 2026-12-04 实测：缺这句 → 403 free_mode_cli_required；前缀后面接任意内容仍放行。
+      for (const c of chatCalls) {
+        const first = c.body.messages[0];
+        assert.strictEqual(first.role, 'system', 'messages[0] 必须是 system，实际：' + JSON.stringify(first).slice(0, 200));
+        assert.ok(String(first.content).startsWith('You are Buffy, the coding agent behind Codebuff.'),
+          'system 提示词必须以官方那句开头，实际：' + String(first.content).slice(0, 120));
+      }
+
+      // ⑥ 凭据不进日志
+      const log = fs.readFileSync(path.join(dir, 'g.log'), 'utf8');
+      assert.ok(!/fb-token-aaaaaaaa/.test(log), '登录 token 不该出现在日志里');
+    } finally {
+      try { proc.kill(); } catch { /* 忽略 */ }
+      try { fake.close(); } catch { /* 忽略 */ }
+    }
+  });
+
+  t('网关：Freebuff admission 409（premium_slot_taken）必须先用 takeover 头接管，再开 run', async () => {
+    // 2026-12-04 真实上游实测：账号上已有别的实例占着免费名额时，admission 回
+    // 409 `{status:"premium_slot_taken", currentInstanceId:"..."}`。此时**不能**直接复用旧会话
+    // （chat 会 428/403），必须把 currentInstanceId 作为 `x-freebuff-takeover-instance-id`
+    // 再 POST 一次 admission，上游才回 200 active —— 这条用例把这个握手钉住。
+    const seen = { admissions: [] };
+    const fake = http.createServer((q, s) => {
+      let b = '';
+      q.on('data', (c) => { b += c; });
+      q.on('end', () => {
+        let j = null; try { j = JSON.parse(b); } catch (_) { /* 忽略 */ }
+        const json = (code, obj) => {
+          s.writeHead(code, { 'content-type': 'application/json' });
+          s.end(JSON.stringify(obj));
+        };
+        if (q.url === '/api/v1/freebuff/models') {
+          return json(200, { fetchId: 'fbf1.takeover', rows: [{ key: 'm-tk', handle: 'fbm1.takeover', displayName: 'Solar Pro 4' }] });
+        }
+        if (q.url === '/api/v1/freebuff/device-keys') return json(200, { keyId: 'dk-tk' });
+        if (q.url === '/api/v1/freebuff/session/admission') {
+          seen.admissions.push({ ...q.headers });
+          if (q.headers['x-freebuff-takeover-instance-id'] === 'old-instance-1') {
+            return json(200, { status: 'active', instanceId: 'cli:new-instance-2', expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+          }
+          return json(409, { status: 'premium_slot_taken', currentInstanceId: 'old-instance-1' });
+        }
+        if (q.url === '/api/v1/agent-runs') {
+          if (j && j.action === 'FINISH') return json(200, { ok: true });
+          return json(200, { runId: 'run-tk' });
+        }
+        if (q.url === '/api/v1/chat/completions') {
+          s.writeHead(200, { 'content-type': 'text/event-stream' });
+          s.write('data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"接管"}}]}\n\n');
+          s.end('data: [DONE]\n\n');
+          return;
+        }
+        return json(404, { error: 'unexpected ' + q.url });
+      });
+    });
+    await new Promise((r) => fake.listen(0, '127.0.0.1', r));
+
+    const dir = fs.mkdtempSync(path.join(tmp, 'fb-tk-'));
+    const cfgDir = path.join(dir, 'manicode');
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.writeFileSync(path.join(cfgDir, 'credentials.json'), JSON.stringify({
+      default: { authToken: 'fb-token-' + 'b'.repeat(20), userId: 'user-2' },
+    }), 'utf8');
+    const kp = crypto.generateKeyPairSync('ed25519');
+    fs.writeFileSync(path.join(cfgDir, 'device-key.json'), JSON.stringify({
+      version: 1,
+      publicKey: kp.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url'),
+      privateKey: kp.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
+      registrations: {},
+    }), 'utf8');
+
+    const port = await freePort();
+    const cfgPath = path.join(dir, 'c.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      port,
+      apiKey: GATEWAY_KEY,
+      providers: [{
+        id: 'freebuff-tk',
+        baseURL: 'http://127.0.0.1:' + fake.address().port,
+        auth: 'freebuff',
+        protocol: 'openai-chat',
+        models: [],
+        priority: 1,
+        enabled: true,
+      }],
+    }, null, 2), 'utf8');
+    const proc = spawn(process.execPath, [MJS, '--config', cfgPath, '--log', path.join(dir, 'g.log'), '--port', String(port)], {
+      stdio: 'ignore', windowsHide: true,
+      env: { ...process.env, FREEBUFF_CONFIG_DIR: cfgDir },
+    });
+    try {
+      const ok = await waitHealth(port, 20000);
+      if (!ok) { console.log('    [SKIP] Freebuff takeover 测试网关未就绪'); return; }
+      const r = await call({ port, body: { model: 'solar-pro-4', messages: [{ role: 'user', content: 'hi' }] } });
+      assert.strictEqual(r.status, 200, '接管后应 200，实际 ' + r.status + ' ' + r.text.slice(0, 300));
+      assert.strictEqual(seen.admissions.length, 2, '应恰好两次 admission（首包 409 + 接管），实际 ' + seen.admissions.length);
+      assert.strictEqual(seen.admissions[1]['x-freebuff-takeover-instance-id'], 'old-instance-1',
+        '第二次 admission 必须带 takeover 头指向 currentInstanceId');
+      const log = fs.readFileSync(path.join(dir, 'g.log'), 'utf8');
+      assert.ok(!/fb-token-bbbbbbbb/.test(log), '登录 token 不该出现在日志里');
+    } finally {
+      try { proc.kill(); } catch { /* 忽略 */ }
+      try { fake.close(); } catch { /* 忽略 */ }
+    }
+  });
+
   for (const { name, fn } of __tests) {
     await fn();
     passed++;

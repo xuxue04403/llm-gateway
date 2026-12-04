@@ -1,7 +1,7 @@
 {
   "_readme": "llm-gateway 供应商预设目录（供 scripts/presets.mjs 使用）。\n\n来源：mu-zi-lee/magpie-our-free-model（MIT）的 vendor/ofm/src/providers/registry.json，\n逐条归一化到本项目的 provider 形状。**不含任何密钥** —— 只记录 apiKeyEnv（变量名提示）。\n\n字段说明：\n  freeTier   —— 上游标注的免费档/免费额度（9router/FCC 的说法），仅供参考，不保证长期有效\n  manualOnly —— 无法用「baseURL + apiKey」表达（oauth / adc / 本地服务），需手工配置\n  apiKeyEnv  —— 建议的环境变量名，CLI 添加时会提示你填入对应 Key",
   "generatedAt": "2026-10-20T10:29:07.685Z",
-  "count": 75,
+  "count": 76,
   "presets": [
     {
       "id": "agnes",
@@ -624,6 +624,20 @@
       "freeTier": false,
       "notes": "Embedding id omitted; model ids are account-scoped paths.",
       "source": "mu-zi-lee/magpie-our-free-model (MIT) → vendor/ofm/src/providers/registry.json"
+    },
+    {
+      "id": "freebuff",
+      "name": "Freebuff 免费车道（Codebuff CLI 登录态）",
+      "baseURL": "https://www.codebuff.com",
+      "protocol": "openai-chat",
+      "auth": "freebuff",
+      "dynamicModels": true,
+      "models": [],
+      "authKind": "none",
+      "website": "https://www.codebuff.com",
+      "freeTier": true,
+      "notes": "凭据取自本机 Codebuff CLI 登录态（~/.config/manicode/credentials.json + device-key.json），也可用 FREEBUFF_TOKEN 环境变量或该家 apiKey 覆盖。模型清单**不写死**：由 /api/v1/freebuff/models 目录动态发现（chat 用的 handle 只能从目录拿）。一个账号同时只能开一个会话，别和别的 Freebuff 客户端同时用。",
+      "source": "dsh-freebuff-provider 0.3.4-beta.1 / Biaogo94/Freebuff2API"
     },
     {
       "id": "gemini",

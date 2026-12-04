@@ -437,11 +437,16 @@ function openEditor(i) {
             <option value="">普通 API Key</option>
             <option value="workbuddy">workbuddy（用桌面客户端凭据，自动刷新）</option>
             <option value="codex">codex（用 Codex 桌面版/CLI 的订阅凭据，自动刷新）</option>
+            <option value="freebuff">freebuff（用 Codebuff CLI 的免费登录态，自动开会话）</option>
           </select>
           <span class="hint">选 workbuddy 后 Key 栏可留空，凭据按平台默认位置自动发现</span>
           <span class="hint">选 <b>codex</b> 后 Key 栏留空即可 —— 凭据从 <code>$CODEX_HOME/auth.json</code>（或 <code>~/.codex/auth.json</code>）读取，
             适用于 ChatGPT Plus/Pro 订阅的 Codex 后端。此时 baseURL 填 <code>https://chatgpt.com/backend-api/codex</code>、
             协议选 <code>openai-responses</code>（这两项网关会按 codex 自动兜底，但填上更直观）</span>
+          <span class="hint">选 <b>freebuff</b> 后 Key 栏留空即可 —— 凭据从 <code>~/.config/manicode/credentials.json</code>
+            （Codebuff CLI 登录时写入）读取，也可直接用 <code>FREEBUFF_TOKEN</code> 环境变量覆盖。
+            baseURL 填 <code>https://www.codebuff.com</code>（填 <code>…/api/v1</code> 也认），协议保持 <code>openai-chat</code>。
+            <b>注意</b>：免费车道一个账号同时只能开一个会话，别和别的 Freebuff 客户端同时用；每日额度按 freebucks 计。</span>
         </div>
 
         <label>账户池</label>
@@ -491,7 +496,7 @@ function openEditor(i) {
   // 这类供应商**整个凭据来源都由这个下拉决定** —— 折起来的话，用户看到一条
   // 空着 API Key 的配置，却找不到该在哪里选鉴权方式（实测反馈：
   // 截图里只有 ID/Base URL/API Key/优先级，然后就被校验拦住说"请至少填一把 API Key"）。
-  if (p.auth === 'codex' || p.auth === 'workbuddy') {
+  if (p.auth === 'codex' || p.auth === 'workbuddy' || p.auth === 'freebuff') {
     const adv = $('#editorDrawer').querySelector('details.adv');
     if (adv) adv.open = true;
   }
@@ -1131,15 +1136,16 @@ function applyEditor() {
   // ⚠ 这些鉴权方式的凭据**不在配置里**（由本机其它程序提供），所以不能要求填 Key：
   //   · workbuddy —— 用桌面客户端凭据（authFile / 自动发现）
   //   · codex     —— 用 Codex 桌面版/CLI 已登录的 auth.json（含自动刷新）
+  //   · freebuff  —— 用 Codebuff CLI 已登录的 credentials.json（含设备密钥与会话）
   // 旧实现硬编码成 `auth !== 'workbuddy'`，于是选了 codex 仍被要求填 Key，
   // 而 Codex 订阅**根本没有 Key 可填** → 预设加进来的条目**永远保存不了**
   //（实测 2026-10-09：面板报「请至少填一把 API Key」）。
   // 判据必须是个集合：加新鉴权方式时同步加进来。
-  const CREDENTIAL_FREE_AUTH = ['workbuddy', 'codex'];
+  const CREDENTIAL_FREE_AUTH = ['workbuddy', 'codex', 'freebuff'];
   if (keys.length === 0 && !CREDENTIAL_FREE_AUTH.includes(auth)) {
     const accountsRaw = $('#edAccounts').value.trim();
     if (!accountsRaw) {
-      return fail('请至少填一把 API Key（或选择 workbuddy / codex 鉴权，或填账户池）');
+      return fail('请至少填一把 API Key（或选择 workbuddy / codex / freebuff 鉴权，或填账户池）');
     }
   }
 
@@ -1325,6 +1331,36 @@ const FREE_CHANNEL_PRESETS = [
       p.auth = 'codex';                 // ← 走官方客户端凭据（含自动刷新）
       p.protocol = 'openai-responses';  // ← Codex 后端是 Responses API
       p.models = CODEX_SUB_MODELS.slice();
+    },
+  },
+  {
+    key: 'freebuff',
+    name: 'Freebuff 免费车道（Codebuff CLI 登录态）',
+    baseURL: 'https://www.codebuff.com',
+    apiKey: '',                       // 凭据从 CLI 登录态读，不需要 key
+    status: 'verified',
+    statusNote: '端点与协议取自 <code>dsh-freebuff-provider</code> 0.3.4 与 <code>Biaogo94/Freebuff2API</code>；'
+      + '模型清单由上游目录 <code>/api/v1/freebuff/models</code> 动态拉取，<b>不写死</b>。',
+    what: '用 <b>Codebuff / Freebuff</b> 免费额度当上游。网关复用官方 CLI 已登录的凭据'
+      + '（<code>~/.config/manicode/credentials.json</code> + 设备密钥），自动完成'
+      + '「拉目录 → 申请会话 → START run → 注入 codebuff_metadata → 设备签名」这一整套，'
+      + '把它呈现成普通的 OpenAI 兼容上游。',
+    risks: [
+      '需要本机已登录 <b>Codebuff / Freebuff CLI</b>（生成 <code>~/.config/manicode/credentials.json</code>）。'
+        + '没登录时网关会明确报错；也可以用 <code>FREEBUFF_TOKEN</code> 环境变量或直接在该家填 apiKey 覆盖。',
+      '<b>一个账号同时只能有一个会话</b>：和桌面版、网页版或另一个 Freebuff 网关同时用会互相踢'
+        + '（上游 409 session_superseded）。网关内部已按供应商串行化，但跨程序管不了。',
+      '免费额度按 <b>freebucks</b> 计：标价 0 的模型不限额度，标价 &gt;0 的会从每日额度里扣，'
+        + '扣到不足时上游直接 402。上游按 <code>x-fb-timezone</code> 决定"每日"在哪个午夜重置。',
+      '上游会校验<b>客户端指纹</b>（头集合 + <code>codebuff_metadata</code>）。本预设已按官方 CLI 对齐；'
+        + '若上游升级校验规则，可能整条通道变 403 <code>free_mode_cli_required</code> —— 这是上游随时可改的东西。',
+      '这是<b>第三方服务</b>，不是本项目的资源。要不要用、合不合规，由你判断。',
+    ],
+    apply: (p) => {
+      p.auth = 'freebuff';              // ← 走 CLI 登录态 + 设备签名 + 会话链
+      p.protocol = 'openai-chat';       // ← 上游是 OpenAI chat 线格式
+      // models 刻意留空：由 /api/v1/freebuff/models 动态发现（上游随时增删，
+      // 写死会立刻过期；handle 也只能从目录拿到）。
     },
   },
   {

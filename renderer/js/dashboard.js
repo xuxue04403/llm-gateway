@@ -137,6 +137,8 @@ function renderFirstRun() {
     if (k && k !== placeholderKey && k.length >= 8) return true;
     // workbuddy 走桌面端凭据（auth: workbuddy），不靠 apiKey
     if (p.auth === 'workbuddy' && Array.isArray(p.accounts) && p.accounts.length) return true;
+    // freebuff / codex 的凭据来自本机已登录的 CLI（配置里本来就没有 Key）
+    if (p.auth === 'freebuff' || p.auth === 'codex') return true;
     return false;
   });
 
@@ -164,7 +166,7 @@ function renderFirstRun() {
     detail: usable.length > 0
       ? `已有 ${usable.length} 家填好 Key。`
       : '预置条目的 Key 统一是 <code>' + esc(placeholderKey) + '</code>，需要换成你自己的。'
-        + '（workbuddy 例外：它读桌面端凭据，在 accounts 里填 authFile 路径即可。）',
+        + '（workbuddy 读桌面端凭据；freebuff / codex 读本机已登录的 CLI 凭据 —— 这几家都不用填 Key。）',
     action: null,
   });
 

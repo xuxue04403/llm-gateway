@@ -461,14 +461,14 @@ function validateConfigText(text) {
       }
       if (p.accounts !== undefined) {
         if (!Array.isArray(p.accounts)) return { ok: false, error: who + ' 的 accounts 必须是数组（账户池）' };
-        const workbuddyAuth = String(p.auth || '').trim().toLowerCase() === 'workbuddy';
+        const credentialFreeAuth = ['workbuddy', 'freebuff'].includes(String(p.auth || '').trim().toLowerCase());
         for (const a of p.accounts) {
           if (!a || typeof a !== 'object' || Array.isArray(a)) return { ok: false, error: who + ' 的 accounts 存在非对象条目' };
           const hasFile = typeof a.authFile === 'string' && a.authFile.trim();
           const hasKey = typeof a.apiKey === 'string' && a.apiKey.trim();
-          if (!hasFile && !hasKey && !workbuddyAuth) {
+          if (!hasFile && !hasKey && !credentialFreeAuth) {
             return { ok: false, error: who + ' 的 accounts 条目缺少 authFile 或 apiKey：' + JSON.stringify(a)
-              + '（若该供应商 auth 为 workbuddy，可只写 { "id": "…" }，凭据按默认位置自动发现）' };
+              + '（若该供应商 auth 为 workbuddy / freebuff，可只写 { "id": "…" }，凭据按默认位置自动发现）' };
           }
         }
       }
@@ -484,11 +484,12 @@ function validateConfigText(text) {
       // ⚠ `auth` 白名单。这些值的共同点是**凭据由本机其它程序提供、不在配置里**：
       //   · workbuddy —— 桌面客户端凭据（authFile / 自动发现）
       //   · codex     —— Codex 桌面版/CLI 已登录的 auth.json（含自动刷新）
+      //   · freebuff  —— Codebuff CLI 已登录的 credentials.json（含设备密钥与会话）
       // 引擎侧对应 `providerHasCredential()` / `accountUpstreamHeaders()` 里的分支，
       // 渲染层对应 `CREDENTIAL_FREE_AUTH`。**四处必须同步** ——
       // 实测（2026-10-09）这里漏了 codex，预设加进来的条目保存时报
       // 「auth 非法（当前支持：workbuddy）」，而这已经是同一类漂移的**第三处**。
-      const KNOWN_AUTH = ['workbuddy', 'codex'];
+      const KNOWN_AUTH = ['workbuddy', 'codex', 'freebuff'];
       if (p.auth !== undefined && !KNOWN_AUTH.includes(String(p.auth).trim().toLowerCase())) {
         return { ok: false, error: who + ' 的 auth 非法（当前支持：' + KNOWN_AUTH.join(' / ') + '）' };
       }

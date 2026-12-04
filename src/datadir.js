@@ -101,7 +101,7 @@ function looksReal(p) {
   // 与 gateway-manager.js 的 KNOWN_AUTH、引擎的 providerHasCredential()、
   // 渲染层的 CREDENTIAL_FREE_AUTH 是同一组值 —— **四处必须同步**。
   const credFreeAuth = String(p.auth || '').trim().toLowerCase();
-  if (credFreeAuth === 'workbuddy' || credFreeAuth === 'codex') return true;
+  if (credFreeAuth === 'workbuddy' || credFreeAuth === 'codex' || credFreeAuth === 'freebuff') return true;
   if (Array.isArray(p.accounts) && p.accounts.length > 0) return true;
   return false;
 }

@@ -2367,6 +2367,14 @@ t('WorkBuddy 取密钥：5.12+ 的 WorkBuddy.exe 是启动器，必须能认出�
   assert.ok(th, '阈值必须是可读的 N * 1024 * 1024 形式');
   const mb = Number(th[1]);
   assert.ok(mb >= 40 && mb <= 100, '阈值应在 40–100 MB 之间（实测真身 195 MB、启动器 0.3 MB）：' + mb);
+  // 2026-12-04：新版 WorkBuddy 把主程序装进 `versions\<版本>\WorkBuddy-app.exe`，比安装根深两层。
+  // 只扫一层会把 88 MB 的 share-target 辅助程序当成主程序 spawn，报"取不到静态加密密钥"并冷却整账户。
+  // 这条钉的是「必须再展开一层版本目录」，防止以后有人把这段扫描当成多余分支删掉。
+  assert.ok(/workbuddyExpandedCandidates/.test(body), '候选区应把二层展开独立成 workbuddyExpandedCandidates');
+  assert.ok(/\^\(versions\?\|current\|latest\|app\)\$/.test(body),
+    '版本目录名匹配（versions/current/latest/app）必须保留');
+  assert.ok(/\^v\?\\d\+\(\\\.\\d\+\)\+/.test(body),
+    '形如 5.12.3 / v5.12.3 的版本号目录也必须被识别');
 });
 
 

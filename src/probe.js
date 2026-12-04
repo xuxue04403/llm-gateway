@@ -452,6 +452,16 @@ async function probeProvider(provider, ctx) {
       verdict: 'WorkBuddy 供应商用桌面客户端凭据（authFile）鉴权，不走 API Key——请改用 /health 的账户池状态判断',
     };
   }
+  // Freebuff 同理：凭据是本机 Codebuff CLI 登录态，且真正能干活需要先开会话
+  //（一个账号同时只能开一个）。用 /models 探测既发不出正确指纹、又会白占一个会话窗口，
+  // 所以这里明确跳过，改用 /health 的账户池状态判断。
+  if (String(provider.auth || '').toLowerCase() === 'freebuff') {
+    return {
+      id, ok: null, skipped: true,
+      verdict: 'Freebuff 供应商用本机 Codebuff CLI 登录态（~/.config/manicode/credentials.json）鉴权，'
+        + '且需要先向免费车道申请会话——请改用 /health 的账户池状态判断',
+    };
+  }
   const base = upstreamBase(raw);
   const key = String(provider.apiKey || '').trim()
     || (Array.isArray(provider.apiKeys) ? String(provider.apiKeys[0] || '').trim() : '');

@@ -1560,8 +1560,11 @@ async function retryWithoutThinking(provider, upstreamPath, upstreamHeaders, bod
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), timeoutMs);
   try {
-    return await fetch(`${upstreamBase(provider.baseURL)}${upstreamPath}`, {
+    // 免费车道：重试请求也必须抹掉 undici 补的 sec-fetch-mode（详见 freebuffExactDispatcher）
+    const dispatcher = isFreebuffProvider(provider) ? await freebuffExactDispatcher() : null;
+    return await fetch(upstreamUrlFor(provider, upstreamPath), {
       method: 'POST', headers: upstreamHeaders, body: JSON.stringify(stripped.body), signal: c.signal,
+      dispatcher: dispatcher || undefined,
     });
   } catch (e) {
     log(`upstream ${provider.id} 去 thinking 重试失败: ${e.message}`);
@@ -1594,7 +1597,11 @@ async function retryWithClientSimulation(provider, upstreamPath, upstreamHeaders
   try {
     const init = { method: (opts && opts.method) || 'POST', headers: merged, signal: c.signal };
     if (body !== undefined && body !== null) init.body = typeof body === 'string' ? body : JSON.stringify(body);
-    return await fetch(`${upstreamBase(provider.baseURL)}${upstreamPath}`, init);
+    if (isFreebuffProvider(provider)) {
+      const dispatcher = await freebuffExactDispatcher();
+      if (dispatcher) init.dispatcher = dispatcher;
+    }
+    return await fetch(upstreamUrlFor(provider, upstreamPath), init);
   } catch (e) {
     log(`upstream ${provider.id} 客户端仿真重试失败: ${e.message}`);
     return null;
@@ -3084,6 +3091,19 @@ async function doFetchCatalog(provider, clientUA, clientProfile, cfg) {
   try {
     // Q1：catalog 探测同样走上游请求头构造（clientUA/clientProfile 配置时完全仿真，
     // 否则 new-api 客户端白名单会拦 catalog 导致模型列表为空）
+    //
+    // Freebuff 的目录不在 `/v1/models`，而在 `/api/v1/freebuff/models`，返回形状也不同
+    //（`{rows, fetchId}`，且真正能用的模型 id 是 `handle` 而不是 `key`）。走自己的解析。
+    if (isFreebuffProvider(provider)) {
+      const account = freebuffAccountFor(provider);
+      await freebuffEnsureDeviceRegistered(account);
+      const cat = await freebuffCatalog(account, true);
+      const ids = new Set(cat.ids || []);
+      if (ids.size === 0) throw new Error('empty catalog');
+      catalogCache.set(provider.id, { models: ids, ts: Date.now(), failed: false });
+      log(`catalog ${provider.id}: ${ids.size} models（freebuff 免费车道）`);
+      return ids;
+    }
     const headers = upstreamRequestHeaders({}, provider.apiKey, clientUA, false, clientProfile, cfg);
     const res = await fetch(`${upstreamBase(provider.baseURL)}/models`, {
       headers,
@@ -4333,6 +4353,14 @@ function upstreamKeyMissing(key) {
  */
 function providerHasCredential(provider) {
   if (!provider) return false;
+  // ④b Freebuff 走官方 CLI 的登录态（~/.config/manicode/credentials.json）。
+  //     与 Codex 一样**只在真的读到 token 时**放行：没登录过的家应被如实挡掉，
+  //     而不是列进 /v1/models 后每次请求都抛"未找到登录凭据"。
+  //     ⚠ 必须排在 ① 之前：providerAccounts() 会为 freebuff 造一个**空凭据的 auto 账户**
+  //     （见 providerAccounts 的 ③），走 ① 的逐条判定必然 false（apiKey 空、authFile 空），
+  //     于是 freebuff 的模型永远进不了 /v1/models —— 实测日志：`/v1/models 跳过 freebuff：
+  //     没有任何凭据来源（未填 apiKey / apiKeys / accounts）`。
+  if (isFreebuffProvider(provider)) return freebuffHasCredential(provider);
   // ① 账户池：显式 accounts、apiKeys 多把、以及 workbuddy 的自动发现都会展开成条目
   const accts = providerAccounts(provider);
   if (accts.length) {
@@ -4394,6 +4422,8 @@ function providerAccounts(provider) {
       const inline = String(provider.apiKey || '').trim();
       return [{ id: 'auto', authFile: '', apiKey: inline }];
     }
+    // auth=freebuff 同理：凭据是本机 CLI 登录态（或环境变量），这里只造一个单账户。
+    if (isFreebuffProvider(provider)) return [{ id: 'auto', authFile: '', apiKey: String(provider.apiKey || '').trim() }];
     return [];
   }
   const out = [];
@@ -4403,7 +4433,7 @@ function providerAccounts(provider) {
     const authFile = String(a.authFile || a.file || '').trim();
     const apiKey = String(a.apiKey || '').trim();
     // auth=workbuddy 时允许只写 { id }：authFile 留空 → 运行时按平台默认路径自动发现
-    if (!authFile && !apiKey && !isWorkBuddy) return;
+    if (!authFile && !apiKey && !isWorkBuddy && !isFreebuffProvider(provider)) return;
     // `domain` 只在"直接给 apiKey"时才有意义：它决定该账户算国内还是国际
     //（跨区守卫与头集选择都靠它）。真实桌面凭据的 domain 来自 auth 文件解密结果；
     // 写死 apiKey 的场景（测试、自建中转）没有 auth 文件，只能显式声明。
@@ -5063,7 +5093,13 @@ function workbuddyElectronScore(exe) {
  * 带出来的 `WorkBuddy.exe` 可能只是门面，真身在带版本号的子目录里
  *（`app-5.12.2\WorkBuddy.exe` 这类 electron-updater 布局）。
  *
- * 只读**一层**子目录：再多就得遍历整块盘，代价远大于收益。
+ * ⚠ 只扫一层不够：5.12.3 起本机实测布局是
+ *   `C:\Program Files\WorkBuddy\WorkBuddy.exe`            （0.5 MB 启动器）
+ *   `C:\Program Files\WorkBuddy\versions\5.12.3\WorkBuddy-app.exe`（195 MB 真身）
+ * 真身在**两层**子目录下，只扫一层会漏掉，候选里就只剩 `share-target\WorkBuddyShareTarget.exe`
+ * 这类辅助程序 —— 日志表现为"取不到静态加密密钥 / 这些位置都没有 WorkBuddy 主程序"。
+ * 所以对名字像版本容器的目录（`versions*` / 纯版本号）再多展开一层；
+ * 仍然不做无界递归：安装根下的子目录数量很少，代价可以忽略。
  */
 function workbuddyExpandedCandidates(seeds) {
   if (process.platform !== 'win32') return [];
@@ -5096,6 +5132,24 @@ function workbuddyExpandedCandidates(seeds) {
       try { inner = fs.readdirSync(sub, { withFileTypes: true }); } catch { continue; }
       for (const e2 of inner) {
         if (e2.isFile() && /\.exe$/i.test(e2.name)) consider(path.join(sub, e2.name));
+      }
+    }
+    // ③ 二层子目录：5.12.3+ 的 `versions\<版本>\<exe>` 布局（本机实测真身就在这里）。
+    //    只对名字像"版本容器"的子目录再展开一层，避免漫无目的遍历。
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (!/^(versions?|current|latest|app)$/i.test(ent.name) && !/^v?\d+(\.\d+)+/.test(ent.name)) continue;
+      const sub = path.join(dir, ent.name);
+      let inner = [];
+      try { inner = fs.readdirSync(sub, { withFileTypes: true }); } catch { continue; }
+      for (const e2 of inner) {
+        if (!e2.isDirectory()) continue;
+        const sub2 = path.join(sub, e2.name);
+        let inner2 = [];
+        try { inner2 = fs.readdirSync(sub2, { withFileTypes: true }); } catch { continue; }
+        for (const e3 of inner2) {
+          if (e3.isFile() && /\.exe$/i.test(e3.name)) consider(path.join(sub2, e3.name));
+        }
       }
     }
   }
@@ -6550,6 +6604,951 @@ function codexUpstreamHeaders(cred, base) {
 function isCodexProvider(provider) {
   return String((provider && provider.auth) || '').toLowerCase() === 'codex';
 }
+/* ==================================================================================
+ * Freebuff 免费车道（codebuff.com 的免费模型，2026-12-04 接入）
+ *
+ * 与 WorkBuddy / Codex 同一思路：**不要求用户自己填 Key**，而是复用官方客户端已经
+ * 登录好的本机凭据（`~/.config/manicode/`）。代价是必须复刻官方客户端的请求形状。
+ *
+ * 事实来源是三份互相独立的参考实现（交叉验证，非猜测）：
+ *   · dsh-freebuff-provider 0.3.4（npm：core/freebuff.mjs、core/device.mjs、gateway.mjs）
+ *   · Biaogo94/Freebuff2API（Go）
+ *   · Quorinex/Freebuff2API（Go，前者的精简分支）
+ *
+ * 上游契约（路径都相对 `<host>/api/v1`）：
+ *   GET    /freebuff/models              目录；响应里的 fetchId 是后续每个请求的必填项
+ *   GET    /freebuff/session             查当前会话（排队状态 / 到期时间）
+ *   POST   /freebuff/session/admission   开一个会话并把模型绑上去（一个 token 只绑一个）
+ *   DELETE /freebuff/session/attempt     释放会话（有 attemptId 时**必须**走这条）
+ *   POST   /agent-runs                   START / FINISH run（chat 的 run_id 由此而来）
+ *   POST   /freebuff/device-keys         注册设备公钥，拿 keyId
+ *   POST   /chat/completions             真正的模型调用（**永远回 SSE**，与 stream 取值无关）
+ *
+ * 三个坑（漏掉就是 402/403/410，而报错完全看不出原因）：
+ *   ① 请求头必须是官方 CLI 的**精确集合** —— 多一个 `sec-fetch-*` 都算非官方渠道；
+ *   ② body 里 `codebuff_metadata` 缺 `cost_mode:"free"` → 按付费调用计费 → 402 余额不足；
+ *   ③ 设备签名载荷里要带 catalog 的 fetchId，漏了 → 410 freebuff_update_required。
+ *
+ * ⚠ 这是**账号登录态**，与 Codex 订阅凭据同级：
+ *   · 绝不写进日志（maskSecrets 已覆盖 `Bearer …` 形态）
+ *   · 绝不进 /health、write:detect、配置导出
+ * ================================================================================== */
+
+/** 该供应商是不是走 Freebuff 免费车道 */
+function isFreebuffProvider(provider) {
+  return String((provider && provider.auth) || '').toLowerCase() === 'freebuff';
+}
+
+/** 官方默认主机（配置里只写域名时用它兜底） */
+const FREEBUFF_DEFAULT_HOST = 'https://www.codebuff.com';
+/** CLI 版本头。用 Desktop 的 0.0.188 会被判成非 CLI（2026-12-04 实测本机 CLI 为 0.2.38）。 */
+const FREEBUFF_CLIENT_VERSION = '0.2.38';
+/** 官方 UA 形状；结尾必须是 `runtime/browser`，换成 runtime/bun 会被判非官方。 */
+const FREEBUFF_USER_AGENT = 'ai-sdk/openai-compatible/0.0.0-test/codebuff ai-sdk/provider-utils/3.0.25 runtime/browser';
+/**
+ * 终端环境指纹。这是**照抄官方 CLI 抓包**的值（2026-12-04，freebuff 0.2.38）：
+ * `in=0;out=0;ct=0;sz=0x0;osc=0;ctr=na;vm=na;wsl=0`。
+ * `term=1` 表示 TUI、`tls=1`、`px=none`（无代理），逐字段比对过 —— 早期那版
+ * `in=1;out=1;ct=1;sz=120x40;osc=na` 是 dsh 插件形状，和 CLI 实际发的并不一样。
+ */
+const FREEBUFF_CLIENT_ENV = 'v1;in=0;out=0;tp=none;term=1;ct=0;sz=0x0;ci=0;ssh=0;l=0;p=na;g=na;osc=0;tzo=0;px=none;tls=1;ca=0;cde=none;ctr=na;vm=na;wsl=0';
+/** 输入画像（hook 计数等）；官方每个请求都带，值随会话变，取首轮对话的实测值 */
+const FREEBUFF_INPUT_PROFILE = 'v1;tc=6;ke=6;mc=0;pc=0;pe=0;ms=1986;cps=6';
+/** 免费车道的根 agent（`base3-` 系列，catalog 里的模型都能挂上去） */
+const FREEBUFF_ROOT_AGENT_ID = 'base3-free-catalog';
+/** repo_snapshot 占位：免费车道不读仓库，给官方形状即可（CLI 无仓库时就是 fileCount:1） */
+const FREEBUFF_REPO_SNAPSHOT = '{"gitAvailable":false,"repositoryVisibility":"unknown","fileCount":1,"fileCountIsLowerBound":false,"testFileCount":0,"changedFileCount":0,"changedFileScanTruncated":false}';
+/** 目录缓存时长：fetchId 会过期，但 10 分钟刷新一次足够（官方自己也是几分钟一刷） */
+const FREEBUFF_CATALOG_TTL_MS = 10 * 60_000;
+/** 会话到期判据的安全边界（提前 5s 视为过期，与官方实现一致） */
+const FREEBUFF_SESSION_SKEW_MS = 5_000;
+/** 把模型名压成可比较的 slug（`Solar Pro 4` / `solar-pro4` / `freebuff/solar-pro4` 视为同一个） */
+function freebuffSlug(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/^freebuff\//, '')
+    .replace(/[^a-z0-9.]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+/** 配置目录：官方 CLI 放在 `~/.config/manicode`（Windows 也是这个路径） */
+function freebuffConfigDir() {
+  const env = String(process.env.FREEBUFF_CONFIG_DIR || '').trim();
+  if (env) return env;
+  return path.join(os.homedir(), '.config', 'manicode');
+}
+
+/** 本机时区（服务端按它算"每日额度"在哪个午夜重置） */
+function freebuffTimezone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+/** base64url（无填充） */
+function freebuffB64url(buf) {
+  return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** sha256 十六进制（设备签名载荷里对 body 用的就是它） */
+function freebuffSha256(text) {
+  return crypto.createHash('sha256').update(text || '').digest('hex');
+}
+
+/**
+ * 把供应商配置里的 baseURL 归一到"主机"（不含 /api/v1）。
+ * 用户可能填 `https://www.codebuff.com`，也可能照文档写成 `…/api/v1`。
+ */
+function freebuffHost(baseURL) {
+  let b = trimSlash(String(baseURL || ''));
+  if (!b) return FREEBUFF_DEFAULT_HOST;
+  try {
+    const u = new URL(b);
+    if (u.hostname) return `${u.protocol}//${u.host}`;
+  } catch (_) { /* 非标准 URL，退回字符串裁剪 */ }
+  b = b.replace(/\/api\/v\d+$/i, '').replace(/\/v\d+$/i, '');
+  return b || FREEBUFF_DEFAULT_HOST;
+}
+
+/**
+ * 该供应商的完整上游 URL。
+ *
+ * 绝大多数家是 `upstreamBase(baseURL) + 内部路径` 就够；Freebuff 不行 —— 它的真实
+ * 路径前缀是 `/api/v1`，而 `upstreamBase()` 会把 `…/api/v1` 归一成 `…/v1`
+ *（那条规则是为 Codex 之类的 `/v1` 后端写的，对 codebuff 是错的）。
+ * 所以 Freebuff 走自己的主机 + 前缀拼接，其余家一个字节都不动。
+ */
+function upstreamUrlFor(provider, upstreamPath) {
+  if (isFreebuffProvider(provider)) {
+    return `${freebuffHost(provider.baseURL)}${freebuffApiPath(upstreamPath)}`;
+  }
+  return `${upstreamBase(provider.baseURL)}${upstreamPath}`;
+}
+
+/** 上游真实路径：引擎内部路径（`/chat/completions`）+ 官方前缀 */
+function freebuffApiPath(upstreamPath) {
+  const p = String(upstreamPath || '');
+  if (/^\/api\//i.test(p)) return p;
+  return '/api/v1' + (p.startsWith('/') ? p : '/' + p);
+}
+
+let freebuffCredCache = null;
+
+/**
+ * 从 Windows 凭据管理器取 keytar 存的令牌。
+ *
+ * 官方 CLI 在 Windows 上写的是 `tokenStore: "keychain"` —— 令牌不在 json 里，而在
+ * 凭据管理器的 Generic 凭据里，target 形如
+ * `freebuff-cli/C:\Users\…\.config\manicode\credentials.json`（keytar 的 service/account 拼接）。
+ * Node 没有内置 CredRead，只能借 PowerShell 的 Add-Type 调 advapi32。
+ *
+ * 两个实现细节：
+ *   ① 结果写进临时文件再读 —— 沙箱/受限环境下管道的 stdio 可能被拒（EPERM）；
+ *   ② Add-Type 每次要编译几百毫秒，所以成功缓存 10 分钟、失败 60 秒内不重试。
+ * 令牌只在本地进程间传递，不落日志。
+ */
+const FREEBUFF_KEYCHAIN_TTL_MS = 10 * 60 * 1000;
+const FREEBUFF_KEYCHAIN_FAIL_TTL_MS = 60 * 1000;
+const freebuffKeychainCache = { file: '', at: 0, token: '' };
+
+const FREEBUFF_CRED_PS = `$ErrorActionPreference='Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class DshCredRead {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct CREDENTIAL {
+    public int Flags; public int Type; public string TargetName; public string Comment;
+    public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+    public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist;
+    public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName;
+  }
+  [DllImport("advapi32.dll", EntryPoint="CredReadW", CharSet=CharSet.Unicode, SetLastError=true)]
+  public static extern bool CredRead(string target, int type, int reserved, out IntPtr credential);
+  [DllImport("advapi32.dll")] public static extern void CredFree(IntPtr buffer);
+  public static byte[] Bytes(string target) {
+    IntPtr p;
+    if (!CredRead(target, 1, 0, out p)) return null;
+    try {
+      var c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL));
+      var b = new byte[c.CredentialBlobSize];
+      if (c.CredentialBlobSize > 0) Marshal.Copy(c.CredentialBlob, b, 0, c.CredentialBlobSize);
+      return b;
+    } finally { CredFree(p); }
+  }
+}
+'@
+$b = [DshCredRead]::Bytes($env:FB_TARGET)
+if ($null -eq $b) { exit 3 }
+if ($b.Length -ge 2 -and ($b.Length % 2) -eq 0 -and $b[1] -eq 0) {
+  $s = [Text.Encoding]::Unicode.GetString($b).TrimEnd([char]0)
+} else {
+  $s = [Text.Encoding]::UTF8.GetString($b).TrimEnd([char]0)
+}
+[IO.File]::WriteAllText($env:FB_OUT, $s, [Text.Encoding]::UTF8)`;
+
+/** 读一条 Windows Generic 凭据；读不到（不存在/无权限/非 Windows）返回 '' */
+function readWindowsCredential(target) {
+  if (process.platform !== 'win32') return '';
+  const tmp = path.join(os.tmpdir(), `dsh-fb-${crypto.randomBytes(6).toString('hex')}.tok`);
+  try {
+    execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', FREEBUFF_CRED_PS,
+    ], {
+      timeout: 20000,
+      windowsHide: true,
+      stdio: 'ignore',
+      env: { ...process.env, FB_TARGET: target, FB_OUT: tmp },
+    });
+    return String(fs.readFileSync(tmp, 'utf8')).trim();
+  } catch (_) {
+    return '';
+  } finally {
+    try { fs.unlinkSync(tmp); } catch (_) { /* 没写出来就算了 */ }
+  }
+}
+
+/** keychain 令牌：先试 freebuff-cli，再试 codebuff-cli（老版本服务名） */
+function freebuffKeychainToken(file) {
+  const now = Date.now();
+  const ttl = freebuffKeychainCache.token ? FREEBUFF_KEYCHAIN_TTL_MS : FREEBUFF_KEYCHAIN_FAIL_TTL_MS;
+  if (freebuffKeychainCache.file === file && now - freebuffKeychainCache.at < ttl) {
+    return freebuffKeychainCache.token;
+  }
+  let token = '';
+  for (const service of ['freebuff-cli', 'codebuff-cli']) {
+    token = readWindowsCredential(`${service}/${file}`);
+    if (token) break;
+  }
+  freebuffKeychainCache.file = file;
+  freebuffKeychainCache.at = now;
+  freebuffKeychainCache.token = token;
+  if (token) log('freebuff 令牌已从 Windows 凭据管理器读取（keytar / tokenStore=keychain）');
+  return token;
+}
+
+/**
+ * 读本机 Freebuff 登录态（token / userId / 设备密钥）。
+ * 按 mtime 缓存：用户重新登录后不必重启网关。
+ *
+ * 两个文件：
+ *   credentials.json  { default: { authToken, userId, tokenStore? } }
+ *   device-key.json   { version, publicKey, privateKey, registrations: { "<host> user:<id>": keyId } }
+ */
+function readFreebuffCredential(force) {
+  const dir = freebuffConfigDir();
+  const file = path.join(dir, 'credentials.json');
+  const deviceFile = path.join(dir, 'device-key.json');
+  let mtime = 0;
+  let dmtime = 0;
+  try { mtime = fs.statSync(file).mtimeMs; } catch (_) { mtime = 0; }
+  try { dmtime = fs.statSync(deviceFile).mtimeMs; } catch (_) { dmtime = 0; }
+  if (!force && freebuffCredCache && freebuffCredCache.mtime === mtime
+    && freebuffCredCache.dmtime === dmtime) {
+    return freebuffCredCache;
+  }
+  const out = { file, deviceFile, mtime, dmtime, token: '', userId: '', device: null, error: '' };
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // 官方结构是 { default: {…} }，但历史版本直接平铺，两种都认。
+    const d = (raw && raw.default && typeof raw.default === 'object') ? raw.default : (raw || {});
+    out.token = String(d.authToken || d.accessToken || d.token || '').trim();
+    out.userId = String(d.userId || d.id || d.email || '').trim();
+    if (!out.token && String(d.tokenStore || '') === 'keychain') {
+      out.token = freebuffKeychainToken(file);
+      if (!out.token) {
+        out.error = 'credentials.json 的令牌存在系统钥匙串里（tokenStore=keychain），从凭据管理器解不出来；'
+          + '请确认本机已用 Freebuff CLI 登录（freebuff login），或在配置里直接填 apiKey，或设环境变量 FREEBUFF_TOKEN';
+      }
+    }
+  } catch (e) {
+    out.error = `读不到 ${file}（${(e && e.message) || e}）`;
+  }
+  try {
+    const dev = JSON.parse(fs.readFileSync(deviceFile, 'utf8'));
+    if (dev && typeof dev === 'object') out.device = dev;
+  } catch (_) { /* 没有设备密钥也能跑，只是退化成"不带签名"的形态 */ }
+  freebuffCredCache = out;
+  return out;
+}
+
+/** 设备 keyId：优先按 scope 命中，其次取第一个注册值（官方客户端就是这么兜底的） */
+function freebuffDeviceKeyId(device, host, userId) {
+  const regs = (device && device.registrations) || {};
+  const scope = `${String(host || '').replace(/\/$/, '')} user:${userId || ''}`;
+  if (regs[scope]) return String(regs[scope]);
+  const first = Object.values(regs)[0];
+  return first ? String(first) : '';
+}
+
+/**
+ * 设备签名三头（Ed25519）。
+ *
+ * 载荷是 6 行：`freebuff-device-v1` / METHOD / PATH / 毫秒时间戳 / sha256(body) / fetchId。
+ * 设备密钥对是**客户端自己生成的**（服务端只收公钥），所以这里生成/使用它不算伪造凭据。
+ * 没有设备密钥时返回空对象 —— 降级成 Biaogo94/Freebuff2API 那种只靠 UA 的形态。
+ */
+function freebuffDeviceHeaders(account, method, pathname, bodyStr) {
+  const device = account && account.device;
+  const keyId = freebuffDeviceKeyId(device, account.host, account.userId);
+  if (!device || !device.privateKey || !keyId) return {};
+  const now = Date.now();
+  const payload = [
+    'freebuff-device-v1',
+    String(method || 'GET').toUpperCase(),
+    pathname,
+    String(now),
+    freebuffSha256(bodyStr),
+    account.fetchId || '',
+  ].join('\n');
+  let sig = '';
+  try {
+    const key = crypto.createPrivateKey({
+      key: Buffer.from(String(device.privateKey), 'base64'),
+      format: 'der',
+      type: 'pkcs8',
+    });
+    sig = freebuffB64url(crypto.sign(null, Buffer.from(payload), key));
+  } catch (e) {
+    log(`freebuff 设备签名失败：${(e && e.message) || e}`);
+    return {};
+  }
+  return {
+    'x-freebuff-device-key': keyId,
+    'x-freebuff-device-ts': String(now),
+    'x-freebuff-device-sig': sig,
+  };
+}
+
+/**
+ * 官方 CLI 的**基础头集合**。刻意只放官方抓包里出现过的头：
+ * `x-freebuff-install-id` / `x-freebuff-desktop-attempt-id` / `x-freebuff-wallet-spend-limit`
+ * / `x-freebuff-model` 都是 Desktop 才有（或仅 admission 才有）的，普通 chat 一律不发。
+ */
+function freebuffBaseHeaders(account) {
+  const h = {
+    authorization: 'Bearer ' + account.token,
+    'x-freebuff-client-version': FREEBUFF_CLIENT_VERSION,
+    'x-freebuff-catalog-protocol': '1',
+    'x-freebuff-env': FREEBUFF_CLIENT_ENV,
+    'user-agent': FREEBUFF_USER_AGENT,
+  };
+  if (account.fetchId) h['x-freebuff-catalog-fetch'] = account.fetchId;
+  if (account.timezone) h['x-fb-timezone'] = account.timezone;
+  if (account.userId) h['x-freebuff-acting-user-id'] = account.userId;
+  return h;
+}
+
+/**
+ * 取 undici 的**全局 dispatcher**（fetch 默认用的那个）。
+ *
+ * 为什么不能自己 `new Agent()`：本网关靠 `NODE_USE_ENV_PROXY=1` + `HTTP(S)_PROXY`
+ * 走系统代理（`gateway-manager.js` 注入），而代理是在**全局 dispatcher 初始化时**装上的。
+ * 自建 Agent 会绕过它 —— 对免费车道来说等于"代理环境下直接连不上"。
+ */
+function freebuffGlobalDispatcher() {
+  const symbols = [Symbol.for('undici.globalDispatcher.1'), Symbol.for('undici.globalDispatcher.2')];
+  for (const s of symbols) {
+    const d = globalThis[s];
+    if (d && typeof d.dispatch === 'function') return d;
+  }
+  return null;
+}
+
+let freebuffDispatcherCache = null;
+
+/**
+ * 免费车道的**精确头集合** dispatcher：只做一件事 —— 从发往上游的请求头上抹掉
+ * `sec-fetch-mode`。
+ *
+ * 为什么需要：Node 26 的 undici `fetch` 在发送前会自动补一组"浏览器语义"头
+ * （实测 v26.8.1：`accept: * / *`、`accept-language: *`、**`sec-fetch-mode: cors`**；
+ * 未显式给时还有 `user-agent: node`、`accept-encoding`）。而免费车按"官方 CLI 指纹"
+ * 校验头集合，多一个 `sec-fetch-mode` 就足以被判成非官方客户端（403
+ * `free_mode_cli_required`）。这些头**无法**用 `headers` 覆盖（undici 后写），
+ * 唯一能拦的位置就是 dispatcher 的 `dispatch(opts, handler)`。
+ *
+ * 为什么不用 `node:https` 手写请求：实测 `http.request` **不认** `NODE_USE_ENV_PROXY`，
+ * 会绕过代理直连（本地 mock 代理收到的请求数为 0）—— 对需要代理的用户等于断网。
+ * 包一层 dispatcher 则完全复用默认的网络栈：env 代理、DNS、keep-alive、TLS 全不变。
+ *
+ * 首次调用时 undici 可能还没初始化全局 dispatcher（它是懒创建的），此时先发一个
+ * 指向本机必然拒绝端口的探针请求把它"叫醒"：不出网、通常 1ms 内 ECONNREFUSED。
+ */
+async function freebuffExactDispatcher() {
+  if (freebuffDispatcherCache) return freebuffDispatcherCache;
+  let base = freebuffGlobalDispatcher();
+  if (!base) {
+    try {
+      await fetch('http://127.0.0.1:1/', { method: 'HEAD', signal: AbortSignal.timeout(2000) });
+    } catch { /* 预期：连接被拒；目的只是触发 undici 初始化全局 dispatcher */ }
+    base = freebuffGlobalDispatcher();
+  }
+  if (!base) return null;
+  freebuffDispatcherCache = {
+    dispatch(opts, handler) {
+      let headers = opts && opts.headers;
+      if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+        const filtered = {};
+        for (const [k, v] of Object.entries(headers)) {
+          if (String(k).toLowerCase() === 'sec-fetch-mode') continue;
+          filtered[k] = v;
+        }
+        headers = filtered;
+      }
+      return base.dispatch({ ...opts, headers }, handler);
+    },
+  };
+  return freebuffDispatcherCache;
+}
+
+/** 以"官方 CLI 头集合"发请求：fetch + 抹掉 sec-fetch-mode 的 dispatcher，其余完全不变 */
+async function freebuffFetch(url, init) {
+  const dispatcher = await freebuffExactDispatcher();
+  return dispatcher ? fetch(url, { ...init, dispatcher }) : fetch(url, init);
+}
+
+/** 发一个 Freebuff 请求（自动补签名；返回解析后的 JSON，解析失败不抛） */
+async function freebuffRequest(account, pathname, opts) {
+  const o = opts || {};
+  const method = String(o.method || 'GET').toUpperCase();
+  const bodyStr = o.body == null ? '' : JSON.stringify(o.body);
+  const headers = Object.assign(freebuffBaseHeaders(account),
+    freebuffDeviceHeaders(account, method, pathname, bodyStr), o.extra || {});
+  if (bodyStr) headers['content-type'] = 'application/json';
+  const res = await freebuffFetch(account.host + pathname, {
+    method,
+    headers,
+    body: bodyStr || undefined,
+    signal: AbortSignal.timeout(o.timeoutMs || 60_000),
+  });
+  let text = '';
+  try { text = await res.text(); } catch (_) { text = ''; }
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) { data = null; }
+  return { status: res.status, ok: res.ok, text, data };
+}
+
+/**
+ * 拉目录（主要为了 fetchId），同时把 catalog 里的模型建成 id 表。
+ *
+ * 目录行的两个字段：`key`（`m-9a7e098cc1`）与 `handle`（`fbm1.xxx`）。
+ * **chat 的 model 必须是 handle**，key 发上去会被拒。
+ */
+async function freebuffCatalog(account, force) {
+  if (!force && account.catalog && Date.now() - account.catalogAt < FREEBUFF_CATALOG_TTL_MS) {
+    return account.catalog;
+  }
+  // `x-freebuff-client: cli` 只在这条请求上出现（官方抓包如此）。
+  const r = await freebuffRequest(account, '/api/v1/freebuff/models', {
+    extra: { 'x-freebuff-client': 'cli' },
+  });
+  if (!r.ok || !r.data) {
+    throw new Error(`freebuff 目录获取失败 HTTP ${r.status}${r.text ? '：' + maskSecrets(r.text.slice(0, 200)) : ''}`);
+  }
+  const rows = Array.isArray(r.data.rows) ? r.data.rows : [];
+  account.catalog = {
+    fetchId: String(r.data.fetchId || ''),
+    rows,
+    // 目录 id 用 displayName 的 slug（`deepseek-v4.1-flash`）：既好认、又能反查回 handle。
+    ids: freebuffCatalogIds(rows),
+  };
+  account.catalogAt = Date.now();
+  if (account.catalog.fetchId) account.fetchId = account.catalog.fetchId;
+  return account.catalog;
+}
+
+/** 目录行 → 对外的模型 id 列表（slug 去重，保序） */
+function freebuffCatalogIds(rows) {
+  const seen = new Set();
+  const out = [];
+  for (const row of rows || []) {
+    if (!row || typeof row !== 'object') continue;
+    if (row.access === 'locked' && !row.handle) continue;
+    const base = freebuffSlug(row.displayName || row.key || row.handle);
+    if (!base || seen.has(base)) continue;
+    seen.add(base);
+    out.push(base);
+  }
+  return out;
+}
+
+/**
+ * 把请求里的模型名解析成 catalog 的 handle。
+ * 依次认：handle 本身 → row key → displayName 的 slug → 原名（可能用户直接抄了 handle）。
+ */
+function freebuffResolveHandle(catalog, requested) {
+  const want = String(requested || '').trim();
+  const rows = (catalog && catalog.rows) || [];
+  for (const row of rows) {
+    if (row && String(row.handle || '') === want) return String(row.handle);
+  }
+  for (const row of rows) {
+    if (row && String(row.key || '') === want) return String(row.handle || row.key);
+  }
+  const slug = freebuffSlug(want);
+  for (const row of rows) {
+    if (!row) continue;
+    if (freebuffSlug(row.displayName || row.key) === slug) return String(row.handle || row.key);
+  }
+  return want;
+}
+
+/**
+ * 设备公钥注册。
+ * 首次使用（device-key.json 里有私钥但没注册过）时补一次 —— 官方客户端也是这么做的。
+ * 注册失败**不致命**：下一个请求还会重试，最坏情况退化成无签名形态。
+ */
+async function freebuffEnsureDeviceRegistered(account) {
+  const device = account.device;
+  if (!device || !device.privateKey || !device.publicKey) return false;
+  if (freebuffDeviceKeyId(device, account.host, account.userId)) return true;
+  let r;
+  try {
+    r = await freebuffRequest(account, '/api/v1/freebuff/device-keys', {
+      method: 'POST',
+      body: { publicKey: String(device.publicKey), client: 'cli' },
+    });
+  } catch (e) {
+    log(`freebuff 设备注册失败：${(e && e.message) || e}`);
+    return false;
+  }
+  const keyId = r.data && r.data.keyId ? String(r.data.keyId) : '';
+  if (!r.ok || !keyId) {
+    log(`freebuff 设备注册失败 HTTP ${r.status}${r.text ? '：' + maskSecrets(r.text.slice(0, 160)) : ''}`);
+    return false;
+  }
+  device.registrations = device.registrations && typeof device.registrations === 'object'
+    ? device.registrations : {};
+  device.registrations[`${account.host} user:${account.userId}`] = keyId;
+  // 写回是**尽力而为**：文件只读/被占用时不该让请求失败（内存里的 keyId 仍然可用）。
+  try {
+    const tmp = account.deviceFile + '.tmp-llmgateway-' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(device, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, account.deviceFile);
+    freebuffCredCache = null; // mtime 变了，让下次读取重新走磁盘
+  } catch (e) {
+    log(`freebuff 设备密钥写回失败（不影响本次使用）：${(e && e.message) || e}`);
+  }
+  return true;
+}
+
+/** 每个供应商一份运行态（设备密钥 / fetchId / 目录缓存） */
+const freebuffAccounts = new Map();
+/** 每个供应商一条会话链（同一 token 同时只允许一个会话，串行化避免互抢） */
+const freebuffLanes = new Map();
+
+/** 取（或重建）某供应商的运行态；凭据变了会自动重建 */
+function freebuffAccountFor(provider) {
+  const id = String((provider && provider.id) || 'freebuff');
+  const cred = readFreebuffCredential(false);
+  const inline = String((provider && provider.apiKey) || '').trim();
+  const envToken = String(process.env.FREEBUFF_TOKEN || '').trim();
+  const token = !upstreamKeyMissing(inline) ? inline : (envToken || cred.token);
+  if (!token) {
+    throw new Error(cred.error
+      || '未找到 Freebuff 登录凭据：请先在 Freebuff/Codebuff CLI 里登录（生成的 ~/.config/manicode/credentials.json），'
+      + '或在供应商配置里直接填 apiKey，或设环境变量 FREEBUFF_TOKEN');
+  }
+  const host = freebuffHost(provider && provider.baseURL);
+  let account = freebuffAccounts.get(id);
+  if (!account || account.token !== token || account.host !== host) {
+    account = {
+      providerId: id,
+      host,
+      token,
+      userId: cred.userId,
+      device: cred.device,
+      deviceFile: cred.deviceFile,
+      timezone: freebuffTimezone(),
+      fetchId: '',
+      catalog: null,
+      catalogAt: 0,
+    };
+    freebuffAccounts.set(id, account);
+  } else {
+    // 同一份凭据，但设备密钥可能刚被注册过 → 用最新的一份
+    account.device = cred.device || account.device;
+    account.userId = cred.userId || account.userId;
+  }
+  return account;
+}
+
+/** 取（或新建）某供应商的会话链 */
+function freebuffLane(providerId) {
+  const id = String(providerId || 'freebuff');
+  let lane = freebuffLanes.get(id);
+  if (!lane) {
+    lane = { id, session: null, chain: Promise.resolve() };
+    freebuffLanes.set(id, lane);
+  }
+  return lane;
+}
+
+/** 把一段异步逻辑串到 lane 的链条上（同一供应商的会话操作不会并发） */
+function freebuffSerialize(lane, fn) {
+  const run = lane.chain.then(fn, fn);
+  lane.chain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/** FINISH 一个 run（失败不致命，只是上游记一次未完成） */
+async function freebuffFinishRun(account, runId) {
+  if (!runId) return;
+  try {
+    await freebuffRequest(account, '/api/v1/agent-runs', {
+      method: 'POST',
+      body: {
+        action: 'FINISH',
+        runId,
+        status: 'completed',
+        totalSteps: 1,
+        directCredits: 0,
+        totalCredits: 0,
+      },
+      timeoutMs: 15_000,
+    });
+  } catch (_) { /* 收尾调用，失败不报 */ }
+}
+
+/** START 一个 run，返回 runId（chat 的 codebuff_metadata.run_id 必须是它） */
+async function freebuffStartRun(account) {
+  const r = await freebuffRequest(account, '/api/v1/agent-runs', {
+    method: 'POST',
+    body: { action: 'START', agentId: FREEBUFF_ROOT_AGENT_ID, ancestorRunIds: [] },
+    timeoutMs: 20_000,
+  });
+  const runId = r.data && r.data.runId ? String(r.data.runId) : '';
+  if (!r.ok || !runId) {
+    throw new Error(`freebuff 取 runId 失败 HTTP ${r.status}${r.text ? '：' + maskSecrets(r.text.slice(0, 160)) : ''}`);
+  }
+  return runId;
+}
+
+/**
+ * 释放会话。
+ * ⚠ 有 attemptId 时**必须**走 `/session/attempt` —— 直接 DELETE `/session` 会让整条
+ * 会话链失效，之后所有 chat 都 409 session_superseded（dsh 插件踩过这个坑）。
+ */
+async function freebuffEndSession(account, session) {
+  if (!session) return;
+  await freebuffFinishRun(account, session.runId);
+  if (session.local) return;   // 本地实例没有服务端会话，CLI 也只发 FINISH
+  try {
+    if (session.attemptId) {
+      await freebuffRequest(account, '/api/v1/freebuff/session/attempt', {
+        method: 'DELETE',
+        extra: {
+          'x-freebuff-instance-id': session.instanceId,
+          'x-freebuff-multi-session': '1',
+          'x-freebuff-desktop-attempt-id': session.attemptId,
+        },
+        timeoutMs: 15_000,
+      });
+    } else if (session.instanceId) {
+      await freebuffRequest(account, '/api/v1/freebuff/session', { method: 'DELETE', timeoutMs: 15_000 });
+    }
+  } catch (_) { /* 释放失败不影响后续（下次 admission 会接管） */ }
+}
+
+/**
+ * 开一个会话并绑模型。
+ *
+ * 上游语义：**一个 token 同时只能绑一个模型**。切模型必须先释放旧的；上游若判
+ * "还有别的会话在跑"会回 409 并给出 `currentInstanceId`，此时**接管**它（而不是重试），
+ * 这也是官方客户端的行为。
+ */
+async function freebuffAdmit(account, modelHandle) {
+  // 2026-12-04 抓包：官方 CLI **从不调用** admission，`freebuff_instance_id` 是本地生成的
+  // `cli:<uuid>`。若上游把"调过 admission 的实例"认成 API 客户端，chat 就会 403
+  // free_mode_cli_required —— 所以给一个开关，直接按 CLI 的本地实例走。
+  if (process.env.DSH_GATEWAY_FB_NO_ADMISSION === '1') {
+    const localId = crypto.randomUUID();
+    return {
+      instanceId: 'cli:' + localId,
+      attemptId: '',
+      handle: modelHandle,
+      expiresAt: Date.now() + 3_600_000,
+      runId: '',
+      local: true,
+    };
+  }
+  const attemptId = crypto.randomUUID();
+  const instanceId = 'cli:' + attemptId;
+  const extra = {
+    'x-freebuff-model': modelHandle,
+    'x-freebuff-wallet-spend-limit': 'session',
+    'x-freebuff-instance-id': instanceId,
+    'x-freebuff-purchase-continuity': '1',
+    'x-freebuff-desktop-attempt-id': attemptId,
+    'x-freebuff-multi-session': '1',
+  };
+  const r = await freebuffRequest(account, '/api/v1/freebuff/session/admission', {
+    method: 'POST',
+    extra,
+    timeoutMs: 30_000,
+  });
+  if (r.status === 409 && r.data) {
+    // 409 有两种含义：
+    //   · `premium_slot_taken`：别的实例占着名额，带 `currentInstanceId`；
+    //   · `model_unavailable`：该模型不在本账户的开放列表里，没有 `currentInstanceId`。
+    // 前者按官方语义"接管"：把 currentInstanceId 作为 x-freebuff-takeover-instance-id
+    // **再 POST 一次** admission，上游才把会话交给本实例。2026-12-04 实测：接管前 409、
+    // 接管后 200 `status:"active"` 并返回新的 instanceId；只"复用"旧会话不做接管是不行的。
+    const cur = String(r.data.currentInstanceId || '').trim();
+    if (cur) {
+      const retake = await freebuffRequest(account, '/api/v1/freebuff/session/admission', {
+        method: 'POST',
+        extra: { ...extra, 'x-freebuff-takeover-instance-id': cur },
+        timeoutMs: 30_000,
+      });
+      if (retake.ok && retake.data && String(retake.data.instanceId || '').trim()) {
+        const j = retake.data;
+        const expiresRaw = j.expiresAt ? Date.parse(j.expiresAt) : NaN;
+        return {
+          instanceId: String(j.instanceId),
+          attemptId,
+          handle: modelHandle,
+          expiresAt: Number.isFinite(expiresRaw) ? expiresRaw : Date.now() + 3_600_000,
+          runId: '',
+        };
+      }
+      const detail = retake.text ? maskSecrets(retake.text.slice(0, 300)) : '';
+      const err = new Error(`freebuff 接管会话失败 HTTP ${retake.status}${detail ? '：' + detail : ''}`
+        + freebuffExplainStatus(retake.status, retake.text));
+      err.freebuffStatus = retake.status;
+      throw err;
+    }
+  }
+  if (!r.ok) {
+    const detail = r.text ? maskSecrets(r.text.slice(0, 300)) : '';
+    const err = new Error(`freebuff 开会话失败 HTTP ${r.status}${detail ? '：' + detail : ''}`
+      + freebuffExplainStatus(r.status, r.text));
+    err.freebuffStatus = r.status;
+    throw err;
+  }
+  const j = r.data || {};
+  const gotInstance = String(j.instanceId || instanceId);
+  const expiresRaw = j.expiresAt ? Date.parse(j.expiresAt) : NaN;
+  return {
+    instanceId: gotInstance,
+    attemptId: gotInstance.startsWith('cli:') ? gotInstance.slice(4) : attemptId,
+    handle: modelHandle,
+    expiresAt: Number.isFinite(expiresRaw) ? expiresRaw : Date.now() + 3_600_000,
+    runId: '',
+  };
+}
+
+/**
+ * 给上游的错误码补一句人话。
+ * 这些码本身信息量为零（`403 free_mode_cli_required` 不会告诉你缺了哪个头），
+ * 排查时全靠这张表，所以写在这里而不是让用户去翻参考实现。
+ */
+function freebuffExplainStatus(status, text) {
+  const body = String(text || '');
+  if (status === 402) return '（免费额度不足：该模型要消耗 freebucks，换个 0fb 的模型或等每日额度重置）';
+  if (status === 403 && /third_party_client_warning/i.test(body)) {
+    return '（官方免费车只认官方 CLI/桌面端：本机实测，请求里自带 `x-freebuff-instance-id` 认领实例'
+      + ' 会被判第三方客户端；不带则服务端分配实例，但仍可能进等待室）';
+  }
+  if (status === 403 && /free_mode_cli_required/i.test(body)) {
+    return '（被判成非官方客户端：messages[0] 的 system 提示词没有以 "You are Buffy, the coding agent behind Codebuff." 开头）';
+  }
+  if (status === 403) return '（上游拒绝：检查账号是否被封禁/地区限制）';
+  if (status === 409 && /model_unavailable/i.test(body)) {
+    return '（该模型不在本账户的免费开放列表里：换一个模型；带 `withdrawn` 的已被下架）';
+  }
+  if (status === 429 && /rate_limited/i.test(body)) {
+    let when = '';
+    try {
+      const j = JSON.parse(body);
+      const t = j && j.resetAt ? Date.parse(j.resetAt) : NaN;
+      if (Number.isFinite(t)) when = `，${new Date(t).toLocaleString('zh-CN', { hour12: false })} 重置`;
+    } catch (_) { /* 不是 JSON 就只给通用提示 */ }
+    return `（免费额度已用完：免费车按 freebucks 计费，等额度重置后再试${when}）`;
+  }
+  if (status === 409 && /session_superseded|session_model_mismatch/i.test(body)) {
+    return '（会话被别的客户端接管：同一账号同时只能有一个 Freebuff 会话）';
+  }
+  if (status === 410) return '（免费会话已结束：下一条消息会重新开会话）';
+  if (status === 428) return '（免费车等待室：账号当前排不到免费会话（容量/地区），稍后重试；官方 CLI 也会遇到）';
+  return '';
+}
+
+/** 保证 lane 上有一个**绑定在 modelHandle 上、且未过期**的会话 */
+async function freebuffEnsureSession(lane, account, modelHandle) {
+  const usable = () => {
+    const s = lane.session;
+    return !!s && s.handle === modelHandle && Date.now() < s.expiresAt - FREEBUFF_SESSION_SKEW_MS;
+  };
+  if (usable()) return lane.session;
+  return freebuffSerialize(lane, async () => {
+    if (usable()) return lane.session;
+    if (lane.session) {
+      await freebuffEndSession(account, lane.session);
+      lane.session = null;
+    }
+    const session = await freebuffAdmit(account, modelHandle);
+    session.runId = await freebuffStartRun(account);
+    lane.session = session;
+    log(`freebuff ${account.providerId}：会话就绪（模型 ${modelHandle}，`
+      + `${Math.round((session.expiresAt - Date.now()) / 60000)} 分钟后到期）`);
+    return session;
+  });
+}
+
+/** 11 位 base36 客户端 id（官方形状；同一请求内保持一致即可） */
+function freebuffClientId() {
+  let s = '';
+  while (s.length < 11) s += Math.random().toString(36).slice(2);
+  return s.slice(0, 11);
+}
+
+/**
+ * 免费车道的**入场券**：`messages[0]` 必须以这句 system 提示词开头。
+ *
+ * 2026-12-04 逐项对拍结论（真实上游，每次现开 run）：
+ *   · 这句原样放在 system 第一位                    → 放行（410 session_expired / 428 waiting_room）
+ *   · 前缀后面继续接任意内容                        → 放行
+ *   · 改写一个字符、大小写不同、放在正文中间        → 403 `free_mode_cli_required`
+ *   · 11K 个 'A' 的长 system                        → 403（所以不是长度阈值，是内容前缀）
+ * 也就是说 403 与头集合/元数据无关，只认这一句。缺它时客户端自己的 system 提示词会让
+ * 上游一律判成"非 CLI 请求"，后面的会话流程根本没机会跑。
+ *
+ * 保留调用方原有 system 内容：拼在这句后面，而不是替换 —— 否则会丢用户的系统提示词。
+ */
+const FREEBUFF_AGENT_SYSTEM_PREFIX = 'You are Buffy, the coding agent behind Codebuff.';
+
+/** 把那条 Buffy system 提示词垫到 messages 最前面（保留原有 system 内容） */
+function freebuffEnsureAgentSystem(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return messages;
+  // 只处理"纯文本 system"这一种常见形态；带图片/工具块的消息保持原样（上游能过就过）。
+  const textOf = (m) => {
+    if (!m || typeof m !== 'object') return '';
+    if (typeof m.content === 'string') return m.content;
+    if (Array.isArray(m.content)) {
+      const part = m.content.find((p) => p && p.type === 'text' && typeof p.text === 'string');
+      return part ? part.text : '';
+    }
+    return '';
+  };
+  const prepend = (text) => FREEBUFF_AGENT_SYSTEM_PREFIX + (text ? '\n\n' + text : '');
+  const first = messages[0];
+  if (first && first.role === 'system') {
+    if (textOf(first).startsWith(FREEBUFF_AGENT_SYSTEM_PREFIX)) return messages;
+    const merged = Object.assign({}, first, { content: prepend(textOf(first)) });
+    return [merged].concat(messages.slice(1));
+  }
+  return [{ role: 'system', content: FREEBUFF_AGENT_SYSTEM_PREFIX }].concat(messages);
+}
+
+/**
+ * 往 chat body 里注入免费车道要求的元数据。
+ * 这里每一项都对应一个实测后果，不是"看起来更真"：
+ *   · cost_mode:"free"   —— 缺它按付费计费 → 402 Out of credits
+ *   · surface / client_env / input_profile / trace_session_id —— 缺任一 → 403 free_mode_cli_required
+ *   · model              —— 必须是 catalog 的 handle（`fbm1.xxx`），不是 row key（`m-…`）
+ *   · stream             —— 上游只回 SSE，声明成 false 也没用，索性统一成 true
+ */
+function freebuffInjectBody(body, session) {
+  const out = Object.assign({}, body);
+  out.model = session.handle;
+  out.messages = freebuffEnsureAgentSystem(body && body.messages);
+  const src = (body.codebuff_metadata && typeof body.codebuff_metadata === 'object') ? body.codebuff_metadata : {};
+  const meta = Object.assign({}, src);
+  meta.run_id = session.runId || meta.run_id || '';
+  meta.client_id = meta.client_id || freebuffClientId();
+  meta.cost_mode = 'free';
+  meta.freebuff_instance_id = session.instanceId;
+  meta.freebuff_multi_session = '1';
+  meta.surface = 'cli';
+  meta.freebuff_client_env = FREEBUFF_CLIENT_ENV;
+  meta.freebuff_input_profile = FREEBUFF_INPUT_PROFILE;
+  meta.trace_session_id = meta.trace_session_id || session.attemptId || crypto.randomUUID();
+  meta.llm_step_number = String(meta.llm_step_number || 1);
+  meta.repo_snapshot = meta.repo_snapshot || FREEBUFF_REPO_SNAPSHOT;
+  // 2026-12-04 抓包补齐：官方 CLI 每个 chat 都带这组 compaction_*（同一 run 内 root 固定、
+  // request 每步换一个）。gate 对 metadata 的键集合做校验，缺了就算"非 CLI 请求"。
+  meta.compaction_version = meta.compaction_version || 'summary-v1';
+  meta.compaction_root_model = meta.compaction_root_model || session.handle;
+  meta.compaction_root_version = meta.compaction_root_version || 'summary-v1';
+  meta.compaction_root_run_id = meta.compaction_root_run_id || meta.run_id;
+  meta.compaction_request_id = meta.compaction_request_id || crypto.randomUUID();
+  meta.compaction_request_group = meta.compaction_request_group || 'other';
+  out.codebuff_metadata = meta;
+  if (!out.provider || typeof out.provider !== 'object') out.provider = { data_collection: 'deny' };
+  out.stream = true;
+  return out;
+}
+
+/**
+ * chat 请求的完整头集合：基础头 + 设备签名 + `x-freebuff-sse-gzip-recovery`。
+ * 注意 chat **不带** `x-freebuff-model` / `x-freebuff-instance-id` / `x-freebuff-multi-session`
+ * —— 那三个是 admission 专用（官方抓包里 chat 只有 acting-user-id）。
+ *
+ * 2026-12-04 抓官方 CLI（0.2.38）实测：chat 也**不发** `x-freebuff-catalog-protocol` /
+ * `x-freebuff-env` / `x-fb-timezone`，`accept` 固定是通配符（星号/星号）。这几个多出来的头正是
+ * `403 free_mode_cli_required` 的嫌疑点（免费车按"头集合是否等于 CLI"判定），所以
+ * 在最后一公里把它们删掉；目录/admission 仍保留，避免影响已跑通的链路。
+ */
+function freebuffHeadersFor(account, upstreamPath, outBody) {
+  const pathname = freebuffApiPath(upstreamPath);
+  const bodyStr = JSON.stringify(outBody);
+  const h = Object.assign(freebuffBaseHeaders(account),
+    freebuffDeviceHeaders(account, 'POST', pathname, bodyStr));
+  delete h['x-freebuff-catalog-protocol'];
+  delete h['x-freebuff-env'];
+  delete h['x-fb-timezone'];
+  h['x-freebuff-sse-gzip-recovery'] = '1';
+  h['content-type'] = 'application/json';
+  h.accept = '*/*';
+  return h;
+}
+
+/**
+ * freebuff 专属的"最后一公里"：把 body 与 headers 改写成免费车道要求的样子。
+ *
+ * 必须在**最终 body 定型之后**调用 —— 设备签名覆盖 body 的 sha256，早一步签就全错。
+ * 调用点有两处：`forward()`（openai-chat 直通）与 `forwardAnthropicViaOpenAI()`
+ * （Anthropic→OpenAI 翻译，DSH 走的就是这条）。两处共用这一份，避免再次漂移。
+ *
+ * 返回 `{ body, headers }`（headers 是**精确集合**：免费车道混进任何透传头都会被判成
+ * 非官方渠道，所以整份替换而不是合并）。
+ */
+async function freebuffDecorateRequest(provider, upstreamPath, body) {
+  const account = freebuffAccountFor(provider);
+  await freebuffEnsureDeviceRegistered(account);
+  const catalog = await freebuffCatalog(account);
+  const requested = String((body && body.model) || '').trim();
+  if (!requested) throw new Error('freebuff 请求缺少 model');
+  const modelHandle = freebuffResolveHandle(catalog, requested);
+  const lane = freebuffLane(provider.id);
+  const session = await freebuffEnsureSession(lane, account, modelHandle);
+  const outBody = freebuffInjectBody(body, session);
+  return { body: outBody, headers: freebuffHeadersFor(account, upstreamPath, outBody) };
+}
+
+/** 免费车道是否有凭据（配了 apiKey / 环境变量 / 本机登录态，任一即可） */
+function freebuffHasCredential(provider) {
+  const inline = String((provider && provider.apiKey) || '').trim();
+  if (!upstreamKeyMissing(inline)) return true;
+  if (String(process.env.FREEBUFF_TOKEN || '').trim()) return true;
+  return !!readFreebuffCredential(false).token;
+}
+
+/** 供应商诊断用：当前会话的可见状态（只给日志/调试，不进 /health） */
+function freebuffLaneStatus(providerId) {
+  const lane = freebuffLanes.get(String(providerId || ''));
+  if (!lane || !lane.session) return null;
+  const s = lane.session;
+  return {
+    model: s.handle,
+    instanceId: s.instanceId,
+    remainingMs: Math.max(0, s.expiresAt - Date.now()),
+  };
+}
+
 
 async function accountUpstreamHeaders(provider, acct, baseHeaders, { anthropicUpstream, model }) {
   const extra = providerExtraHeaders(provider);
@@ -9973,9 +10972,42 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
           + `｜关闭方式：DSH_GATEWAY_TOKEN_SAVER=0`);
       }
     }
+    // ── ④ Freebuff 免费车道（2026-12-04）──────────────────────────────────
+    //
+    // 这条车道和 OpenCode 相似但要"接管整份请求"：上游按官方 CLI 的**精确头集合**做
+    // 客户端指纹校验（多一个 `sec-fetch-mode`、少一个 `x-freebuff-client-version` 都会
+    // 403 `free_mode_cli_required`），所以头不是"补充"而是整份替换；body 里还要塞
+    // `codebuff_metadata`（缺 `cost_mode:"free"` 会按付费计费直接 402 欠费）。
+    // 详见 freebuffDecorateRequest 与它上面那段说明。
+    //
+    // ⚠ 放在最后：前面所有整形（翻译/配对修复/工具裁剪）产出的才是真正要发的那份体，
+    //   免费车的 model 改写与元数据注入必须在它们之后。
+    // ⚠ 失败要按"这家不可用"处理并交还半开名额，否则会被挡到 BREAKER_STALE_MS。
+    if (isFreebuffProvider(provider) && !rawMode && outBody && !isAnthropicPath) {
+      const clientWantsStream = !!(body && typeof body === 'object' && body.stream === true);
+      try {
+        const decorated = await freebuffDecorateRequest(provider, upstreamPath, outBody);
+        outBody = decorated.body;
+        upstreamHeaders = decorated.headers;
+        // 免费车只接受流式：客户端要非流式时由引擎收完 SSE 再聚合回单条 JSON。
+        if (outBody && outBody.stream === true && !clientWantsStream) needAggregate = true;
+      } catch (e) {
+        log(`freebuff ${provider.id} 会话准备失败：${maskSecrets(String((e && e.message) || e))}`
+          + '（本次调用跳过这家，不记熔断）');
+        clearTimeout(timer);
+        breakerReleaseSlot(provider.id, bModel);
+        return false;
+      }
+    }
     // raw 模式不带 body：显式传 undefined，避免 fetch 在没有 content-length 时挂起等待请求体
     init = { method, headers: upstreamHeaders, signal: controller.signal };
     if (!rawMode) { lastSentBody = JSON.stringify(outBody); init.body = lastSentBody; }
+    // 免费车道：所有"重发"都必须带上同一个 dispatcher（抹 sec-fetch-mode），否则指纹校验
+    // 会在重试那一次被 403 —— 而重试往往正是为了绕开别的问题，等于白重试。
+    if (isFreebuffProvider(provider)) {
+      const fbDispatch = await freebuffExactDispatcher();
+      if (fbDispatch) init.dispatcher = fbDispatch;
+    }
     // 有界恢复的续写补发要用"真正发出去的那份体"（含工具裁剪/压缩/配对修复的结果）。
     outBodyForRecovery = rawMode ? null : outBody;
 
@@ -10006,8 +11038,17 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
       return false;
     }
 
-    upstream = await fetch(`${upstreamBase(provider.baseURL)}${upstreamPath}`, init);
+    upstream = await fetch(upstreamUrlFor(provider, upstreamPath), init);
     clearTimeout(timer);
+    // 免费车道的会话类错误（410 过期 / 428 排队等待室 / 409 被别的会话接管 / 403 第三方判定）
+    // 都说明上游那边当前没有可用会话：把 lane 上的会话作废，下一条请求重新走 admission。
+    // 不在这里自动重发 —— 官方 CLI 对 428 的语义也是"结束本次会话，下一条消息重开"，
+    // 而在等待室状态下重发只会再拿一个 428，白白多等一次上游超时。
+    if (isFreebuffProvider(provider) && !rawMode && upstream && [403, 409, 410, 428].includes(upstream.status)) {
+      const lane = freebuffLanes.get(String(provider.id || 'freebuff'));
+      if (lane) lane.session = null;
+      log(`freebuff ${provider.id} 上游 HTTP ${upstream.status}：本地会话已作废，下次请求重新开会话`);
+    }
     // R9c 自适应降敏：上游内容拦截（sensitive words / content-blocked）时，用降敏后的
     // 消息体**重试一次**（换新连接；历史里的 32+ 位技术串占位符化后不再命中平台
     // "疑似密钥"过滤）。重试成功则继续走正常流式转发；仍失败则按原逻辑处理。
@@ -10020,11 +11061,12 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
           const c2 = new AbortController();
           const t2 = setTimeout(() => c2.abort(), timeoutMs);
           try {
-            upstream = await fetch(`${upstreamBase(provider.baseURL)}${upstreamPath}`, {
+            upstream = await fetch(upstreamUrlFor(provider, upstreamPath), {
               method: 'POST',
               headers: upstreamHeaders,
               body: JSON.stringify(deBody),
               signal: c2.signal,
+              dispatcher: init.dispatcher,
             });
           } finally {
             // 重试 fetch 抛错时旧版跳过 clearTimeout → 悬挂 60s 定时器（本次一并清理）
@@ -10059,11 +11101,12 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
           const c3 = new AbortController();
           const t3 = setTimeout(() => c3.abort(), timeoutMs);
           try {
-            const retried = await fetch(`${upstreamBase(provider.baseURL)}${upstreamPath}`, {
+            const retried = await fetch(upstreamUrlFor(provider, upstreamPath), {
               method: 'POST',
               headers: upstreamHeaders,
               body: JSON.stringify(fix.body),
               signal: c3.signal,
+              dispatcher: init.dispatcher,
             });
             upstream = retried;
             firstDetail = null;   // 换了新响应，detail 需重读
@@ -10088,7 +11131,7 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
     // 单候选模型（如 deepseek-v4.1-flash → chiyi-ds）会因此整段不可用 1.5 分钟。
     // 现在：**仅对"快速失败的网络层错误"重试一次**（本地超时中止不重试，否则白白翻倍等待）。
     const elapsed = Date.now() - startedAt;
-    const upstreamUrl = `${upstreamBase(provider.baseURL)}${upstreamPath}`;
+    const upstreamUrl = upstreamUrlFor(provider, upstreamPath);
     // 规则 1：代理路径失败 → 若直连可达就把该 host 切成直连，**然后**再走下面的原地重试
     //（那一次就会走直连；否则重试还是撞同一个坏代理，白白多等一轮）。
     // 自己的超时（abort）不触发切换：那类是"这家**对这个模型**慢"，不是代理的问题。
@@ -10209,7 +11252,7 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
         const c3 = new AbortController();
         const t3 = setTimeout(() => c3.abort(), effectiveTimeoutMs(provider, body && body.model, opts));
         try {
-          const retried = await fetch(`${upstreamBase(provider.baseURL)}${upstreamPath}`, {
+          const retried = await fetch(upstreamUrlFor(provider, upstreamPath), {
             ...init,
             signal: c3.signal,
           });
@@ -10942,8 +11985,10 @@ async function forward(provider, upstreamPath, upstreamHeaders, body, res, opts)
       const recovery = (!outBodyForRecovery || typeof outBodyForRecovery !== 'object') ? null : {
         body: outBodyForRecovery,
         proto: recWire,
-        url: `${upstreamBase(provider.baseURL)}${upstreamPath}`,
+        url: upstreamUrlFor(provider, upstreamPath),
         headers: upstreamHeaders,
+        // 免费车道续写补发同样要带 dispatcher，否则中途续写那一次会被指纹校验 403
+        dispatcher: init.dispatcher,
         signal: controller.signal,
       };
       const mxRet = await forwardMatrixResponse({ res, upstream, bodyStream, ctype, pendingHead, mx, usageSink: mxUsage, recovery });
@@ -13089,7 +14134,7 @@ async function pumpMatrixStream({ res, upstream, upstreamWire, clientWire, model
       + ` → 就地补发一次"接着写完"（第 ${recoveryUsed + 1}/${RECOVERY_MAX} 次，剩余预算 ${left}s）`);
     let resp;
     try {
-      resp = await fetch(rec.url, { method: 'POST', headers: rec.headers, body: payload, signal: rec.signal });
+      resp = await fetch(rec.url, { method: 'POST', headers: rec.headers, body: payload, signal: rec.signal, dispatcher: rec.dispatcher || undefined });
     } catch (e) {
       log(`[recovery] 续写请求失败：${e && e.message}（客户端将拿到原样收尾）`);
       return false;
@@ -14340,11 +15385,34 @@ async function forwardAnthropicViaOpenAI(provider, upstreamBaseHeaders, body, re
       return false;
     }
 
+    // ── Freebuff 免费车道（翻译路径，2026-12-04）───────────────────────────
+    //
+    // 与 forward() 里那段同源，但**必须在这里再做一次**：这条路径自己发 fetch，
+    // 不经过 forward()。DSH 走的就是这条（Anthropic 客户端 → OpenAI 上游）。
+    // 免费车要的是"整份精确头集合 + codebuff_metadata"，两边共用 freebuffDecorateRequest。
+    let fbDispatcher = null;
+    if (isFreebuffProvider(provider)) {
+      try {
+        const decorated = await freebuffDecorateRequest(provider, upstreamPath, finalBody);
+        finalBody = decorated.body;
+        headers = decorated.headers;
+        // 与直通路径同因：抹掉 undici 自动补的 sec-fetch-mode（详见 freebuffExactDispatcher）
+        fbDispatcher = await freebuffExactDispatcher();
+      } catch (e) {
+        log(`freebuff ${provider.id} 会话准备失败（翻译路径）：${maskSecrets(String((e && e.message) || e))}`
+          + '（本次调用跳过这家，不记熔断）');
+        clearTimeout(timer);
+        breakerReleaseSlot(provider.id, bModel);
+        return false;
+      }
+    }
+
     let upstream = null;
-    const upstreamUrl = `${upstreamBase(provider.baseURL)}${upstreamPath}`;
+    const upstreamUrl = upstreamUrlFor(provider, upstreamPath);
     try {
       upstream = await fetch(upstreamUrl, {
         method: 'POST', headers, body: JSON.stringify(finalBody), signal: controller.signal,
+        dispatcher: fbDispatcher || undefined,
       });
     } catch (e) {
       clearTimeout(timer);
@@ -14366,6 +15434,7 @@ async function forwardAnthropicViaOpenAI(provider, upstreamBaseHeaders, body, re
         try {
           upstream = await fetch(upstreamUrl, {
             method: 'POST', headers, body: JSON.stringify(finalBody), signal: c2.signal,
+            dispatcher: fbDispatcher || undefined,
           });
         } catch (e2) {
           log(`upstream ${provider.id} 重试仍失败：${describeFetchError(e2)}`);

@@ -62,6 +62,9 @@ function presetToProvider(preset, opts) {
     enabled: o.enabled === true,
     priority: Number.isFinite(o.priority) ? o.priority : 5,
   };
+  // 非 apikey 鉴权（目前只有 freebuff）：照抄引擎认识的 `auth` 字段。
+  // 这类家的"模型清单"由上游目录动态发现，不能写死在预设里（见 dynamicModels）。
+  if (preset.auth) provider.auth = preset.auth;
   if (preset.quirks && preset.quirks.length) provider.quirks = preset.quirks.slice();
   return provider;
 }
@@ -94,8 +97,11 @@ function applyPresets(cfg, ids, opts) {
     }
     if (o.onlyFree && preset.freeTier !== true) { skipped.push({ id, why: '不是免费档（本次只要免费档）' }); continue; }
     if (!preset.models || !preset.models.length) {
-      skipped.push({ id, why: '预设没有模型清单（本地服务需自己填模型）' });
-      continue;
+      // dynamicModels（目前只有 freebuff）：模型清单由上游目录动态发现，预设里本来就该是空的
+      if (preset.dynamicModels !== true) {
+        skipped.push({ id, why: '预设没有模型清单（本地服务需自己填模型）' });
+        continue;
+      }
     }
     const key = (o.keys && o.keys[id]) || '';
     const provider = presetToProvider(preset, { apiKey: key, enabled: o.enabled, priority: o.priority });
