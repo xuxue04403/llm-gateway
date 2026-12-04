@@ -8531,7 +8531,9 @@ let upstreamPort = 0;
         }
         if (q.url === '/api/v1/freebuff/device-keys') return json(200, { keyId: 'dk1' });
         if (q.url === '/api/v1/freebuff/session/admission') {
-          return json(200, { status: 'active', instanceId: 'cli:abc-123', expiresAt: new Date(Date.now() + 3600_000).toISOString() });
+          // 2026-12-04 实测：真实上游返回的是**裸 uuid**（不是 cli: 前缀），
+          // 而 metadata 里必须带 cli: 前缀，否则 403 third_party_client_warning 并计 strike。
+          return json(200, { status: 'active', instanceId: 'abc-123', expiresAt: new Date(Date.now() + 3600_000).toISOString() });
         }
         if (q.url === '/api/v1/agent-runs') {
           if (j && j.action === 'FINISH') return json(200, { ok: true });

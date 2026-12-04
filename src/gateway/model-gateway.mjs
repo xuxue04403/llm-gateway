@@ -7460,7 +7460,12 @@ function freebuffInjectBody(body, session) {
   meta.run_id = session.runId || meta.run_id || '';
   meta.client_id = meta.client_id || freebuffClientId();
   meta.cost_mode = 'free';
-  meta.freebuff_instance_id = session.instanceId;
+  // 2026-12-04 实测：metadata 里的实例 id 必须是 **`cli:<uuid>`** 这种带前缀的写法
+  // （官方 CLI 自己也是这么发）。只写服务端分配的裸 uuid → 403 third_party_client_warning，
+  // 而且上游会计一次 strike（5 次封号）。头里的 x-freebuff-instance-id 则相反，要裸 uuid。
+  meta.freebuff_instance_id = /^cli:/.test(String(session.instanceId || ''))
+    ? String(session.instanceId)
+    : 'cli:' + String(session.instanceId || '');
   meta.freebuff_multi_session = '1';
   meta.surface = 'cli';
   meta.freebuff_client_env = FREEBUFF_CLIENT_ENV;
