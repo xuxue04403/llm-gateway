@@ -2,7 +2,7 @@
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构引擎（方案 B：GUI 保持 Electron），产出可运行的 **1.1.1-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-05 23:00
+> 最后更新：2026-12-06 08:00
 
 ## 目录
 
@@ -28,8 +28,10 @@
 | Electron 外壳接入 Rust 引擎（含 Node 回落） | ✅ |
 | 版本号与品牌区分（1.1.1-rust / Rust 橙 logo） | ✅ |
 | 关闭窗口 → 隐藏到托盘 | ✅（默认开启，见下） |
-| NSIS 安装包 + 便携版 | ✅ 已产出 |
-| 安装/便携版实测 | ✅ 见「验证记录」 |
+| NSIS 安装包 + 便携版 + zip | ✅ 已产出并实测 |
+| 安装/便携/解压版实测 | ✅ 见「验证记录」 |
+| 内存与 Node 版对比 | ✅ 引擎 WS 94.2 → 7.2 MB |
+| 本地代码签名（解除 SmartScreen） | ✅ 自签证书 + `sign-local.ps1` |
 
 ## 本轮（2026-12-05）关键改动
 
@@ -80,6 +82,54 @@ cargo test            # 期望 57 passed / 0 failed
 - 注意配置里的代理 `http://127.0.0.1:7890` 当前没起，引擎会记一条警告并自动改直连（这是既有行为，不是故障）。
 
 
+## 2026-12-06 追加：三种分发形态、签名、内存对比
+
+### 交付目录（最终产物在这里，**不要在工程树的 `desktop\dist` 下运行**）
+
+`D:\LLM-Gateway-Rust-1.1.1\`
+
+| 文件 | 大小 | 说明 |
+| --- | --- | --- |
+| `LLMGateway-Setup-1.1.1-rust-x64.exe` | 115,666,933 B | NSIS 安装包，已签名；静默装 `/S` |
+| `LLMGateway-Portable-1.1.1-rust-x64.exe` | 115,450,224 B | 便携版（自解压到 `%TEMP%`），已签名 |
+| `LLMGateway-1.1.1-rust-x64.zip` | 154,076,284 B | **最稳**：解压即用，完全绕开 NSIS 自解压 |
+
+### 三种形态的取舍
+
+- **zip（推荐分发）**：`electron-builder --win nsis zip` 的 zip 目标解出来是展开目录（顶层直接是 `LLM Gateway Rust.exe`），不经过 NSIS、不写 `%TEMP%`，实测最稳。
+- **portable**：会先自解压到 `%TEMP%\nsXXXX.tmp` 再运行；本机在 `D:\IDE\llm-gateway-rust\desktop\` 下运行必报
+  `NSIS Error: Error writing temporary file. Make sure your temp folder is valid.`
+  —— 已排除产物损坏（`app-64.7z` 用 `7za t` 校验通过、`store` 压缩重建版同样失败）、路径长度（39 字符仍失败）、ACL 差异（`desktop` / 项目根 / 正常的 `pkg` 的 SDDL 完全相同）。**换到 `D:\` 下任意其他目录就正常**，属本机环境（火绒 HIPS 最可疑：`HipsDaemon` 在跑、Defender 服务 Stopped；`Rename-Item desktop` 也被拒）。
+- **NSIS 安装包**：装到 `%LOCALAPPDATA%\Programs\LLM Gateway Rust`，HKCU 卸载项 `DisplayVersion=1.1.1-rust`；实测第一次 `/S` 曾 `-1073741819`（0xC0000005），重跑 `ExitCode=0` 并正常启动。
+
+### 本地代码签名（`desktop\scripts\sign-local.ps1`）
+
+```powershell
+# 首次：生成自签代码签名证书 → 导入 当前用户\Root 与 \TrustedPublisher → 签名
+& D:\IDE\llm-gateway-rust\desktop\scripts\sign-local.ps1 -Files @("D:\...\a.exe","D:\...\b.exe")
+# 撤销信任
+& ...\sign-local.ps1 -RemoveTrust
+```
+
+- 证书：`CN=LLM Gateway Rust (Local Build), O=LLM Gateway Rust, C=CN`，RSA-3072 / SHA-256 / 5 年，指纹 `9AAEEC2D1675A6D328DFB3F20A546F62A455FB31`。
+- 私钥：`C:\Users\xuexu\AppData\Local\llm-gateway-rust-signing\local-code-signing.pfx`（口令在同目录 `.pass`）。
+- 签名后 `Get-AuthenticodeSignature` → **Status=Valid**（链到本机已信任的根）。
+- ⚠ **只在本机有效**。对外分发（别人机器）仍会被 SmartScreen 拦——那需要正规 OV/EV 代码签名证书。给用户的说明里要讲清这一点。
+
+### 内存对比（空闲稳态，同一台机，同样 4 个外壳进程）
+
+脚本：`scripts\measure-mem.ps1 -Label <名> -Exe <exe> -EngineHint <关键字> [int] -WarmupSeconds`（按 `ExecutablePath` 落在应用目录内归属进程）。
+
+| 项 | Node 1.1.1 | Rust 1.1.1 |
+| --- | --- | --- |
+| 外壳 4 进程 WS / 私有 | 421.8 / 218.3 MB | 424.3 / 222.6 MB |
+| **引擎 WS** | **94.2 MB** | **7.2 MB** |
+| **引擎私有** | **26.3 MB** | **1.5 MB** |
+| 引擎线程 / 句柄 | 12 / 250 | 8 / 112 |
+| **总计 WS / 私有 / 线程** | **516 MB / 244.6 MB / 123** | **431.5 MB / 224.1 MB / 118** |
+
+结论：外壳不变（本来就是同一个 Electron），**引擎侧常驻内存降到约 1/13，私有内存约 1/17.5**，整机 −84.5 MB（−16.4%）。
+
 ## 打包（重要：必须在干净目录里打包）
 
 `electron-builder` 生成 NSIS 卸载器时会**运行**刚打出来的安装包；如果工程位于 `D:\IDE\dsh` 这棵树下，Electron 子进程会被系统拦掉（见下「环境坑」），打包直接失败 `Exit code: 2`。
@@ -92,7 +142,7 @@ robocopy D:\IDE\llm-gateway-rust\desktop $dst /E /XD dist node_modules data
 cmd /c mklink /J "$dst\node_modules" "D:\IDE\dsh\llm-gateway\node_modules"
 Copy-Item D:\IDE\llm-gateway-rust\desktop\engine\llm-gateway-rust.exe "$dst\engine\" -Force
 cd $dst
-node node_modules\electron-builder\cli.js --win nsis portable
+node node_modules\electron-builder\cli.js --win nsis portable zip
 ```
 
 产物：`dist\LLMGateway-Setup-1.1.1-rust-x64.exe`（≈110 MB）、`dist\LLMGateway-Portable-1.1.1-rust-x64.exe`（≈110 MB）。
@@ -111,6 +161,13 @@ node node_modules\electron-builder\cli.js --win nsis portable
 - ⚠ WorkBuddy 凭据是静态加密格式，Node 靠 Electron `WorkBuddyShareTarget.exe` 解封；Rust 版不内嵌 Electron，只能 apiKey 直填或明文 keyfile。
 - ⚠ 重建前 `Get-Process -Name "llm-gateway-rust" | Stop-Process -Force`，否则 `failed to remove file ... (os error 5)`。
 - ⚠ 起后台进程必须 `Start-Process ... -RedirectStandardOutput/-RedirectStandardError`。
+- ⚠ **不要在 `D:\IDE\llm-gateway-rust\desktop\` 之下运行任何 Electron / NSIS 产物**（含 `dist`、`dist2` 和新建的子目录 `a`）：
+  - Electron 直接跑 → `ExitCode=-2147483645`（0x80000003 STATUS_BREAKPOINT）
+  - 便携版 → `NSIS Error: Error writing temporary file. Make sure your temp folder is valid.`
+  - 同一份文件复制到 `D:\IDE\llm-gateway-rust\pkg`、`D:\IDE\zz-*`、`D:\IDE\lgw-*`、`%TEMP%\*` 立刻正常（已反复对照）。产物本身无问题（`7za t` 校验 `app-64.7z` 通过）。
+  - 因此：**验证、打包、交付一律放到 `D:\IDE\llm-gateway-rust` 之外**；最终交付目录 `D:\LLM-Gateway-Rust-1.1.1\`。
+- ⚠ 清理 `desktop\node_modules` 这个 junction 要用 `cmd /c rmdir "<path>"`，别用 `Remove-Item -Recurse`（会删到 `D:\IDE\dsh\llm-gateway\node_modules` 的真实内容）。
+- ⚠ `desktop\dist` 里那份 `LLMGateway-*.exe` 是**高压缩**手动重建版（113 MB）；`build` 块里没有 `compression` 配置，正常 `--win nsis portable zip` 出的是默认压缩版（115 MB，解压快得多）。
 - ⚠ `desktop\dist\win-unpacked` 是**整目录**产物：只拷 `*.exe` 到 `dist\` 并不会更新里面的 `resources\app.asar`。验证新代码必须
   `robocopy <构建目录>\dist\win-unpacked <工程>\dist\win-unpacked /MIR`。曾因此拿旧 asar 测了半天、误判「修复无效」。
 - ⚠ 在构建目录里跑 `asar.js extract-file src/datadir.js` 会把解出来的**旧文件**写回 `src\`，覆盖你刚同步过去的源码副本；要解包请解到独立目录。
