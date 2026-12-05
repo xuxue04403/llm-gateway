@@ -1,0 +1,1119 @@
+//! HTTP 服务：路由、鉴权、回环守卫。
+
+use crate::accounts::{credentials_of, has_credential, AccountPool};
+use crate::config::Config;
+use crate::headers::{upstream_base, upstream_request_headers};
+use crate::freebuff;
+use crate::log::gwlog;
+use crate::models::{logical_model_names, needs_catalog, supports_vision};
+use crate::router::candidates_for;
+use crate::sse::AnthropicStream;
+use crate::state::State;
+use crate::translate;
+use crate::usage;
+use axum::body::Body;
+use axum::extract::State as AxState;
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// 请求体上限：16MB
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// `dsh-gateway-change-me` 这类公开占位值一律判伪
+const PLACEHOLDER_KEYS: &[&str] = &["dsh-gateway-change-me", "change-me", "dsh-gateway-xxxxxxxx"];
+
+pub struct App {
+    pub cfg: Config,
+    pub state: State,
+    pub accounts: AccountPool,
+    pub http: reqwest::Client,
+}
+
+pub type Shared = Arc<App>;
+
+pub fn build(cfg: Config) -> Shared {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .connect_timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(30));
+
+    if let Some(proxy) = cfg.proxy.as_ref() {
+        let enabled = proxy.enabled.unwrap_or(true);
+        if enabled {
+            if let Some(u) = proxy.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                match reqwest::Proxy::all(u) {
+                    Ok(p) => {
+                        let p = if proxy.no_proxy.is_empty() {
+                            p
+                        } else {
+                            p.no_proxy(reqwest::NoProxy::from_string(
+                                &proxy.no_proxy.join(","),
+                            ))
+                        };
+                        builder = builder.proxy(p);
+                        gwlog!("代理已启用：{}", mask_proxy(u));
+                    }
+                    Err(e) => gwlog!("代理地址无效，将直连：{e}"),
+                }
+            }
+        }
+    }
+
+    let http = builder.build().unwrap_or_default();
+    Arc::new(App {
+        cfg,
+        state: State::new(),
+        accounts: AccountPool::new(),
+        http,
+    })
+}
+
+fn mask_proxy(u: &str) -> String {
+    if let Some(at) = u.find('@') {
+        if let Some(scheme_end) = u.find("://") {
+            return format!("{}://***{}", &u[..scheme_end], &u[at..]);
+        }
+        return format!("***{}", &u[at..]);
+    }
+    u.to_string()
+}
+
+pub fn router(app: Shared) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/reset-cooldowns", post(reset_cooldowns))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/messages", post(messages))
+        .route("/v1/responses", post(chat))
+        .fallback(not_found)
+        .with_state(app)
+}
+
+// ---------------- 守卫 ----------------
+
+fn host_is_loopback(headers: &HeaderMap) -> bool {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    hostname_is_loopback(host)
+}
+
+fn hostname_is_loopback(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() {
+        return false;
+    }
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        // [::1]:3091
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.split(':').next().unwrap_or("")
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn origin_is_loopback(headers: &HeaderMap) -> bool {
+    let o = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    if o.is_empty() {
+        return true;
+    }
+    let host = o
+        .split("://")
+        .nth(1)
+        .unwrap_or(o)
+        .split('/')
+        .next()
+        .unwrap_or("");
+    hostname_is_loopback(host)
+}
+
+fn authorized(cfg: &Config, headers: &HeaderMap) -> bool {
+    let expect = cfg.api_key.as_deref().unwrap_or("").trim().to_string();
+    if expect.len() < 16 {
+        return false;
+    }
+    if PLACEHOLDER_KEYS
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(&expect))
+    {
+        return false;
+    }
+    let given = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let v = v.trim();
+            if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") {
+                Some(v[7..].trim().to_string())
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.trim().to_string())
+        })
+        .unwrap_or_default();
+    if given.is_empty() {
+        return false;
+    }
+    constant_time_eq(given.as_bytes(), expect.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn json_resp(status: StatusCode, body: &Value) -> Response {
+    let text = serde_json::to_string(body).unwrap_or_else(|_| "{}".into());
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Body::from(text))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn anthropic_error(status: StatusCode, kind: &str, message: &str) -> Response {
+    json_resp(
+        status,
+        &json!({ "type": "error", "error": { "type": kind, "message": message } }),
+    )
+}
+
+async fn read_body(body: Body) -> Result<Bytes, String> {
+    let mut stream = body.into_data_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("读请求体失败：{e}"))?;
+        if buf.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err("BODY_TOO_LARGE".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
+}
+
+fn inbound_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in headers.iter() {
+        if let Ok(s) = v.to_str() {
+            out.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+        }
+    }
+    out
+}
+
+// ---------------- handlers ----------------
+
+async fn health(AxState(app): AxState<Shared>) -> Response {
+    let accounts = app.accounts.snapshot(&app.cfg.providers);
+    let proxy = app
+        .cfg
+        .proxy
+        .as_ref()
+        .and_then(|p| p.url.as_deref().map(mask_proxy))
+        .map(|u| json!({ "enabled": true, "url": u }))
+        .unwrap_or_else(|| json!({ "enabled": false }));
+    json_resp(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "engine": "rust",
+            "version": env!("CARGO_PKG_VERSION"),
+            "uptimeSec": app.state.started_at.elapsed().as_secs(),
+            "providers": app.cfg.providers_for_model().len(),
+            "accounts": accounts,
+            "modelBreaker": app.state.breaker_snapshot(),
+            "proxy": proxy,
+            "usage": usage::totals(),
+            "guards": {
+                "loopGuard": 0,
+                "toolLoop": 0,
+                "roomy": 0,
+                "enabled": { "loopGuard": false, "toolLoop": false, "roomy": false }
+            }
+        }),
+    )
+}
+
+async fn reset_cooldowns(AxState(app): AxState<Shared>, headers: HeaderMap) -> Response {
+    if !authorized(&app.cfg, &headers) {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            &crate::quirks::error_body("invalid or missing API key"),
+        );
+    }
+    let accounts = app.accounts.reset();
+    let breakers = app.state.reset_all();
+    gwlog!("[reset] 一键恢复：清空账户冷却 {accounts} 条、模型熔断 {breakers} 个");
+    json_resp(
+        StatusCode::OK,
+        &json!({ "ok": true, "cleared": { "accounts": accounts, "breakers": breakers } }),
+    )
+}
+
+async fn not_found() -> Response {
+    json_resp(
+        StatusCode::NOT_FOUND,
+        &crate::quirks::error_body("not found"),
+    )
+}
+
+/// GET /v1/models —— 合并去重、按名字排序。
+async fn models(AxState(app): AxState<Shared>, headers: HeaderMap) -> Response {
+    if !host_is_loopback(&headers) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            &crate::quirks::error_body(
+                "gateway only accepts requests addressed to loopback (Host must be 127.0.0.1 / localhost / [::1])",
+            ),
+        );
+    }
+    if !authorized(&app.cfg, &headers) {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            &crate::quirks::error_body("invalid or missing API key"),
+        );
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut rows: Vec<Value> = Vec::new();
+    let created = chrono::Utc::now().timestamp();
+    for p in app.cfg.providers_for_model() {
+        // Freebuff 走本机登录态 / FREEBUFF_TOKEN，不依赖配置里的 apiKey
+        let ok = if crate::freebuff_client::Lane::matches(p) {
+            crate::freebuff_client::has_credential(p)
+        } else {
+            has_credential(p)
+        };
+        if !ok {
+            gwlog!(
+                "/v1/models 跳过 {}：没有任何凭据来源（未填 apiKey / apiKeys / accounts）",
+                p.id
+            );
+            continue;
+        }
+        for name in logical_model_names(p) {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let vision = supports_vision(p, &name);
+            let mut row = json!({
+                "id": name,
+                "object": "model",
+                "created": created,
+                "owned_by": p.id,
+                "type": "model",
+                "display_name": name,
+            });
+            if vision {
+                row["input"] = json!(["text", "image"]);
+            }
+            rows.push(row);
+        }
+        let _ = needs_catalog(p);
+    }
+    rows.sort_by(|a, b| {
+        a["id"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["id"].as_str().unwrap_or(""))
+    });
+    json_resp(StatusCode::OK, &json!({ "object": "list", "data": rows }))
+}
+
+/// POST /v1/chat/completions 与 /v1/responses —— 原样转发（OpenAI 协议）。
+async fn chat(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body) -> Response {
+    if !host_is_loopback(&headers) {
+        return json_resp(
+            StatusCode::FORBIDDEN,
+            &crate::quirks::error_body("gateway only accepts requests addressed to loopback"),
+        );
+    }
+    if !authorized(&app.cfg, &headers) {
+        return json_resp(
+            StatusCode::UNAUTHORIZED,
+            &crate::quirks::error_body("invalid or missing API key"),
+        );
+    }
+    let bytes = match read_body(body).await {
+        Ok(b) => b,
+        Err(e) if e == "BODY_TOO_LARGE" => {
+            return json_resp(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &crate::quirks::error_body("request body too large"),
+            )
+        }
+        Err(e) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                &crate::quirks::error_body(&e),
+            )
+        }
+    };
+    let req_body: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                &crate::quirks::error_body(&format!("invalid JSON body: {e}")),
+            )
+        }
+    };
+    forward_openai(&app, &headers, req_body, "/chat/completions").await
+}
+
+/// POST /v1/messages —— Anthropic 协议进、按候选供应商协议出。
+async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body) -> Response {
+    if !host_is_loopback(&headers) {
+        return anthropic_error(
+            StatusCode::FORBIDDEN,
+            "invalid_request_error",
+            "gateway only accepts requests addressed to loopback",
+        );
+    }
+    if !authorized(&app.cfg, &headers) {
+        return anthropic_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid x-api-key",
+        );
+    }
+    let bytes = match read_body(body).await {
+        Ok(b) => b,
+        Err(e) if e == "BODY_TOO_LARGE" => {
+            return anthropic_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                "request body too large",
+            )
+        }
+        Err(e) => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &e,
+            )
+        }
+    };
+    let body: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("invalid JSON body: {e}"),
+            )
+        }
+    };
+    let raw_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if raw_model.is_empty() {
+        return anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "model is required",
+        );
+    }
+    // 客户端可能带 "[1m]" 这类后缀，清掉
+    let model = clean_model_name(&raw_model);
+    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    gwlog!("[call] {model} messages stream={stream}");
+
+    let candidates = candidates_for(&app.cfg, &model, body_has_image(&body));
+    let mut last_err: Option<(StatusCode, String)> = None;
+    for cand in candidates {
+        let Some(provider) = app
+            .cfg
+            .providers
+            .iter()
+            .find(|p| p.id == cand.provider_id)
+            .cloned()
+        else {
+            continue;
+        };
+        if app.state.breaker_is_open(&provider.id, &model) {
+            gwlog!("skip {} (breaker open)", provider.id);
+            continue;
+        }
+        let creds = credentials_of(&provider);
+        if creds.is_empty() && !crate::freebuff_client::Lane::matches(&provider) {
+            gwlog!("provider {} 凭据不可用", provider.id);
+            last_err = Some((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("provider {} 没有可用凭据", provider.id),
+            ));
+            continue;
+        }
+        let cred_value = creds
+            .first()
+            .map(|c| c.value.clone())
+            .unwrap_or_default();
+        let is_openai = provider
+            .protocol
+            .as_deref()
+            .unwrap_or("openai-chat")
+            .eq_ignore_ascii_case("openai-chat");
+
+        let started = Instant::now();
+        let result = if is_openai {
+            forward_anthropic_via_openai(
+                &app,
+                &provider,
+                &cred_value,
+                &model,
+                &cand.upstream_model,
+                &body,
+                stream,
+            )
+            .await
+        } else {
+            forward_anthropic_passthrough(
+                &app,
+                &provider,
+                &cred_value,
+                &headers,
+                &model,
+                &body,
+                stream,
+            )
+            .await
+        };
+        match result {
+            Ok(resp) => {
+                app.state.record_success(&provider.id, &model);
+                gwlog!(
+                    "[call] {model} {} status=ok stream={} dur={}ms",
+                    provider.id,
+                    stream as u8,
+                    started.elapsed().as_millis()
+                );
+                return resp;
+            }
+            Err((status, msg)) => {
+                let rate_limited = status == StatusCode::TOO_MANY_REQUESTS;
+                app.state
+                    .record_failure(&provider.id, &model, &msg, rate_limited);
+                gwlog!(
+                    "[call] {model} {} status={} dur={}ms err={}",
+                    provider.id,
+                    status.as_u16(),
+                    started.elapsed().as_millis(),
+                    msg
+                );
+                last_err = Some((status, msg));
+            }
+        }
+    }
+
+    let (status, msg) = last_err.unwrap_or((
+        StatusCode::NOT_FOUND,
+        format!(
+            "model \"{model}\" is not offered by any configured provider — 请检查网关配置里该模型所属供应商的 models 列表"
+        ),
+    ));
+    anthropic_error(status, "api_error", &msg)
+}
+
+fn clean_model_name(raw: &str) -> String {
+    // 去掉尾部的 "[...]"
+    if let Some(idx) = raw.rfind('[') {
+        if raw.ends_with(']') {
+            let cleaned = raw[..idx].trim();
+            if !cleaned.is_empty() {
+                return cleaned.to_string();
+            }
+        }
+    }
+    raw.trim().to_string()
+}
+
+fn body_has_image(body: &Value) -> bool {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .map(|msgs| {
+            msgs.iter().any(|m| match m.get("content") {
+                Some(Value::Array(blocks)) => blocks.iter().any(|b| {
+                    b.get("type").and_then(Value::as_str) == Some("image")
+                        || b.get("type").and_then(Value::as_str) == Some("image_url")
+                }),
+                _ => false,
+            })
+        })
+        .unwrap_or(false)
+}
+
+// ---------------- 转发 ----------------
+
+/// Anthropic 客户端 → OpenAI 上游。
+async fn forward_anthropic_via_openai(
+    app: &Shared,
+    provider: &crate::config::Provider,
+    api_key: &str,
+    logical_model: &str,
+    upstream_model: &str,
+    body: &Value,
+    want_stream: bool,
+) -> Result<Response, (StatusCode, String)> {
+    let mut oa = translate::anthropic_to_openai_request(body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    oa["model"] = json!(upstream_model);
+    if want_stream {
+        oa["stream"] = json!(true);
+        oa["stream_options"] = json!({ "include_usage": true });
+    }
+
+    // 供应商 quirks
+    if provider.has_quirk("stringify-tool-choice") {
+        if let Some(tc) = oa.get("tool_choice").cloned() {
+            if tc.is_object() {
+                if let Some(n) = tc.get("function").and_then(|f| f.get("name")) {
+                    oa["tool_choice"] = json!({ "type": "function", "function": { "name": n } });
+                }
+            }
+        }
+    }
+
+    // WorkBuddy 的 system 身份句必须改写，否则 400 / 11128
+    if provider.id == "workbuddy" || provider.auth.as_deref() == Some("workbuddy") {
+        let hits = crate::quirks::rewrite_host_identity(&mut oa);
+        if hits > 0 {
+            gwlog!("workbuddy 渠道身份改写：{hits} 处宿主身份句已替换");
+        }
+    }
+
+    let base = upstream_base(provider.base_url.as_deref().unwrap_or(""));
+    if base.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("provider {} 缺少 baseURL", provider.id),
+        ));
+    }
+    let url = format!("{base}/chat/completions");
+
+    let empty_inbound = std::collections::BTreeMap::new();
+    let mut rb;
+    if crate::freebuff_client::Lane::matches(provider) {
+        // Freebuff：最后一公里装饰（注入 metadata + 设备签名 + 精确头集合）
+        let decorated = crate::freebuff_client::decorate(provider, &app.http, "/chat/completions", &oa)
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        let url = format!(
+            "{}{}",
+            freebuff::host_of(provider.base_url.as_deref().unwrap_or("")),
+            freebuff::api_path("/chat/completions")
+        );
+        rb = app.http.post(&url).json(&decorated.body);
+        for (k, v) in &decorated.headers {
+            rb = rb.header(k.as_str(), v.as_str());
+        }
+    } else {
+        let hdrs = upstream_request_headers(&empty_inbound, api_key, &app.cfg, provider, false);
+        rb = app.http.post(&url).json(&oa);
+        for (k, v) in &hdrs {
+            rb = rb.header(k.as_str(), v.as_str());
+        }
+        for (k, v) in crate::quirks::static_provider_headers(&provider.id) {
+            rb = rb.header(k, v);
+        }
+    }
+
+    let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
+    let resp = tokio::time::timeout(timeout, rb.send())
+        .await
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, format!("{} 超时", provider.id)))?
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("{} 连接失败：{e}", provider.id)))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err((
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            format!(
+                "upstream {} {}",
+                provider.id,
+                truncate(&text, 400)
+            ),
+        ));
+    }
+
+    if want_stream {
+        Ok(anthropic_stream_response(resp, logical_model))
+    } else {
+        let ctype = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("读上游响应失败：{e}")))?;
+        // 上游只给 SSE（freebuff 恒为流式）：先聚合回一条 chat.completion 再翻译。
+        // 直接 serde 解析 SSE 文本会失败，客户端拿到 502 而日志只写"非 JSON"。
+        let json_in: Value = if ctype.to_ascii_lowercase().contains("event-stream")
+            || text.starts_with("data:")
+        {
+            translate::aggregate_openai_sse(&text).map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("上游流被截断：{e}"),
+                )
+            })?
+        } else {
+            serde_json::from_str(&text).map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("上游返回非 JSON：{e} / {}", truncate(&text, 200)),
+                )
+            })?
+        };
+        let fallback_in = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|m| translate::estimate_tokens(&serde_json::to_string(m).unwrap_or_default()))
+            .unwrap_or(0);
+        let out = translate::openai_to_anthropic_message(&json_in, logical_model, fallback_in);
+        Ok(json_resp(StatusCode::OK, &out))
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// 把上游 OpenAI SSE 流包成 Anthropic SSE 响应。
+fn anthropic_stream_response(resp: reqwest::Response, model: &str) -> Response {
+    let stream = resp.bytes_stream().map(move |chunk| {
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(_) => return Err(std::io::Error::other("upstream stream error")),
+        };
+        Ok::<Bytes, std::io::Error>(chunk)
+    });
+
+    let mut translator = AnthropicStream::new(model);
+    let body_stream = futures_util::stream::unfold(
+        (stream, translator, String::new(), false),
+        |(mut stream, mut tr, mut buf, done)| async move {
+            if done {
+                return None;
+            }
+            loop {
+                // 先看缓冲区里有没有完整的一行
+                if let Some(pos) = buf.find('\n') {
+                    let line: String = buf.drain(..=pos).collect();
+                    let line = line.trim_end_matches(['\r', '\n']).to_string();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Some(rest) = line.strip_prefix("data:") {
+                        let data = rest.trim();
+                        if data == "[DONE]" {
+                            let tail = tr.finish();
+                            return Some((
+                                Ok::<Bytes, std::io::Error>(Bytes::from(tail)),
+                                (stream, tr, buf, true),
+                            ));
+                        }
+                        if let Ok(v) = serde_json::from_str::<Value>(data) {
+                            let out = tr.push(&v);
+                            if !out.is_empty() {
+                                return Some((
+                                    Ok(Bytes::from(out)),
+                                    (stream, tr, buf, false),
+                                ));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                match stream.next().await {
+                    Some(Ok(c)) => buf.push_str(&String::from_utf8_lossy(&c)),
+                    Some(Err(e)) => {
+                        let tail = tr.finish();
+                        let _ = e;
+                        return Some((
+                            Ok(Bytes::from(tail)),
+                            (stream, tr, buf, true),
+                        ));
+                    }
+                    None => {
+                        let tail = tr.finish();
+                        return Some((
+                            Ok(Bytes::from(tail)),
+                            (stream, tr, buf, true),
+                        ));
+                    }
+                }
+            }
+        },
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CONNECTION, "keep-alive")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Body::from_stream(body_stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Anthropic 客户端 → Anthropic 上游，原样透传。
+async fn forward_anthropic_passthrough(
+    app: &Shared,
+    provider: &crate::config::Provider,
+    api_key: &str,
+    headers: &HeaderMap,
+    logical_model: &str,
+    body: &Value,
+    want_stream: bool,
+) -> Result<Response, (StatusCode, String)> {
+    let base = upstream_base(provider.base_url.as_deref().unwrap_or(""));
+    if base.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("provider {} 缺少 baseURL", provider.id),
+        ));
+    }
+    let url = format!("{base}/messages");
+    let mut out = body.clone();
+    out["model"] = json!(logical_model);
+    if want_stream {
+        out["stream"] = json!(true);
+    }
+    let inbound = inbound_headers(headers);
+    let hdrs = upstream_request_headers(&inbound, api_key, &app.cfg, provider, true);
+    let mut rb = app.http.post(&url).json(&out);
+    for (k, v) in &hdrs {
+        rb = rb.header(k.as_str(), v.as_str());
+    }
+    let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
+    let resp = tokio::time::timeout(timeout, rb.send())
+        .await
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, format!("{} 超时", provider.id)))?
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("{} 连接失败：{e}", provider.id)))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err((
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            format!("upstream {} {}", provider.id, truncate(&text, 400)),
+        ));
+    }
+    if want_stream {
+        Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(Body::from_stream(resp.bytes_stream()))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
+    } else {
+        let text = resp.text().await.unwrap_or_default();
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Ok(json_resp(StatusCode::OK, &v))
+    }
+}
+
+/// OpenAI 客户端 → OpenAI 上游，原样转发（带 failover）。
+async fn forward_openai(
+    app: &Shared,
+    headers: &HeaderMap,
+    mut body: Value,
+    upstream_path: &str,
+) -> Response {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if model.is_empty() {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            &crate::quirks::error_body("model is required"),
+        );
+    }
+    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let has_image = body_has_image_openai(&body);
+    let started = Instant::now();
+
+    let mut candidates = candidates_for(&app.cfg, &model, has_image);
+    if app.cfg.routing.as_deref() == Some("round-robin") && candidates.len() > 1 {
+        let n = app.state.next_rr(&model) as usize;
+        let start = n % candidates.len();
+        candidates.rotate_left(start);
+    }
+    if candidates.is_empty() {
+        return json_resp(
+            StatusCode::NOT_FOUND,
+            &crate::quirks::error_body(&format!(
+                "model \"{model}\" is not offered by any configured provider — 请检查网关配置里该模型所属供应商的 models 列表"
+            )),
+        );
+    }
+
+    let mut last: Option<(StatusCode, String)> = None;
+    for cand in &candidates {
+        let Some(provider) = app.cfg.providers.iter().find(|p| p.id == cand.provider_id) else {
+            continue;
+        };
+        if app.state.breaker_is_open(&provider.id, &model) {
+            gwlog!("skip {} (breaker open)", provider.id);
+            continue;
+        }
+        let creds = credentials_of(provider);
+        if creds.is_empty() && !crate::freebuff_client::Lane::matches(provider) {
+            gwlog!("provider {} 凭据不可用", provider.id);
+            continue;
+        }
+        let cred_value = creds.first().map(|c| c.value.clone()).unwrap_or_default();
+
+        body["model"] = json!(cand.upstream_model);
+        let base = upstream_base(provider.base_url.as_deref().unwrap_or(""));
+        if base.is_empty() {
+            continue;
+        }
+        // Freebuff 的路径前缀是 /api/v1，不是 /v1
+        let url = if crate::freebuff_client::Lane::matches(provider) {
+            format!(
+                "{}{}",
+                freebuff::host_of(provider.base_url.as_deref().unwrap_or("")),
+                freebuff::api_path(upstream_path)
+            )
+        } else {
+            format!("{base}{upstream_path}")
+        };
+        let inbound = inbound_headers(headers);
+        let mut rb;
+        if crate::freebuff_client::Lane::matches(provider) {
+            let decorated =
+                match crate::freebuff_client::decorate(provider, &app.http, upstream_path, &body)
+                    .await
+                {
+                    Ok(d) => d,
+                    Err(e) => {
+                        gwlog!("freebuff 装饰失败：{e}");
+                        app.state.record_failure(&provider.id, &model, &e, false);
+                        last = Some((StatusCode::SERVICE_UNAVAILABLE, e));
+                        continue;
+                    }
+                };
+            rb = app.http.post(&url).json(&decorated.body);
+            for (k, v) in &decorated.headers {
+                rb = rb.header(k.as_str(), v.as_str());
+            }
+        } else {
+            let hdrs = upstream_request_headers(&inbound, &cred_value, &app.cfg, provider, false);
+            rb = app.http.post(&url).json(&body);
+            for (k, v) in &hdrs {
+                rb = rb.header(k.as_str(), v.as_str());
+            }
+            for (k, v) in crate::quirks::static_provider_headers(&provider.id) {
+                rb = rb.header(k, v);
+            }
+        }
+
+        let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
+        let send = tokio::time::timeout(timeout, rb.send()).await;
+        let resp = match send {
+            Err(_) => {
+                let msg = format!("{} 超时", provider.id);
+                app.state.record_failure(&provider.id, &model, &msg, false);
+                last = Some((StatusCode::GATEWAY_TIMEOUT, msg));
+                continue;
+            }
+            Ok(Err(e)) => {
+                let msg = format!("{} 连接失败：{e}", provider.id);
+                app.state.record_failure(&provider.id, &model, &msg, false);
+                last = Some((StatusCode::BAD_GATEWAY, msg));
+                continue;
+            }
+            Ok(Ok(r)) => r,
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let msg = format!("upstream {} {}", provider.id, truncate(&text, 400));
+            let rate = status.as_u16() == 429;
+            app.state.record_failure(&provider.id, &model, &msg, rate);
+            last = Some((
+                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+                msg,
+            ));
+            continue;
+        }
+
+        app.state.record_success(&provider.id, &model);
+        app.state.requests_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        gwlog!(
+            "[call] {} {} status=ok stream={} dur={}ms from={}",
+            model,
+            provider.id,
+            stream as u8,
+            started.elapsed().as_millis(),
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("local")
+        );
+        usage::record(&model, &provider.id, "ok", started.elapsed().as_millis() as u64, 0, 0);
+
+        if stream {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::from_stream(resp.bytes_stream()))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        // 客户端要非流式、上游却回 SSE（freebuff / opencode / codex 这类"只接受流式"的车道）：
+        // 必须自己把流收完聚合成一条完整 JSON，否则原样透传会让客户端拿到 200 + 空 body。
+        let ctype = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let text = resp.text().await.unwrap_or_default();
+        if ctype.to_ascii_lowercase().contains("event-stream") || text.starts_with("data:") {
+            return match crate::translate::aggregate_openai_sse(&text) {
+                Ok(v) => json_resp(StatusCode::OK, &v),
+                Err(reason) => json_resp(
+                    StatusCode::BAD_GATEWAY,
+                    &json!({ "error": { "message": reason, "type": "upstream_truncated" } }),
+                ),
+            };
+        }
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if v.is_null() {
+            return json_resp(
+                StatusCode::BAD_GATEWAY,
+                &crate::quirks::error_body(&format!("上游返回非 JSON：{}", truncate(&text, 200))),
+            );
+        }
+        return json_resp(StatusCode::OK, &v);
+    }
+
+    let (status, msg) = last.unwrap_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("model \"{model}\" 的所有候选都不可用"),
+    ));
+    usage::record(&model, "-", "fail", started.elapsed().as_millis() as u64, 0, 0);
+    json_resp(status, &crate::quirks::error_body(&msg))
+}
+
+fn body_has_image_openai(body: &Value) -> bool {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .map(|msgs| {
+            msgs.iter().any(|m| match m.get("content") {
+                Some(Value::Array(parts)) => parts
+                    .iter()
+                    .any(|p| p.get("type").and_then(Value::as_str) == Some("image_url")),
+                _ => false,
+            })
+        })
+        .unwrap_or(false)
+}
+
+#[allow(dead_code)]
+fn method_of(m: &Method) -> &Method {
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_hosts() {
+        assert!(hostname_is_loopback("127.0.0.1:3091"));
+        assert!(hostname_is_loopback("localhost:3091"));
+        assert!(hostname_is_loopback("[::1]:3091"));
+        assert!(!hostname_is_loopback("evil.com"));
+        assert!(!hostname_is_loopback(""));
+    }
+
+    #[test]
+    fn clean_model_suffix() {
+        assert_eq!(clean_model_name("deepseek-v4.1-flash[1m]"), "deepseek-v4.1-flash");
+        assert_eq!(clean_model_name("glm-5.3"), "glm-5.3");
+        // 整串都是 "[x]" 时没有可用的前缀，原样保留
+        assert_eq!(clean_model_name("[x]"), "[x]");
+    }
+
+    #[test]
+    fn auth_rejects_placeholder_and_short() {
+        let mut cfg = Config::default();
+        cfg.api_key = Some("dsh-gateway-change-me".into());
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, "Bearer dsh-gateway-change-me".parse().unwrap());
+        assert!(!authorized(&cfg, &h));
+
+        cfg.api_key = Some("short".into());
+        assert!(!authorized(&cfg, &h));
+    }
+
+    #[test]
+    fn auth_accepts_matching_key() {
+        let mut cfg = Config::default();
+        cfg.api_key = Some("0123456789abcdef0123".into());
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            "Bearer 0123456789abcdef0123".parse().unwrap(),
+        );
+        assert!(authorized(&cfg, &h));
+        // x-api-key 也认
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-api-key", "0123456789abcdef0123".parse().unwrap());
+        assert!(authorized(&cfg, &h2));
+        // 错的 Key 必须拒
+        let mut h3 = HeaderMap::new();
+        h3.insert(header::AUTHORIZATION, "Bearer wrong-key-here-000".parse().unwrap());
+        assert!(!authorized(&cfg, &h3));
+    }
+
+    #[test]
+    fn origin_check() {
+        let mut h = HeaderMap::new();
+        assert!(origin_is_loopback(&h)); // 没有 Origin = 不是浏览器
+        h.insert(header::ORIGIN, "http://127.0.0.1:60162".parse().unwrap());
+        assert!(origin_is_loopback(&h));
+        h.insert(header::ORIGIN, "https://evil.com".parse().unwrap());
+        assert!(!origin_is_loopback(&h));
+    }
+}

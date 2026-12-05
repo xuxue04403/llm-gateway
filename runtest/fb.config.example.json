@@ -1,0 +1,34 @@
+{
+  "port": 3200,
+  "apiKey": "sk-local-test-key",
+  "clientUA": "claude-cli/2.0.0 (external, cli)",
+  "routing": "failover",
+  "providers": [
+    {
+      "id": "freebuff",
+      "baseURL": "http://127.0.0.1:3299",
+      "models": [
+        {
+          "id": "deepseek-v4.1-flash-efficient",
+          "as": "deepseek-v4.1-flash",
+          "vision": true
+        },
+        {
+          "id": "deepseek-v4.1-flash-fast",
+          "as": "deepseek-v4.1-flash",
+          "vision": true
+        }
+      ],
+      "priority": 1,
+      "enabled": true,
+      "auth": "freebuff",
+      "protocol": "openai-chat"
+    }
+  ],
+  "clientProfile": "claude",
+  "proxy": {
+    "enabled": false,
+    "url": "http://127.0.0.1:7890",
+    "noProxy": ["127.0.0.1", "localhost", "::1"]
+  }
+}

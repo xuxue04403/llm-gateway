@@ -1,0 +1,51 @@
+[package]
+name = "llm-gateway-rust"
+version = "1.1.1"
+edition = "2021"
+description = "DSH Model Gateway — Rust engine (isolated rewrite of llm-gateway v1.1.1)"
+license = "MIT"
+
+[[bin]]
+name = "llm-gateway-rust"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = ["macros"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors"] }
+http-body-util = "0.1"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+# 用 Windows 原生 Schannel（native-tls 是纯 Rust 绑定），避开 ring/aws-lc 需要的 C 工具链
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "native-tls",
+    "gzip",
+    "brotli",
+    "deflate",
+    "socks",
+    "charset",
+    "http2",
+] }
+futures-util = "0.3"
+tokio-stream = "0.1"
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+ed25519-dalek = "2"
+rand = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+url = "2"
+percent-encoding = "2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+
