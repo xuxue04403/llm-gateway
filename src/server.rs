@@ -239,6 +239,27 @@ async fn health(AxState(app): AxState<Shared>) -> Response {
         .and_then(|p| p.url.as_deref().map(mask_proxy))
         .map(|u| json!({ "enabled": true, "url": u }))
         .unwrap_or_else(|| json!({ "enabled": false }));
+    // egress：Node 版这里回 outletStatus()（多出口轮换状态）。Rust 版只支持单出口
+    // （proxy.url），没有 outlets 列表也没有 outletCooldown —— 但字段**必须存在**：
+    // dashboard.js:355 的 doResetCooldowns 会读 `cleared.egress`，缺字段会显示 undefined。
+    //
+    // ⚠ 形状必须与 Node 一致：{count, active, cooling[]}。
+    // ⚠ `active` 必须已脱敏 —— /health 免鉴权，本机任意进程都能读；Node 曾漏掩 outletStatus().active，
+    //   配 `http://user:SuperSecret123@…` 时明文口令直接外泄（见 model-gateway.mjs maskOutletUrl 注释）。
+    //   这里复用同一个 mask_proxy，且没有 outlets 时回落到 proxy.url（Node 同款回落），
+    //   否则会谎报"直连"。
+    let egress_active = app
+        .cfg
+        .proxy
+        .as_ref()
+        .filter(|p| p.enabled.unwrap_or(true))
+        .and_then(|p| p.url.as_deref())
+        .map(mask_proxy);
+    let egress = json!({
+        "count": if egress_active.is_some() { 1 } else { 0 },
+        "active": egress_active,
+        "cooling": [],
+    });
     json_resp(
         StatusCode::OK,
         &json!({
@@ -250,6 +271,7 @@ async fn health(AxState(app): AxState<Shared>) -> Response {
             "accounts": accounts,
             "modelBreaker": app.state.breaker_snapshot(),
             "proxy": proxy,
+            "egress": egress,
             "usage": usage::totals(),
             "guards": {
                 "loopGuard": 0,
@@ -273,7 +295,20 @@ async fn reset_cooldowns(AxState(app): AxState<Shared>, headers: HeaderMap) -> R
     gwlog!("[reset] 一键恢复：清空账户冷却 {accounts} 条、模型熔断 {breakers} 个");
     json_resp(
         StatusCode::OK,
-        &json!({ "ok": true, "cleared": { "accounts": accounts, "breakers": breakers } }),
+        // 形状对齐 Node 的 resetAllCooldowns() 返回值（accounts/modelAccounts/providers/models/notOffered/egress）。
+        // Rust 版只有账户级冷却与模型熔断两张表，其余恒为 0 —— 但键必须在，dashboard.js:350-355
+        // 对所有键无条件 `Number(c[k] || 0)` 后按 >0 回显，缺键等同于 0，这里显式给出来更清楚。
+        &json!({
+            "ok": true,
+            "cleared": {
+                "accounts": accounts,
+                "modelAccounts": 0,
+                "providers": 0,
+                "models": breakers,
+                "notOffered": 0,
+                "egress": 0
+            }
+        }),
     )
 }
 
@@ -666,7 +701,12 @@ async fn forward_anthropic_via_openai(
     }
 
     if want_stream {
-        Ok(anthropic_stream_response(resp, logical_model))
+        let meter = usage::Record::new(
+            logical_model.to_string(),
+            provider.id.clone(),
+            "/chat/completions",
+        );
+        Ok(anthropic_stream_response(resp, logical_model, meter))
     } else {
         let ctype = resp
             .headers()
@@ -703,6 +743,15 @@ async fn forward_anthropic_via_openai(
             .map(|m| translate::estimate_tokens(&serde_json::to_string(m).unwrap_or_default()))
             .unwrap_or(0);
         let out = translate::openai_to_anthropic_message(&json_in, logical_model, fallback_in);
+        let mut rec = usage::Record::new(
+            logical_model.to_string(),
+            provider.id.clone(),
+            "/chat/completions",
+        );
+        if let Some(u) = out.get("usage") {
+            rec.absorb_usage(u);
+        }
+        usage::record(&rec);
         Ok(json_resp(StatusCode::OK, &out))
     }
 }
@@ -712,7 +761,11 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 /// 把上游 OpenAI SSE 流包成 Anthropic SSE 响应。
-fn anthropic_stream_response(resp: reqwest::Response, model: &str) -> Response {
+///
+/// `meter` 为旁路记账器：它**只读不改**字节，翻译逻辑看到的仍是原始 SSE。
+/// 之所以包在翻译之前而不是之后：上游带 `include_usage`，用量分片在
+/// OpenAI 格式里；翻译后 Anthropic 帧的 usage 语义已被改写，还得再反解一次。
+fn anthropic_stream_response(resp: reqwest::Response, model: &str, meter: usage::Record) -> Response {
     let stream = resp.bytes_stream().map(move |chunk| {
         let chunk = match chunk {
             Ok(c) => c,
@@ -720,6 +773,9 @@ fn anthropic_stream_response(resp: reqwest::Response, model: &str) -> Response {
         };
         Ok::<Bytes, std::io::Error>(chunk)
     });
+    // Box::pin 是为了拿到 Unpin —— reqwest 的 bytes_stream 不保证 Unpin，
+    // 而 MeteredStream 要靠 Pin::new(&mut inner) 转发。
+    let stream = usage::MeteredStream::new(Box::pin(stream), meter);
 
     let mut translator = AnthropicStream::new(model);
     let body_stream = futures_util::stream::unfold(
@@ -988,15 +1044,21 @@ async fn forward_openai(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("local")
         );
-        usage::record(&model, &provider.id, "ok", started.elapsed().as_millis() as u64, 0, 0);
-
+        // 记账分两条路：
+        //   · 流式 —— token 数只有流末尾才知道，交给 MeteredStream 边转发边嗅探，
+        //     这里**不能**先记一次，否则一次请求落两条账。
+        //   · 非流式 —— 拿到完整 body 后再记，能带上真实 usage。
         if stream {
+            let meter = usage::MeteredStream::new(
+                resp.bytes_stream(),
+                usage::Record::new(model.clone(), provider.id.clone(), upstream_path),
+            );
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
                 .header(header::CACHE_CONTROL, "no-cache")
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .body(Body::from_stream(resp.bytes_stream()))
+                .body(Body::from_stream(meter))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
         // 客户端要非流式、上游却回 SSE（freebuff / opencode / codex 这类"只接受流式"的车道）：
@@ -1008,8 +1070,20 @@ async fn forward_openai(
             .unwrap_or("")
             .to_string();
         let text = resp.text().await.unwrap_or_default();
+        let mut rec = usage::Record::new(model.clone(), provider.id.clone(), upstream_path);
+        rec.dur_ms = started.elapsed().as_millis() as u64;
         if ctype.to_ascii_lowercase().contains("event-stream") || text.starts_with("data:") {
-            return match crate::translate::aggregate_openai_sse(&text) {
+            let agg = crate::translate::aggregate_openai_sse(&text);
+            match &agg {
+                Ok(v) => {
+                    if let Some(u) = v.get("usage") {
+                        rec.absorb_usage(u);
+                    }
+                }
+                Err(_) => rec.status = "fail".into(),
+            }
+            usage::record(&rec);
+            return match agg {
                 Ok(v) => json_resp(StatusCode::OK, &v),
                 Err(reason) => json_resp(
                     StatusCode::BAD_GATEWAY,
@@ -1018,12 +1092,18 @@ async fn forward_openai(
             };
         }
         let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if let Some(u) = v.get("usage") {
+            rec.absorb_usage(u);
+        }
         if v.is_null() {
+            rec.status = "fail".into();
+            usage::record(&rec);
             return json_resp(
                 StatusCode::BAD_GATEWAY,
                 &crate::quirks::error_body(&format!("上游返回非 JSON：{}", truncate(&text, 200))),
             );
         }
+        usage::record(&rec);
         return json_resp(StatusCode::OK, &v);
     }
 
@@ -1031,7 +1111,12 @@ async fn forward_openai(
         StatusCode::SERVICE_UNAVAILABLE,
         format!("model \"{model}\" 的所有候选都不可用"),
     ));
-    usage::record(&model, "-", "fail", started.elapsed().as_millis() as u64, 0, 0);
+    usage::record(&usage::Record {
+        status: "fail".into(),
+        provider: "-".into(),
+        dur_ms: started.elapsed().as_millis() as u64,
+        ..usage::Record::new(model.clone(), "-", upstream_path)
+    });
     json_resp(status, &crate::quirks::error_body(&msg))
 }
 

@@ -1,69 +1,123 @@
 # llm-gateway-rust 交接状态
 
-> 目标：基于 llm-gateway v1.1.1，在完全隔离的新目录用 Rust 重构引擎（方案 B：GUI 保持 Electron），产出可运行的 1.1.1-rust。
-> 最后更新：2026-12-04 17:15（用户下班暂停）
+> 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构引擎（方案 B：GUI 保持 Electron），产出可运行的 **1.1.1-rust**。
+> 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
+> 最后更新：2026-12-05 23:00
+
+## 目录
+
+| 路径 | 说明 |
+| --- | --- |
+| `D:\IDE\llm-gateway-rust\` | 工程根（独立 git 仓库，基线 commit `dc5544e`） |
+| `src\`、`Cargo.toml` | Rust 引擎 |
+| `desktop\` | Electron 外壳**副本**（从原仓库复制而来，之后只在这里改） |
+| `desktop\dist\` | 打包产物（已 gitignore） |
+| `runtest\` | mock 上游与测试配置（含真实 key 的配置已 gitignore） |
 
 ## 当前进度
 
 | 阶段 | 状态 |
 | --- | --- |
-| Rust 引擎骨架（config/models/router/headers/translate/sse/state/usage/log/quirks/accounts） | ✅ 完成 |
-| freebuff 完整适配（凭据/设备签名/会话/admission/metadata 注入） | ✅ 完成 |
-| HTTP 服务（/health、/v1/models、/v1/messages、/v1/chat/completions、/reset-cooldowns） | ✅ 完成 |
-| SSE 双向翻译 + 非流式聚合 | ✅ 完成 |
-| 单元测试 | ✅ **48 passed / 0 failed** |
-| 与 mock 上游端到端（流式 + 非流式，OpenAI 与 Anthropic 两条路径） | ✅ 全部 200 |
-| 与 Node 版 parity（/v1/models 数量、模型名） | ✅ 22 vs 24（差值仅 workbuddy，符合预期） |
-| Electron 接入（gateway-manager.js 优先 spawn rust） | ⬜ 未开始 |
-| 打包 1.1.1-rust 安装包 | ⬜ 未开始 |
+| Rust 引擎（config/models/router/headers/translate/sse/state/usage/log/quirks/accounts） | ✅ |
+| freebuff 完整适配 | ✅ |
+| HTTP 服务（/health、/v1/models、/v1/messages、/v1/chat/completions、/reset-cooldowns） | ✅ |
+| SSE 双向翻译 + 非流式聚合 | ✅ |
+| 用量记账（与 GUI「使用记录」同格式同路径） | ✅ |
+| 单元测试 | ✅ **57 passed / 0 failed** |
+| 与 mock 上游端到端（流式 + 非流式，OpenAI / Anthropic 两条路径） | ✅ |
+| Electron 外壳接入 Rust 引擎（含 Node 回落） | ✅ |
+| 版本号与品牌区分（1.1.1-rust / Rust 橙 logo） | ✅ |
+| 关闭窗口 → 隐藏到托盘 | ✅（默认开启，见下） |
+| NSIS 安装包 + 便携版 | ✅ 已产出 |
+| 安装/便携版实测 | ✅ 见「验证记录」 |
 
-## 本轮（2026-12-04 16:40–17:15）新增
+## 本轮（2026-12-05）关键改动
 
-1. `src/translate.rs` 新增两个聚合器 + 12 个测试：
-   - `aggregate_openai_sse(&str) -> Result<Value, String>` —— 对齐 Node `aggregateOpenAIStream`。
-     关键：`[DONE]` 必须**逐行精确比对**（`payload == "[DONE]"`），不能在整块文本里 `contains`；
-     `finish_reason` 与 `[DONE]` 都没收到时返回 `Err`，由调用方回 502，**绝不**把半截内容包装成 `finish_reason:"stop"`。
-   - `aggregate_anthropic_sse(&str) -> Result<Value, String>` —— Anthropic 事件流收成一条 message，
-     处理 `text_delta` / `thinking_delta` / `input_json_delta`（partial_json 累积后二次解析）/ `signature_delta`。
-   - 辅助：`reasoning_text_of` 扩展支持 `reasoning.text|content` 与 `reasoning_details[].text`；
-     `tool_call_slot` 实现"缺 index 时按新 id 分流、缺 id 时续写上一个槽位"。
-2. `src/server.rs` 两处接线：
-   - `forward_openai`（约 :974）：客户端要非流式、上游回 `text/event-stream` 或正文以 `data:` 开头 → 聚合；
-     非 JSON 且非 SSE → 502 而不是 `null`。
-   - `forward_anthropic_via_openai`（约 :668）：同样先判断 ctype/正文前缀，SSE 先聚合再翻译成 Anthropic 形状。
+### 1. 工程迁到 `D:\IDE\llm-gateway-rust`
+- `desktop\node_modules` 是指向 `D:\IDE\dsh\llm-gateway\node_modules` 的 **junction**（原仓库零改动又能复用依赖）。
+- `D:\IDE\dsh2`、各类 `probe-*`、`zz*` 临时目录已清理。
 
-## 验证命令（下次继续时先跑这个）
+### 2. 版本号与 logo 区分
+- `Cargo.toml` `version = "1.1.1-rust"`；`/health` 与启动日志里的 `version` 自动带出。
+- `desktop\package.json`：`productName` / `version` / `appId`（`com.llmgateway.rust.desktop`）都改了，避免与 Node 版互相覆盖。
+- 品牌色改为 Rust 官方橙 `#ce422b`（`desktop\src\icon.js` 的 `COLORS.brand`、`renderer\styles.css` 的 `--accent`、`renderer\index.html` 的品牌渐变的顶端）。
+- 品牌名 "LLM Gateway Rust"，界面加 `Rust` 角标；`assets\llm-gateway.ico/.png` 已用 `desktop\scripts\make-icon.mjs` 重新生成。
+
+### 3. 供应商配置继承（用户要求「把原版配置全部复制过来」）
+- 全量源：`D:\IDE\dsh\llm-gateway\out\LLM-Gateway\data\gateway.config.json`（**28 个供应商 / 15 个启用**）。
+- 已复制到：
+  - `desktop\data\gateway.config.json`（源码直跑）
+  - `%APPDATA%\llm-gateway\gateway.config.json`（旧文件已备份为 `.bak-20261205`）
+- **并改了导入优先级**（`desktop\src\datadir.js importSources()`）：同一目录树里的 `llm-gateway\out\LLM-Gateway\data\gateway.config.json`、`llm-gateway\data\gateway.config.json` 现在**先于** `dsh-app` / `DSH App` 的候选，末尾再补一个 `%APPDATA%\llm-gateway`。
+  理由：本产品自己的既有配置，比别的产品的配置更该被继承（原来会先抓 `DSH App` 那份只有 2 个供应商的旧配置）。
+
+### 4. 便携版数据目录
+- `desktop\src\datadir.js resolveDataDir()` 优先用 `process.env.PORTABLE_EXECUTABLE_DIR` 作为 base。
+- 原因：electron-builder 的 portable 包会先把自己解压到 `%TEMP%` 再运行，`exeDir()` 指向临时目录 —— 不改的话数据（含配置和日志）每次退出都被删掉，用户看到「配置每次归零」。
+
+### 5. 关闭窗口 → 隐藏到托盘
+- `desktop\src\main.js`：`win.on('close')` 在 `minimizeToTray !== false` 时 `preventDefault` + `hide()`，首次隐藏弹一次托盘气泡说明「仍在后台运行」。
+- 托盘没创建成功时不再硬隐藏（否则会留下没有入口的幽灵进程）：先补建一次，仍失败就真退出。
+- `tray.on('click')` 也唤回窗口（原来只有双击）。
+- `window-all-closed` 增加 `&& tray` 条件，与上面保持一致的判据。
+
+## 验证记录（都应可复现）
 
 ```powershell
-cd D:\IDE\dsh\llm-gateway-rust
+cd D:\IDE\llm-gateway-rust
 $env:PATH="C:\Users\xuexu\.cargo\bin;$env:PATH"
-cargo test          # 期望 48 passed
-
-# 起 mock 上游（3299）
-Start-Process -FilePath "node" -ArgumentList 'runtest\freebuff_mock.cjs' -RedirectStandardOutput 'runtest\mock.out.log' -RedirectStandardError 'runtest\mock.err.log' -WindowStyle Hidden
-# 起 freebuff-only 网关（3200）
-Start-Process -FilePath "D:\IDE\dsh\llm-gateway-rust\target\debug\llm-gateway-rust.exe" -ArgumentList '--config','runtest\fb.config.json','--port','3200','--log','runtest\fb.log' -RedirectStandardOutput 'runtest\fb.out.log' -RedirectStandardError 'runtest\fb.err.log' -WindowStyle Hidden
+cargo test            # 期望 57 passed / 0 failed
 ```
 
-已验证的两条基线（应原样复现）：
-- `POST /v1/chat/completions`（stream:false）→ `200 {"id":"c1","object":"chat.completion",...,"content":"MOCK-OK"}`
-- `POST /v1/messages`（stream:false）→ `200 {"type":"message",...,"content":[{"type":"text","text":"MOCK-OK"}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":3}}`
+- `cargo build --release` → 引擎 exe ≈ 1.98 MB。
+- 解包产物（复制到 `D:\IDE\lgw-verify` 实测）：
+  - 首启日志 `网关配置已从既有安装导入：C:\Users\xuexu\AppData\Roaming\llm-gateway\gateway.config.json`
+  - 落盘 `data\gateway.config.json` **28 个供应商 / 15 个启用**（opencode, workbuddy, amd, llm.pm, sensenova, h-e.top, lizhiapi, agentrouter, x666, windhub, agnes, aihubmix.com, ling, gemini, freebuff）
+  - `网关：启动（端口 3091，引擎 Rust，运行时 rust）…` → `网关已就绪：http://127.0.0.1:3091/v1`
+  - `GET /health` → `ok=true engine=rust version=1.1.1-rust`
+- 关窗验证（`(Get-Process ...).CloseMainWindow()` 发 WM_CLOSE）：主进程 `HasExited=False`、`MainWindowHandle=0`、网关端口仍可访问 → **确认关窗只是隐藏到托盘**。
+- 便携版 `LLMGateway-Portable-1.1.1-rust-x64.exe`（复制到 `D:\lgw-portable` 实测）：数据目录落在 exe 旁边、**28 个供应商**、引擎 Rust、端口 3091。
+- 注意配置里的代理 `http://127.0.0.1:7890` 当前没起，引擎会记一条警告并自动改直连（这是既有行为，不是故障）。
 
-## 下一步（按顺序）
 
-1. **Electron 接入** —— `D:\IDE\dsh\llm-gateway\src\gateway-manager.js`：
-   - `:571 resolveNode()` 之后新增 `resolveEngine()`：优先返回 rust exe，不存在则回落 `{ exe: process.execPath, env: { ELECTRON_RUN_AS_NODE: '1' } }`。
-   - `:1060` spawn 处按 engine 类型切换参数（rust 用 `--config/--log/--port`，node 用 `mjs` 路径）。
-   - `:165` 的进程清理判据目前只认命令行含 `model-gateway.mjs` / `--write-dsh` —— **必须加 `llm-gateway-rust`**，否则残留 rust 引擎杀不掉。
-   - `D:\IDE\dsh\llm-gateway\package.json` 的 `build` 块加 `extraResources`，把 `llm-gateway-rust.exe` 放到 `resources/` 下。
-2. **补 `/health` 的 `egress` 字段**（Node 有、Rust 缺），renderer 的 dashboard 会读。
-3. **打包** `dist\LLMGateway-Setup-1.1.1-rust-x64.exe` 并实测安装后能拉起 rust 引擎。
+## 打包（重要：必须在干净目录里打包）
 
-## 已知限制（不要踩）
+`electron-builder` 生成 NSIS 卸载器时会**运行**刚打出来的安装包；如果工程位于 `D:\IDE\dsh` 这棵树下，Electron 子进程会被系统拦掉（见下「环境坑」），打包直接失败 `Exit code: 2`。
 
+做法（本机已验证）：
+
+```powershell
+$dst="$env:TEMP\lgw-build"
+robocopy D:\IDE\llm-gateway-rust\desktop $dst /E /XD dist node_modules data
+cmd /c mklink /J "$dst\node_modules" "D:\IDE\dsh\llm-gateway\node_modules"
+Copy-Item D:\IDE\llm-gateway-rust\desktop\engine\llm-gateway-rust.exe "$dst\engine\" -Force
+cd $dst
+node node_modules\electron-builder\cli.js --win nsis portable
+```
+
+产物：`dist\LLMGateway-Setup-1.1.1-rust-x64.exe`（≈110 MB）、`dist\LLMGateway-Portable-1.1.1-rust-x64.exe`（≈110 MB）。
+`desktop\package.json` 里已有 `engine:stage` / `dist:rust` 两个脚本，但**必须在干净目录执行**。
+
+## 环境坑（务必先读）
+
+- ⚠ **`D:\IDE\dsh` 这棵树下跑不了 Electron**：`LLM Gateway .exe` 启动即 `ExitCode=-2147483645`（0x80000003 STATUS_BREAKPOINT），stdout/stderr 全空、无事件日志；加 `--no-sandbox` 则正常退出 0 → 崩在 Chromium 沙箱初始化。
+  - 同目录树外的任意位置（`%TEMP%`、`C:\Users\...`、`D:\`、`D:\IDE`）都正常。
+  - `D:\IDE\dsh` 根上有一条 `Everyone: Deny DeleteSubdirectoriesAndFiles`（非继承），迁移时会被整棵树继承；`icacls /remove:d` 与 `icacls /reset /T` 都**没能**消除症状（能跑的目录 SDDL 是 `D:(...)`，崩的是 `D:AI(...)`，AI 标志与失败强相关但未证因果）。
+  - 结论：**验证/打包一律在 `D:\IDE\dsh` 之外的新目录做**。原生 Rust 引擎 exe 不受影响（两种目录都能跑）。
+- ⚠ `ELECTRON_RUN_AS_NODE=1` 会被会话继承，直接跑 electron/exe 会被当成 Node CLI → `bad option: --user-data-dir=...`。**启动前 `Remove-Item Env:ELECTRON_RUN_AS_NODE`**。
+- ⚠ `cmd /c "... & echo RC=%ERRORLEVEL%"` 的 `%ERRORLEVEL%` 在解析期展开，会误报 `RC=0`；判断退出码用 `Start-Process -PassThru` 读 `$p.ExitCode`。
 - ⚠ **不能用 rustls / ring / aws-lc**：本机 MSVC `cl.exe` 损坏（`cl: 命令行 error D8050 : 无法执行 c1.dll`），必须 `native-tls`（Windows Schannel）。
-- ⚠ **freebuff 账号 strike 3/5**，5 次即封号。任何真实上游 chat 验证前必须确认额度；优先用 `runtest\freebuff_mock.cjs` 验证形状。
-- ⚠ WorkBuddy 凭据是静态加密格式，Node 靠 Electron `WorkBuddyShareTarget.exe` 解封；Rust 版不内嵌 Electron，只能走 apiKey 直填或明文 keyfile。
-- ⚠ 重建前必须 `Get-Process -Name "llm-gateway-rust" | Stop-Process -Force`，否则 `failed to remove file ... (os error 5)`。
-- ⚠ 起后台进程必须 `Start-Process ... -RedirectStandardOutput/-RedirectStandardError`，否则 PowerShell 挂住。
-- ⚠ 端口：Node 现役 3091；Rust 测试用 3199（完整配置）/ 3200（freebuff-only）；mock 用 3299。
+- ⚠ **freebuff 账号 strike 3/5**，5 次即封号。任何真实上游 chat 验证前必须确认额度；优先 `runtest\freebuff_mock.cjs`。
+- ⚠ WorkBuddy 凭据是静态加密格式，Node 靠 Electron `WorkBuddyShareTarget.exe` 解封；Rust 版不内嵌 Electron，只能 apiKey 直填或明文 keyfile。
+- ⚠ 重建前 `Get-Process -Name "llm-gateway-rust" | Stop-Process -Force`，否则 `failed to remove file ... (os error 5)`。
+- ⚠ 起后台进程必须 `Start-Process ... -RedirectStandardOutput/-RedirectStandardError`。
+- ⚠ `desktop\dist\win-unpacked` 是**整目录**产物：只拷 `*.exe` 到 `dist\` 并不会更新里面的 `resources\app.asar`。验证新代码必须
+  `robocopy <构建目录>\dist\win-unpacked <工程>\dist\win-unpacked /MIR`。曾因此拿旧 asar 测了半天、误判「修复无效」。
+- ⚠ 在构建目录里跑 `asar.js extract-file src/datadir.js` 会把解出来的**旧文件**写回 `src\`，覆盖你刚同步过去的源码副本；要解包请解到独立目录。
+- ⚠ 端口：Node 现役 3091；测试用 3199 / 3200；mock 3299；打包后默认 3090（取自导入的配置）。
+
+## 下一步（可选）
+
+1. 用 `runtest\freebuff_mock.cjs` 再跑一遍流式，确认 Rust 引擎在**打包形态**下的用量记账落盘（`<data>\logs\usage\*.jsonl`）正常。
+2. 若要让安装版也直接带上 28 家供应商：安装后把 `desktop\data\gateway.config.json` 拷到 `<安装目录>\data\`，或设 `LLM_GATEWAY_IMPORT_CONFIG` 指向它。
+3. 提交本轮改动（`desktop/` 为新目录；`engine/`、`dist/`、`data/`、`testdata*/` 均在 gitignore）。

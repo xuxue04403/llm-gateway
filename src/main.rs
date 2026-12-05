@@ -69,9 +69,17 @@ fn main() {
     let log_path = arg_value(&args, "--log")
         .map(PathBuf::from)
         .unwrap_or_else(|| sidecar_path(&config_path, "gateway-rust.log"));
+    // 用量目录必须与 Node 版一致：`<日志所在目录>/usage`，否则 GUI「使用记录」页读不到。
+    // 优先级：--usage > DSH_GATEWAY_USAGE_DIR > <--log 的父目录>/usage
     let usage_path = arg_value(&args, "--usage")
         .map(PathBuf::from)
-        .unwrap_or_else(|| sidecar_path(&config_path, "usage-rust.jsonl"));
+        .or_else(|| {
+            std::env::var("DSH_GATEWAY_USAGE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| sidecar_path(&log_path, "usage"));
 
     log::init(log_path.clone());
 
