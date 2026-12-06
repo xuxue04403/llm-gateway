@@ -33,9 +33,58 @@
 | 内存与 Node 版对比 | ✅ 引擎 WS 94.2 → 7.2 MB |
 | 本地代码签名（解除 SmartScreen） | ✅ 自签证书 + `sign-local.ps1` |
 
-## 本轮（2026-12-06 第二轮）关键改动：多家上游 400/401 的根因
+## 本轮（2026-12-06 第三轮）：WorkBuddy 打通 + 用量记录字段修正
+
+### 1. WorkBuddy 桌面凭据（新增 `src\workbuddy.rs`）
+
+workbuddy 之前恒 503「凭据不可用」：它的凭据是桌面端**静态加密**的
+`workbuddy-desktop.info`，Rust 从不解封。现已完整移植 Node 的实现：
+
+- **取密钥**：WorkBuddy 自带 Electron 有个私有 binding
+  `electron_browser_workbuddy_storage`.loggerGet()，把它塞进一个 helper 脚本，用
+  `WorkBuddy-app.exe` + `ELECTRON_RUN_AS_NODE=1` 跑一次就能拿到 `atRestSecretKey`。
+  候选顺序：`WORKBUDDY_ELECTRON_BIN` → `%ProgramFiles%`/`%ProgramFiles(x86)%`/`%LOCALAPPDATA%`
+  下的 `WorkBuddy\versions\<最大版本>\WorkBuddy-app.exe`（**必须是 app.exe，根目录那个
+  `WorkBuddy.exe` 只是启动器，跑了只打印 activation-log**）→ `share-target` → 启动器。
+- **解封**：`key = SHA-256(secret)`，`keyId = hex(SHA-256(key))[..16]`，AES-256-GCM，
+  AAD 与 Node 的 `buildAuthenticatedContextAad` 逐字节一致（`"WB-AAD\0"` + suite + keyId 的
+  length-prefixed 串）。新增依赖 `aes-gcm`（纯 Rust，不需要 cl.exe）。
+- **刷新**：`POST {base}/plugin/auth/token/refresh` + `X-Refresh-Token`，5 分钟余量触发；
+  刷新结果写到**自己的副本** `<配置目录>\workbuddy-auth\<provider>-<acct>.json`，
+  不污染 WorkBuddy 自己的文件（否则旧刷新会覆盖新凭据）。
+- **请求头**：国内/国际两套，含 `authorization`、`x-product/x-domain/x-user-id/x-enterprise-id`、
+  桌面身份 UA、`x-ide-type/name/version`、`x-product-code/x-env-id/x-product-version/x-model-id`、
+  会话四头（32 位小写 hex）。头用 `merge_headers()` **大小写不敏感替换**——直接 `extend`
+  会造出 `authorization` + `Authorization` 两条，`Bearer A, Bearer B` 是能直接触发 401 的坏值。
+
+### 2. `force-stream` 这个 quirk 之前根本没实现
+
+WorkBuddy 对非流式请求回 `400 code 11101 "Non-stream chat request is currently not supported"`。
+Node 的 `force-stream` 语义是：**这家无论客户端要不要流式，都按流式发车，回来再聚合**。
+`grep force-stream src\*.rs` 之前零命中，现已补齐（两条上游路径都覆盖）。
+
+### 3. 用量记录：「方式」全是非流式、「状态」全是 aborted
+
+- `Record.stream` 从未被置 true → 「方式」列永远显示非流式。两处流式分支已显式赋值。
+- `MeteredStream` 的 `Drop` 在 `!done` 时把 `ok` 改成 `aborted`；而 Anthropic 翻译器读到
+  `[DONE]` 就自己 `return None`，内层流永远 poll 不到 `None` → 每条都记 aborted。
+  新增 `finish_ok()`，翻译器在 `[DONE]` 分支先调它。
+- 顺带把 Anthropic 路径的 `endpoint` 记成 `/messages`（更像客户端视角），并补上非流式的 `durMs`。
+
+### 4. 实测（workbuddy 真实上游）
+`/v1/chat/completions` 与 `/v1/messages`，流式与非流式四种形状全部 **200**；
+usage 记为 `status=ok`、`stream` 分别为 0/1、`endpoint` 为 `/messages`。
+
+### 5. 测试
+`cargo test` → **75 passed / 0 failed**（新增 `aad_layout_is_byte_exact`、
+`open_field_roundtrip_and_rejects_wrong_key`、`parse_document_reads_nested_auth`、
+`plaintext_document_passes_through`、`finish_ok_is_not_aborted_on_early_translator_exit`）。
+
+
 
 用户实测「很多供应商都连接失败」。逐个定位后，**八成失败是同一个 bug**。
+
+## 本轮（2026-12-06 第二轮）：多家上游 400/401 的根因（content-type 重复）
 
 ### 1. 根因：`content-type` 发了**两条**（最严重）
 
@@ -93,6 +142,8 @@ opencode 的网关要 `x-opencode-session` / `x-opencode-request` 才肯路由�
 3. 关键教训：`req.headers` 这类**字典视图会吞掉重复头**（同名的后一个覆盖前一个），
    所以"日志里的头"没问题不代表线上没问题 —— 要看 `rawHeaders`。
 
+
+## 2026-12-06 第一轮：账户池全空（已修）
 
 ### 1. 修复「概览」页账户池全空
 **根因**（两处叠加）：

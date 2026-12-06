@@ -166,12 +166,20 @@ impl AccountPool {
     /// 全部冷却时返回空 —— 调用方应把这家当"暂时不可用"跳过，
     /// 而不是硬用一把已知失效的 Key（那正是把短期限流升级成封号的路径）。
     pub fn usable_creds(&self, provider: &Provider) -> Vec<Credential> {
+        // workbuddy 的账户本来就没有明文 value（凭据在桌面端加密文件里，
+        // 由 `workbuddy` 模块解封），这条车道的空 value 是**正常状态**，
+        // 过滤掉它就等于把整家关掉。
+        let byo = provider
+            .auth
+            .as_deref()
+            .map(|a| a.eq_ignore_ascii_case("workbuddy"))
+            .unwrap_or(false)
+            || provider.id.eq_ignore_ascii_case("workbuddy");
         credentials_of(provider)
             .into_iter()
-            // 空 value = 这一条只有加密 authFile（WorkBuddy 桌面端凭据），Rust 引擎
-            // 拿不到明文。绝不拿空 Key 去撞上游：那只会换来一次 401，把账户打进
-            // 认证冷却，面板上看起来像"账号坏了"。
-            .filter(|c| !c.value.is_empty())
+            // 其它车道：空 value 说明只有加密 authFile 而解不开，绝不拿空 Key
+            // 去撞上游 —— 那只会换来一次 401，把账户打进认证冷却。
+            .filter(|c| byo || !c.value.is_empty())
             .filter(|c| self.in_cooldown(&provider.id, &c.account_id).is_none())
             .collect()
     }

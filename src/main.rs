@@ -20,6 +20,7 @@ mod state;
 mod translate;
 mod usage;
 mod wincred;
+mod workbuddy;
 
 use config::Config;
 use std::path::PathBuf;

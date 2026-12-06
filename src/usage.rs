@@ -301,6 +301,15 @@ impl<S> MeteredStream<S> {
         }
     }
 
+    /// 流已经在语义上正常收尾（看到 `[DONE]` / `message_stop`）。
+    ///
+    /// 翻译器读到 `[DONE]` 就自己 return None，**不会**再把内层流 poll 到 `None`，
+    /// 于是 `Drop` 里那条「没 poll 到 None 就当客户端断开」的判断会误把
+    /// 一次完整对话记成 `aborted`。收尾路径必须显式走这里。
+    pub fn finish_ok(&mut self) {
+        self.flush();
+    }
+
     /// 从一行 SSE 里吸 usage。容忍 `data: {...}` / `data:{...}` / 裸 JSON。
     fn sniff(&mut self, line: &[u8]) {
         let Ok(line) = std::str::from_utf8(line) else { return };
@@ -538,6 +547,28 @@ mod tests {
         // 逐 chunk 转发后拼起来必须与原始文本一字不差 —— 记账不许改字节
         assert_eq!(got, chunks.concat());
         assert_eq!(_rec.status, "ok");
+    }
+
+    #[test]
+    fn finish_ok_is_not_aborted_on_early_translator_exit() {
+        // 回归：Anthropic 翻译器读到 [DONE] 就自己结束，不会再 poll 内层流到 None。
+        // 若不在收尾处显式记账，Drop 会把一次完整对话记成 aborted。
+        use futures_util::StreamExt;
+        let raw: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from(
+                "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n".to_string(),
+            )),
+            Ok(Bytes::from("data: [DONE]\n\n".to_string())),
+        ];
+        let mut s = MeteredStream::new(futures_util::stream::iter(raw), Record::new("m", "p", "/x"));
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let _ = s.next().await; // 只读一段，模拟翻译器提前 return
+            s.finish_ok();
+        });
+        assert_eq!(s.rec.status, "ok", "看到 [DONE] 后不能记成 aborted");
+        assert_eq!(s.rec.in_tok, 3);
+        drop(s); // Drop 必须幂等，不能再落一条账
     }
 
     #[test]

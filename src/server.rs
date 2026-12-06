@@ -104,6 +104,17 @@ where
     b
 }
 
+/// 大小写不敏感地合并头：同名（忽略大小写）的旧值被新的覆盖。
+///
+/// 不能直接 `extend` —— reqwest 里 `authorization` 与 `Authorization` 是两个键，
+/// 合并成 "Bearer A, Bearer B" 就是能直接触发上游 401 的坏值。
+fn merge_headers(hs: &mut Vec<(String, String)>, extra: &[(String, String)]) {
+    for (k, v) in extra {
+        hs.retain(|(k2, _)| !k2.eq_ignore_ascii_case(k));
+        hs.push((k.clone(), v.clone()));
+    }
+}
+
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         // ⚠ 必须只用 HTTP/1.1：Node 版的 undici 只发 HTTP/1.1，而 reqwest 默认会通过
@@ -953,7 +964,7 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
                 forward_anthropic_via_openai(
                     &app,
                     &provider,
-                    &cred.value,
+                    cred,
                     &model,
                     &cand.upstream_model,
                     &body,
@@ -964,7 +975,7 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
                 forward_anthropic_passthrough(
                     &app,
                     &provider,
-                    &cred.value,
+                    cred,
                     &headers,
                     &model,
                     &body,
@@ -1070,20 +1081,80 @@ fn body_has_image(body: &Value) -> bool {
 
 // ---------------- 转发 ----------------
 
+/// 这家是不是 WorkBuddy 车道（凭据靠桌面端加密文件提供，不是普通 apiKey）。
+fn is_workbuddy(provider: &crate::config::Provider) -> bool {
+    provider
+        .auth
+        .as_deref()
+        .map(|a| a.eq_ignore_ascii_case("workbuddy"))
+        .unwrap_or(false)
+        || provider.id.eq_ignore_ascii_case("workbuddy")
+}
+
+/// 把 workbuddy 账户解析成「可用的 Bearer token + 整套身份头」。
+///
+/// 凭据来源是该账户配置的 `authFile`（桌面端加密文档）；解封/刷新在
+/// `workbuddy` 模块里完成。失败时返回可诊断的字符串，由调用方决定是否冷却该账户。
+async fn workbuddy_auth(
+    app: &Shared,
+    provider: &crate::config::Provider,
+    cred: &crate::accounts::Credential,
+    model: &str,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let auth_file = provider
+        .accounts
+        .iter()
+        .find(|a| a.id.as_deref() == Some(cred.account_id.as_str()))
+        .or_else(|| provider.accounts.first())
+        .and_then(|a| a.auth_file.clone())
+        .ok_or_else(|| {
+            format!(
+                "workbuddy#{}：账户配置里没有 authFile，也没有 apiKey（桌面凭据读不到）",
+                cred.account_id
+            )
+        })?;
+    let base = provider.base_url.clone().unwrap_or_default();
+    let c = crate::workbuddy::resolve(
+        app.client_for_url(&base),
+        &provider.id,
+        &cred.account_id,
+        &auth_file,
+        &base,
+    )
+    .await?;
+    let headers = crate::workbuddy::request_headers(provider, &c, model);
+    Ok((c.access_token, headers))
+}
+
 /// Anthropic 客户端 → OpenAI 上游。
 async fn forward_anthropic_via_openai(
     app: &Shared,
     provider: &crate::config::Provider,
-    api_key: &str,
+    cred: &crate::accounts::Credential,
     logical_model: &str,
     upstream_model: &str,
     body: &Value,
     want_stream: bool,
 ) -> Result<Response, (StatusCode, String)> {
+    // WorkBuddy 的 Key 不是配置里那个空字符串，而是从桌面凭据解出来的 accessToken；
+    // 解封失败要当成账户级失败交给上层冷却，不能带着空 Key 去撞上游。
+    let (api_key, wb_headers): (String, Vec<(String, String)>) = if is_workbuddy(provider) {
+        workbuddy_auth(app, provider, cred, upstream_model)
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?
+    } else {
+        (cred.value.clone(), Vec::new())
+    };
+    let api_key = api_key.as_str();
+    // 记账用的起跑时刻：流式靠 MeteredStream 自己算，非流式要在这里取。
+    let started = Instant::now();
     let mut oa = translate::anthropic_to_openai_request(body)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     oa["model"] = json!(upstream_model);
-    if want_stream {
+    // `force-stream`：上游只接受流式（WorkBuddy 回 11101 "Non-stream chat request is
+    // currently not supported"）。客户端要非流式时，我们仍然按流式发车，回来再聚合。
+    let force_stream = provider.has_quirk("force-stream");
+    if want_stream || force_stream {
         oa["stream"] = json!(true);
         oa["stream_options"] = json!({ "include_usage": true });
     }
@@ -1158,6 +1229,8 @@ async fn forward_anthropic_via_openai(
                     .map(|(k, v)| (k.to_string(), v)),
             );
         }
+        // WorkBuddy 的身份头必须覆盖上面的通用头（origin/referer/x-product/UA/会话 id）
+        merge_headers(&mut hs, &wb_headers);
         (oa.clone(), hs)
     };
 
@@ -1195,11 +1268,13 @@ async fn forward_anthropic_via_openai(
     }
 
     if want_stream {
-        let meter = usage::Record::new(
+        let mut meter = usage::Record::new(
             logical_model.to_string(),
             provider.id.clone(),
-            "/chat/completions",
+            "/messages",
         );
+        // 「方式」列读的就是这个字段：不置 true，流式请求会全部显示成非流式。
+        meter.stream = true;
         Ok(anthropic_stream_response(resp, logical_model, meter))
     } else {
         let ctype = resp
@@ -1237,11 +1312,8 @@ async fn forward_anthropic_via_openai(
             .map(|m| translate::estimate_tokens(&serde_json::to_string(m).unwrap_or_default()))
             .unwrap_or(0);
         let out = translate::openai_to_anthropic_message(&json_in, logical_model, fallback_in);
-        let mut rec = usage::Record::new(
-            logical_model.to_string(),
-            provider.id.clone(),
-            "/chat/completions",
-        );
+        let mut rec = usage::Record::new(logical_model.to_string(), provider.id.clone(), "/messages");
+        rec.dur_ms = started.elapsed().as_millis() as u64;
         if let Some(u) = out.get("usage") {
             rec.absorb_usage(u);
         }
@@ -1290,6 +1362,8 @@ fn anthropic_stream_response(resp: reqwest::Response, model: &str, meter: usage:
                         let data = rest.trim();
                         if data == "[DONE]" {
                             let tail = tr.finish();
+                            // 语义上流已正常收尾：显式记账，否则 Drop 会记成 aborted。
+                            stream.finish_ok();
                             return Some((
                                 Ok::<Bytes, std::io::Error>(Bytes::from(tail)),
                                 (stream, tr, buf, true),
@@ -1343,12 +1417,20 @@ fn anthropic_stream_response(resp: reqwest::Response, model: &str, meter: usage:
 async fn forward_anthropic_passthrough(
     app: &Shared,
     provider: &crate::config::Provider,
-    api_key: &str,
+    cred: &crate::accounts::Credential,
     headers: &HeaderMap,
     logical_model: &str,
     body: &Value,
     want_stream: bool,
 ) -> Result<Response, (StatusCode, String)> {
+    let (api_key, wb_headers): (String, Vec<(String, String)>) = if is_workbuddy(provider) {
+        workbuddy_auth(app, provider, cred, logical_model)
+            .await
+            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?
+    } else {
+        (cred.value.clone(), Vec::new())
+    };
+    let api_key = api_key.as_str();
     let base = upstream_base(provider.base_url.as_deref().unwrap_or(""));
     if base.is_empty() {
         return Err((
@@ -1368,6 +1450,9 @@ async fn forward_anthropic_passthrough(
         for (k, v) in crate::headers::opencode_lane_headers(&out) {
             hdrs.insert(k.to_string(), v);
         }
+    }
+    for (k, v) in &wb_headers {
+        hdrs.insert(k.to_ascii_lowercase(), v.clone());
     }
     let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
     let resp = tokio::time::timeout(
@@ -1485,6 +1570,19 @@ async fn forward_openai(
         let mut resp_opt: Option<reqwest::Response> = None;
         let mut account_err: Option<(StatusCode, String)> = None;
         for cred in &creds {
+            // WorkBuddy：Key 来自桌面端加密凭据，解不出来就算账户级失败（不撞上游）。
+            let (wb_key, wb_headers): (String, Vec<(String, String)>) = if is_workbuddy(provider) {
+                match workbuddy_auth(app, provider, cred, &model).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        gwlog!("[call] {model} {} 凭据不可用：{e}", provider.id);
+                        last = Some((StatusCode::SERVICE_UNAVAILABLE, e));
+                        continue;
+                    }
+                }
+            } else {
+                (cred.value.clone(), Vec::new())
+            };
             let (payload, hdrs): (Value, Vec<(String, String)>) = if lane {
                 match crate::freebuff_client::decorate(
                     provider,
@@ -1504,7 +1602,7 @@ async fn forward_openai(
                 }
             } else {
                 let mut hs: Vec<(String, String)> =
-                    upstream_request_headers(&inbound, &cred.value, &app.cfg, provider, false)
+                    upstream_request_headers(&inbound, &wb_key, &app.cfg, provider, false)
                         .into_iter()
                         .collect();
                 hs.extend(crate::quirks::static_provider_headers(&provider.id).into_iter().map(|(k, v)| (k.to_string(), v)));
@@ -1515,7 +1613,15 @@ async fn forward_openai(
                             .map(|(k, v)| (k.to_string(), v)),
                     );
                 }
-                (body.clone(), hs)
+                merge_headers(&mut hs, &wb_headers);
+                // `force-stream` 家（WorkBuddy 11101）：客户端要非流式也得按流式发车，
+                // 回来再聚合成一条完整 JSON（下面的「上游回 SSE」分支就是这个用途）。
+                let mut pl = body.clone();
+                if provider.has_quirk("force-stream") && !stream {
+                    pl["stream"] = json!(true);
+                    pl["stream_options"] = json!({ "include_usage": true });
+                }
+                (pl, hs)
             };
 
             let send = tokio::time::timeout(
@@ -1600,10 +1706,10 @@ async fn forward_openai(
         //     这里**不能**先记一次，否则一次请求落两条账。
         //   · 非流式 —— 拿到完整 body 后再记，能带上真实 usage。
         if stream {
-            let meter = usage::MeteredStream::new(
-                resp.bytes_stream(),
-                usage::Record::new(model.clone(), provider.id.clone(), upstream_path),
-            );
+            let mut rec = usage::Record::new(model.clone(), provider.id.clone(), upstream_path);
+            // 同上：流式标记必须显式置位，否则「方式」列全部显示非流式。
+            rec.stream = true;
+            let meter = usage::MeteredStream::new(resp.bytes_stream(), rec);
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")

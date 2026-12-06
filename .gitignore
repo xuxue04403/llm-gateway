@@ -22,3 +22,13 @@ runtest/usage/
 runtest/*.out
 runtest/*.json
 runtest/mitm/
+
+# 测试跑出来的产物：日志、抓包记录、用量副本，都不入
+runtest/*/*.log
+runtest/*/*.out
+runtest/*/*.err
+runtest/*/*.json
+runtest/*/usage/
+runtest/audit/
+runtest/wbud*/
+runtest/wbtest.config.json
