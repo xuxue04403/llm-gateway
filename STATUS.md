@@ -23,7 +23,7 @@
 | HTTP 服务（/health、/v1/models、/v1/messages、/v1/chat/completions、/reset-cooldowns） | ✅ |
 | SSE 双向翻译 + 非流式聚合 | ✅ |
 | 用量记账（与 GUI「使用记录」同格式同路径） | ✅ |
-| 单元测试 | ✅ **70 passed / 0 failed** |
+| 单元测试 | ✅ **75 passed / 0 failed** |
 | 与 mock 上游端到端（流式 + 非流式，OpenAI / Anthropic 两条路径） | ✅ |
 | Electron 外壳接入 Rust 引擎（含 Node 回落） | ✅ |
 | 版本号与品牌区分（1.1.1-rust / Rust 橙 logo） | ✅ |
@@ -79,6 +79,20 @@ usage 记为 `status=ok`、`stream` 分别为 0/1、`endpoint` 为 `/messages`�
 `cargo test` → **75 passed / 0 failed**（新增 `aad_layout_is_byte_exact`、
 `open_field_roundtrip_and_rejects_wrong_key`、`parse_document_reads_nested_auth`、
 `plaintext_document_passes_through`、`finish_ok_is_not_aborted_on_early_translator_exit`）。
+
+### 6. 接真实配置才暴露的坑：WorkBuddy 不能沾 profile 头
+
+用**简化配置**（`clientProfile` 为空）测 workbuddy 是 200；换上用户**真实配置**
+（`clientProfile: "claude"`、`clientUA: "claude-cli/2.0.0"`）立刻变成
+`401 {"message":"not_found"}` —— 因为它看到的 `user-agent` 是 claude-cli、
+还带着 `anthropic-beta` / `x-stainless-*`，网关判定为第三方客户端。
+
+修法：`is_workbuddy(provider)` 时**不生成** profile 头，只用 `workbuddy::request_headers`
+那一套（三处发送点都改了）。改完真实配置下 `deepseek-v4.1-flash` → **200，1.7s**。
+
+**教训**：测上游适配必须用用户真实配置（尤其 `clientProfile`/`clientUA`），
+简化配置会把一类"头部被判成第三方客户端"的问题藏起来。
+
 
 
 

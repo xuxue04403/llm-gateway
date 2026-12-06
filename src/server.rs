@@ -1210,15 +1210,16 @@ async fn forward_anthropic_via_openai(
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
         (decorated.body, decorated.headers)
     } else {
-        let mut hs: Vec<(String, String)> = upstream_request_headers(
-            &empty_inbound,
-            api_key,
-            &app.cfg,
-            provider,
-            false,
-        )
-        .into_iter()
-        .collect();
+        // WorkBuddy 不认 profile 那套头（带上 `claude-cli` UA / `anthropic-beta` /
+        // `x-api-key` 会被网关当成第三方客户端，回 `401 {"message":"not_found"}`），
+        // 只用它自己的身份头。
+        let mut hs: Vec<(String, String)> = if is_workbuddy(provider) {
+            Vec::new()
+        } else {
+            upstream_request_headers(&empty_inbound, api_key, &app.cfg, provider, false)
+                .into_iter()
+                .collect()
+        };
         hs.extend(crate::quirks::static_provider_headers(&provider.id).into_iter().map(|(k, v)| (k.to_string(), v)));
         if provider.effective_profile(&app.cfg) == "opencode" {
             // 缺 session 头时上游直接 400 MissingSessionID（opencode 的网关
@@ -1445,7 +1446,12 @@ async fn forward_anthropic_passthrough(
         out["stream"] = json!(true);
     }
     let inbound = inbound_headers(headers);
-    let mut hdrs = upstream_request_headers(&inbound, api_key, &app.cfg, provider, true);
+    // 同上：WorkBuddy 只用它自己的身份头，混入 claude profile 的头会被判成第三方客户端。
+    let mut hdrs = if is_workbuddy(provider) {
+        std::collections::BTreeMap::new()
+    } else {
+        upstream_request_headers(&inbound, api_key, &app.cfg, provider, true)
+    };
     if provider.effective_profile(&app.cfg) == "opencode" {
         for (k, v) in crate::headers::opencode_lane_headers(&out) {
             hdrs.insert(k.to_string(), v);
@@ -1601,10 +1607,13 @@ async fn forward_openai(
                     }
                 }
             } else {
-                let mut hs: Vec<(String, String)> =
+                let mut hs: Vec<(String, String)> = if is_workbuddy(provider) {
+                    Vec::new()
+                } else {
                     upstream_request_headers(&inbound, &wb_key, &app.cfg, provider, false)
                         .into_iter()
-                        .collect();
+                        .collect()
+                };
                 hs.extend(crate::quirks::static_provider_headers(&provider.id).into_iter().map(|(k, v)| (k.to_string(), v)));
                 if provider.effective_profile(&app.cfg) == "opencode" {
                     hs.extend(
