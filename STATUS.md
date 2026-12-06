@@ -33,7 +33,66 @@
 | 内存与 Node 版对比 | ✅ 引擎 WS 94.2 → 7.2 MB |
 | 本地代码签名（解除 SmartScreen） | ✅ 自签证书 + `sign-local.ps1` |
 
-## 本轮（2026-12-06）关键改动
+## 本轮（2026-12-06 第二轮）关键改动：多家上游 400/401 的根因
+
+用户实测「很多供应商都连接失败」。逐个定位后，**八成失败是同一个 bug**。
+
+### 1. 根因：`content-type` 发了**两条**（最严重）
+
+`.json()` 自己会设一次 `content-type: application/json`，而 `upstream_request_headers()`
+返回的头里也有一次，转发时又手动贴上去 → 线上报文出现：
+
+```
+content-type: application/json
+content-type: application/json
+```
+
+被抓包实测（本地 TLS 终结代理）确认。后果因上游实现而异：
+
+| 上游 | 表现 |
+| --- | --- |
+| amd（APISIX） | `400 ZodError: model/messages Required`（body 被丢掉，5–6s 才回） |
+| aihubmix（Go） | `400 mime: unexpected content after media subtype`（把两条值拼起来解析 MIME） |
+
+排查过程里排除过的假设（都**不是**原因，不要重走）：TLS 后端（native-tls/Schannel 与
+rustls 都复现）、TLS 1.2 上限、HTTP/2（`http1_only` 一直开着）、头的大小写、UA、`x-api-key`、
+`accept-encoding`、代理路径。curl 用**完全相同**的头和 body 打同一个 URL 一直是 200 ——
+差异只在「发了几个 content-type」。
+
+**修法**（`src\server.rs`）：新增 `apply_upstream_headers(b, hdrs)`，贴头时**跳过
+`content-type`**，交给 `.json()` 自己设；三处发送点（`forward_anthropic_via_openai`、
+`forward_anthropic_passthrough`、`forward_openai`）全部改用它。回归测试
+`upstream_headers_never_duplicate_content_type` 断言 `headers.get_all(CONTENT_TYPE).len() == 1`。
+
+### 2. opencode：`400 MissingSessionID`
+
+opencode 的网关要 `x-opencode-session` / `x-opencode-request` 才肯路由，我们只发了
+`x-opencode-client`。新增 `headers::opencode_lane_headers(body)`：对前两条消息做 SHA-256
+派生 session（同一段对话稳定），request 每次随机，另补 `x-opencode-project`；
+三处发送点在该供应商 profile 为 `opencode` 时合并进去。
+
+### 3. workbuddy：不再拿空 Key 撞上游
+
+`acct1` 只有加密的 `authFile`（WorkBuddy 桌面端凭据），Rust 引擎无法解密 →
+凭据 value 为空 → 之前会发一次空 Key，换回 401 并把账户打进认证冷却。
+`usable_creds()` 现在过滤掉空 value：面板仍显示该账户，但请求路径直接跳过该家。
+
+### 4. 实测（真实上游，小额度）
+- `amd` `mimo-v2.6-flash` → **200**（修复前 400）
+- `aihubmix.com` `mimo-v2.6-flash` → **200**（修复前 400）
+- `llm.pm` `glm-5.3-flash` → **200**
+- `opencode` `deepseek-v4.1-flash` → **200**（修复前 400 MissingSessionID）
+- `workbuddy` → 跳过（不再 401）
+- `cargo test` → **70 passed / 0 failed**
+
+### 5. 抓包方法（以后再遇到"同样的字节上游就是不认"）
+1. `runtest\sniffer.cjs <port> <log>` —— 把某家的 `baseURL` 指到它，看我们**发出**什么。
+2. `runtest\mitm.cjs <port> <pfx> <pass> <log>` —— TLS 终结型代理，用本地自签证书冒充目标
+   域名，需要引擎侧临时开 `DSH_TLS_INSECURE`（已随本轮实验移除，需要时再加
+   `.danger_accept_invalid_certs(true)`）。
+3. 关键教训：`req.headers` 这类**字典视图会吞掉重复头**（同名的后一个覆盖前一个），
+   所以"日志里的头"没问题不代表线上没问题 —— 要看 `rawHeaders`。
+
 
 ### 1. 修复「概览」页账户池全空
 **根因**（两处叠加）：

@@ -168,6 +168,10 @@ impl AccountPool {
     pub fn usable_creds(&self, provider: &Provider) -> Vec<Credential> {
         credentials_of(provider)
             .into_iter()
+            // 空 value = 这一条只有加密 authFile（WorkBuddy 桌面端凭据），Rust 引擎
+            // 拿不到明文。绝不拿空 Key 去撞上游：那只会换来一次 401，把账户打进
+            // 认证冷却，面板上看起来像"账号坏了"。
+            .filter(|c| !c.value.is_empty())
             .filter(|c| self.in_cooldown(&provider.id, &c.account_id).is_none())
             .collect()
     }

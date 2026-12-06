@@ -79,8 +79,36 @@ fn unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// 把预先算好的请求头贴到 RequestBuilder 上。
+///
+/// `content-type` **必须跳过**：`.json()` 自己会设一次，再手动设一次就会发出
+/// 两条 `content-type: application/json`。实测 amd 的入口（APISIX 一类）拿到
+/// 重复的 content-type 后会把请求体丢掉，回一个「model/messages 缺失」的
+/// ZodError，看起来像鉴权/模型名问题，实际是报文头重复。
+fn apply_upstream_headers<S, K, V>(
+    mut b: reqwest::RequestBuilder,
+    hdrs: S,
+) -> reqwest::RequestBuilder
+where
+    S: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: AsRef<str>,
+{
+    for (k, v) in hdrs {
+        let k = k.as_ref();
+        if k.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        b = b.header(k, v.as_ref());
+    }
+    b
+}
+
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        // ⚠ 必须只用 HTTP/1.1：Node 版的 undici 只发 HTTP/1.1，而 reqwest 默认会通过
+        // ALPN 协商到 HTTP/2。部分上游的入口在 h2 下拿不到请求体。
+        .http1_only()
         .timeout(Duration::from_secs(600))
         .connect_timeout(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(30))
@@ -1121,18 +1149,32 @@ async fn forward_anthropic_via_openai(
         .into_iter()
         .collect();
         hs.extend(crate::quirks::static_provider_headers(&provider.id).into_iter().map(|(k, v)| (k.to_string(), v)));
+        if provider.effective_profile(&app.cfg) == "opencode" {
+            // 缺 session 头时上游直接 400 MissingSessionID（opencode 的网关
+            // 靠它做会话粘性），必须在发车前补齐。
+            hs.extend(
+                crate::headers::opencode_lane_headers(&oa)
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v)),
+            );
+        }
         (oa.clone(), hs)
     };
 
     let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
+    if std::env::var("DSH_GATEWAY_DEBUG_BODY").is_ok() {
+        gwlog!(
+            "[debug] {} POST {} body={}",
+            provider.id,
+            url,
+            truncate(&payload.to_string(), 600)
+        );
+    }
     let resp = tokio::time::timeout(
         timeout,
         app.send_resilient(&provider.id, &url, |c| {
-            let mut b = c.post(&url).json(&payload);
-            for (k, v) in &hdrs {
-                b = b.header(k.as_str(), v.as_str());
-            }
-            b
+            let b = c.post(&url).json(&payload);
+            apply_upstream_headers(b, hdrs.clone())
         }),
     )
     .await
@@ -1321,16 +1363,18 @@ async fn forward_anthropic_passthrough(
         out["stream"] = json!(true);
     }
     let inbound = inbound_headers(headers);
-    let hdrs = upstream_request_headers(&inbound, api_key, &app.cfg, provider, true);
+    let mut hdrs = upstream_request_headers(&inbound, api_key, &app.cfg, provider, true);
+    if provider.effective_profile(&app.cfg) == "opencode" {
+        for (k, v) in crate::headers::opencode_lane_headers(&out) {
+            hdrs.insert(k.to_string(), v);
+        }
+    }
     let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
     let resp = tokio::time::timeout(
         timeout,
         app.send_resilient(&provider.id, &url, |c| {
-            let mut b = c.post(&url).json(&out);
-            for (k, v) in &hdrs {
-                b = b.header(k.as_str(), v.as_str());
-            }
-            b
+            let b = c.post(&url).json(&out);
+            apply_upstream_headers(b, hdrs.clone())
         }),
     )
     .await
@@ -1464,17 +1508,21 @@ async fn forward_openai(
                         .into_iter()
                         .collect();
                 hs.extend(crate::quirks::static_provider_headers(&provider.id).into_iter().map(|(k, v)| (k.to_string(), v)));
+                if provider.effective_profile(&app.cfg) == "opencode" {
+                    hs.extend(
+                        crate::headers::opencode_lane_headers(&body)
+                            .into_iter()
+                            .map(|(k, v)| (k.to_string(), v)),
+                    );
+                }
                 (body.clone(), hs)
             };
 
             let send = tokio::time::timeout(
                 timeout,
                 app.send_resilient(&provider.id, &url, |c| {
-                    let mut b = c.post(&url).json(&payload);
-                    for (k, v) in &hdrs {
-                        b = b.header(k.as_str(), v.as_str());
-                    }
-                    b
+                    let b = c.post(&url).json(&payload);
+                    apply_upstream_headers(b, hdrs.clone())
                 }),
             )
             .await;
@@ -1645,6 +1693,31 @@ fn method_of(m: &Method) -> &Method {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归：content-type 只能出现一条。
+    ///
+    /// `.json()` 自己会设 content-type，若再把 `upstream_request_headers` 里的那份贴上去，
+    /// 线上就是两条 `content-type: application/json`。amd 的入口会因此丢 body 并回
+    /// 「model/messages 缺失」的 ZodError，aihubmix 则回
+    /// `mime: unexpected content after media subtype`。
+    #[test]
+    fn upstream_headers_never_duplicate_content_type() {
+        let client = reqwest::Client::new();
+        let mut hdrs: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        hdrs.insert("content-type".into(), "application/json".into());
+        hdrs.insert("x-test".into(), "1".into());
+        let req = apply_upstream_headers(client.post("http://example.invalid/"), hdrs)
+            .json(&serde_json::json!({"model":"m","messages":[]}))
+            .build()
+            .expect("request 应能构建");
+        let n = req
+            .headers()
+            .get_all(reqwest::header::CONTENT_TYPE)
+            .iter()
+            .count();
+        assert_eq!(n, 1, "content-type 必须恰好一条，实际 {n} 条");
+        assert_eq!(req.headers().get("x-test").unwrap(), "1");
+    }
 
     #[test]
     fn loopback_hosts() {

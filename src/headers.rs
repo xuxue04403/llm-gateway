@@ -97,6 +97,61 @@ fn opencode_client_headers() -> BTreeMap<String, String> {
     h
 }
 
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// opencode 的「车道」标头：上游用它做会话粘性与路由，缺了就回
+/// `MissingSessionID`（400）——光有 `x-opencode-client` 不够。
+///
+/// Node 版按对话内容派生 session（同一段对话尽量落到同一台机器）；
+/// 这里对前两条消息做哈希，拿不到内容时退化成进程级常量。
+pub fn opencode_lane_headers(body: &serde_json::Value) -> Vec<(&'static str, String)> {
+    use sha2::{Digest, Sha256};
+    static FALLBACK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    let seed = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .map(|arr| {
+            arr.iter()
+                .take(2)
+                .map(|m| m.get("content").cloned().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+                .join("\u{1}")
+        })
+        .unwrap_or_default();
+
+    let session = if seed.is_empty() {
+        FALLBACK
+            .get_or_init(|| {
+                let mut h = Sha256::new();
+                h.update(format!("{}:{}", std::process::id(), now_ms()).as_bytes());
+                hex::encode(h.finalize())[..32].to_string()
+            })
+            .clone()
+    } else {
+        let mut h = Sha256::new();
+        h.update(seed.as_bytes());
+        hex::encode(h.finalize())[..32].to_string()
+    };
+
+    let request = {
+        let mut h = Sha256::new();
+        h.update(format!("{}:{}", std::process::id(), now_ms()).as_bytes());
+        hex::encode(h.finalize())[..16].to_string()
+    };
+
+    vec![
+        ("x-opencode-session", session),
+        ("x-opencode-request", request),
+        ("x-opencode-project", "llm-gateway".to_string()),
+    ]
+}
+
 fn codex_client_headers() -> BTreeMap<String, String> {
     let mut h = BTreeMap::new();
     h.insert(
@@ -199,6 +254,17 @@ pub fn upstream_request_headers(
             "authorization".to_string(),
             format!("Bearer {api_key}"),
         );
+        // 仿真档（claude 一类）走 OpenAI 兼容端点时，上游网关往往按 `x-api-key`
+        // 认身份：只发 Bearer 会被丢到兜底分支，回一个「body 里没有 model」的
+        // ZodError（amd 实测）。两把头同时带上，谁认哪个都能过。
+        if !profile.is_empty() && !matches!(profile.as_str(), "cline" | "codex" | "opencode") {
+            out.entry("x-api-key".to_string())
+                .or_insert_with(|| api_key.to_string());
+            out.entry("accept-language".to_string())
+                .or_insert_with(|| "*".to_string());
+            out.entry("sec-fetch-mode".to_string())
+                .or_insert_with(|| "cors".to_string());
+        }
     }
 
     out.entry("accept".to_string())

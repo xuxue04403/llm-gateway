@@ -18,3 +18,7 @@ desktop/out/
 desktop/testdata/
 desktop/data/
 runtest/usage/
+.tmp/
+runtest/*.out
+runtest/*.json
+runtest/mitm/
