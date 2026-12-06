@@ -1313,7 +1313,14 @@ async fn forward_anthropic_via_openai(
         let out = translate::openai_to_anthropic_message(&json_in, logical_model, fallback_in);
         let mut rec = usage::Record::new(logical_model.to_string(), provider.id.clone(), "/messages");
         rec.dur_ms = started.elapsed().as_millis() as u64;
-        if let Some(u) = out.get("usage") {
+        // 记账要用**上游原始** usage：翻译成 Anthropic 形状后 `input_tokens` 已经含缓存，
+        // 再按 Anthropic 语义（不减）记一遍，`cache_read` 会被重复计入，输入 token 虚高
+        // （实测 158+128 记成 286，而上游 prompt_tokens 本来就是 158）。
+        let usage_src = json_in
+            .get("usage")
+            .cloned()
+            .or_else(|| out.get("usage").cloned());
+        if let Some(u) = usage_src.as_ref() {
             rec.absorb_usage(u);
         }
         usage::record(&rec);

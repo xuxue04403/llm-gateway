@@ -66,6 +66,15 @@
 `proxy.url` → 面板显示「已走代理」，实际请求直连。改为只报**实际生效**的出口：
 直连时 `{"count":0,"active":null,"cooling":[]}`。实测确认。
 
+### 3. `/v1/messages` 非流式的用量把缓存重复计了一次
+
+`input_tokens` 记成 158、`cache_read` 又记 128，总输入变成 286；上游 `prompt_tokens`
+本来就是 158（含 128 缓存）。根因：记账从**翻译后**的 Anthropic usage 吸收，翻译后的
+`input_tokens` 已含缓存，而 Anthropic 分支不再减 `cache_read`。
+
+修法：优先用**上游原始** `usage`（`json_in.usage`）吸收，拿不到才回落翻译后的值。
+实测 `in=30 cache=128`，与流式路径口径一致（30 + 128 = 158）。
+
 ## 本轮（2026-12-06 第三轮）：WorkBuddy 打通 + 用量记录字段修正
 
 ### 1. WorkBuddy 桌面凭据（新增 `src\workbuddy.rs`）
