@@ -33,15 +33,61 @@ pub struct App {
     pub state: State,
     pub accounts: AccountPool,
     pub http: reqwest::Client,
+    /// 不走代理的客户端。规则 1（单家切直连）靠它原地重试。
+    pub http_direct: reqwest::Client,
+    /// 本进程是否真的启用了代理。没启用时"切直连"没有意义。
+    pub proxy_on: bool,
+    /// 实际生效的代理 URL（已脱敏前的原值），只用于判断"代理端口现在通不通"。
+    pub proxy_url: Option<String>,
+    /// 规则 1 的运行期直连清单（host → 状态）。
+    pub direct: std::sync::Mutex<DirectState>,
 }
 
 pub type Shared = Arc<App>;
 
-pub fn build(cfg: Config) -> Shared {
-    let mut builder = reqwest::Client::builder()
+/// 规则 1 的运行期状态（对齐 Node `runtimeDirectHosts` / `runtimeDirectBackoff`）。
+#[derive(Default)]
+pub struct DirectState {
+    pub hosts: std::collections::HashMap<String, DirectHost>,
+    /// host → 下次"交还代理"失败后的退避时长。跨"交还→又判失败"保留才能真的翻倍。
+    pub backoff: std::collections::HashMap<String, i64>,
+    /// 上次做"代理是否恢复"探测的时间（60s 限流，避免每个请求都探一遍）。
+    pub probed_at: i64,
+}
+
+#[derive(Clone)]
+pub struct DirectHost {
+    pub port: u16,
+    pub retry_ms: i64,
+    pub retry_at: i64,
+    /// `proxy-unreachable`（代理端口当时连不上）或 `proxy-path-failed`（端口通、链路坏）。
+    pub reason: &'static str,
+}
+
+/// 「走代理时失败、但直连可达」的 host 多久才给代理**一次**重试机会（对齐 Node 30 分钟）。
+const PROXY_RESTORE_RETRY_BASE_MS: i64 = 30 * 60_000;
+const PROXY_RESTORE_RETRY_MAX_MS: i64 = 2 * 60 * 60_000;
+/// "代理是否恢复"的探测限流（对齐 Node `PROXY_RESTORE_PROBE_MS`）。
+const PROXY_RESTORE_PROBE_MS: i64 = 60_000;
+/// 判断"直连可达"的 TCP 探测超时（对齐 Node `DSH_GW_PROXY_PROBE_MS` 默认 2500ms）。
+const DIRECT_PROBE_MS: u64 = 2_500;
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .connect_timeout(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(30));
+        .pool_idle_timeout(Duration::from_secs(30))
+}
+
+pub fn build(cfg: Config) -> Shared {
+    let mut builder = client_builder();
 
     // 代理决策必须与 Electron 外壳一致，否则会出现"外壳判定代理不可达→直连，
     // 引擎却仍把请求发给一个不存在的端口"，表现为**所有供应商同时 ECONNREFUSED**，
@@ -96,6 +142,8 @@ pub fn build(cfg: Config) -> Shared {
             }),
     };
 
+    let proxy_url_kept = proxy_url.clone();
+    let mut proxy_on = false;
     if let Some(u) = proxy_url {
         match reqwest::Proxy::all(&u) {
             Ok(p) => {
@@ -105,6 +153,7 @@ pub fn build(cfg: Config) -> Shared {
                     p.no_proxy(reqwest::NoProxy::from_string(&no_proxy.join(",")))
                 };
                 builder = builder.proxy(p);
+                proxy_on = true;
                 gwlog!("代理已启用：{}", mask_proxy(&u));
             }
             Err(e) => gwlog!("代理地址无效，将直连：{e}"),
@@ -112,20 +161,23 @@ pub fn build(cfg: Config) -> Shared {
     }
 
     let http = builder.build().unwrap_or_default();
+    // 规则 1 用的直连客户端：不带 proxy，其它设置与主客户端一致（同一套超时/连接池参数，
+    // 只是不复用连接池 —— 走代理和直连本来就是两条链路）。
+    let http_direct = client_builder().build().unwrap_or_default();
     Arc::new(App {
         cfg,
         state: State::new(),
         accounts: AccountPool::new(),
         http,
+        http_direct,
+        proxy_on,
+        proxy_url: proxy_url_kept,
+        direct: std::sync::Mutex::new(DirectState::default()),
     })
 }
 
-/// 代理地址是否**至少能建立 TCP 连接**。
-///
-/// 只探端口，不发 HTTP：HTTP 代理对 CONNECT 的响应、SOCKS 握手各不相同，探测本身反而
-/// 会引入误判；"端口没人监听"已经覆盖了绝大多数现场（代理没启动/端口写错/机器换了）。
-fn proxy_reachable(u: &str, timeout: Duration) -> bool {
-    use std::net::ToSocketAddrs;
+/// 从 URL 里取出 `(host, port)`；没有端口时按 scheme 补默认值。
+fn host_port_of(u: &str) -> Option<(String, u16)> {
     let (scheme, rest) = match u.split_once("://") {
         Some((s, r)) => (s.to_ascii_lowercase(), r),
         None => (String::from("http"), u),
@@ -143,16 +195,246 @@ fn proxy_reachable(u: &str, timeout: Duration) -> bool {
             None => (authority.to_string(), None),
         }
     };
+    if host.is_empty() {
+        return None;
+    }
     let port = port.unwrap_or(match scheme.as_str() {
         "https" => 443,
         "socks5" | "socks5h" | "socks4" | "socks" => 1080,
         _ => 80,
     });
-    match (host.as_str(), port).to_socket_addrs() {
-        Ok(addrs) => addrs.into_iter().any(|a| {
-            std::net::TcpStream::connect_timeout(&a, timeout).is_ok()
-        }),
+    Some((host, port))
+}
+
+/// 真直连的 TCP 可达性探测（不经过任何代理）。
+fn tcp_reachable(host: &str, port: u16, timeout: Duration) -> bool {
+    use std::net::ToSocketAddrs;
+    match (host, port).to_socket_addrs() {
+        Ok(addrs) => addrs
+            .into_iter()
+            .any(|a| std::net::TcpStream::connect_timeout(&a, timeout).is_ok()),
         Err(_) => false,
+    }
+}
+
+/// 代理地址是否**至少能建立 TCP 连接**。
+///
+/// 只探端口，不发 HTTP：HTTP 代理对 CONNECT 的响应、SOCKS 握手各不相同，探测本身反而
+/// 会引入误判；"端口没人监听"已经覆盖了绝大多数现场（代理没启动/端口写错/机器换了）。
+fn proxy_reachable(u: &str, timeout: Duration) -> bool {
+    match host_port_of(u) {
+        Some((host, port)) => tcp_reachable(&host, port, timeout),
+        None => false,
+    }
+}
+
+impl App {
+    /// 这个 host 是否已被规则 1 切成直连。
+    fn host_is_direct(&self, host: &str) -> bool {
+        self.direct
+            .lock()
+            .map(|st| st.hosts.contains_key(host))
+            .unwrap_or(false)
+    }
+
+    /// 给同一条上游链路选出该用的客户端（decorate 之类需要"提前拿客户端"的地方用）。
+    fn client_for_url(&self, url: &str) -> &reqwest::Client {
+        match host_port_of(url) {
+            Some((host, _)) if self.host_is_direct(&host) => &self.http_direct,
+            _ => &self.http,
+        }
+    }
+
+    /// 规则 1 的自动恢复（对齐 Node `maybeRestoreProxy`）：
+    /// - `proxy-unreachable`：代理端口现在通了 = 真恢复 → 立刻切回代理；
+    /// - `proxy-path-failed`：代理端口一直通，坏的只是到该上游的链路，没有低成本恢复信号，
+    ///   因此按 host 独立长退避（首 30 分钟给一次机会，回切仍失败则翻倍，上限 2 小时）。
+    fn maybe_restore_direct(&self) {
+        let now = unix_ms();
+        {
+            let Ok(st) = self.direct.lock() else { return };
+            if st.hosts.is_empty() || now < st.probed_at {
+                return;
+            }
+        }
+
+        // 先取快照、放锁，再做网络探测（探测最长 2.5s，不能拿着锁）。
+        let (unreachable, path_failed) = {
+            let Ok(st) = self.direct.lock() else { return };
+            let mut unreachable = Vec::new();
+            let mut path_failed = Vec::new();
+            for (host, e) in &st.hosts {
+                if e.reason == "proxy-path-failed" {
+                    if now >= e.retry_at {
+                        path_failed.push((host.clone(), e.retry_ms, e.port));
+                    }
+                } else {
+                    unreachable.push(host.clone());
+                }
+            }
+            (unreachable, path_failed)
+        };
+        if unreachable.is_empty() && path_failed.is_empty() {
+            return;
+        }
+        if let Ok(mut st) = self.direct.lock() {
+            st.probed_at = now + PROXY_RESTORE_PROBE_MS;
+        }
+
+        let mut restored: Vec<String> = Vec::new();
+        if !unreachable.is_empty() {
+            let proxy_ok = self
+                .proxy_url
+                .as_deref()
+                .map(|u| proxy_reachable(u, Duration::from_millis(800)))
+                .unwrap_or(false);
+            if proxy_ok {
+                restored = unreachable;
+            }
+        }
+
+        let mut reverted: Vec<(String, i64, u16)> = Vec::new();
+        for (host, prev_ms, port) in path_failed {
+            reverted.push((host, prev_ms, port));
+        }
+
+        if restored.is_empty() && reverted.is_empty() {
+            return;
+        }
+        let mut direct_lost = 0usize;
+        {
+            let Ok(mut st) = self.direct.lock() else { return };
+            for host in &restored {
+                st.hosts.remove(host);
+            }
+            for (host, prev_ms, port) in &reverted {
+                let next = if *prev_ms > 0 {
+                    (*prev_ms * 2).min(PROXY_RESTORE_RETRY_MAX_MS)
+                } else {
+                    PROXY_RESTORE_RETRY_BASE_MS
+                };
+                st.backoff.insert(host.clone(), next);
+                st.hosts.remove(host);
+                if !tcp_reachable(host, *port, Duration::from_millis(DIRECT_PROBE_MS)) {
+                    direct_lost += 1;
+                }
+            }
+        }
+        if !restored.is_empty() {
+            gwlog!(
+                "[proxy] 代理已恢复 → {} 个 host 切回代理（规则 1 的自动恢复）",
+                restored.len()
+            );
+        }
+        if !reverted.is_empty() {
+            gwlog!(
+                "[proxy] {} 个 host 是\"代理通、但到该上游的链路坏\"→ 给代理一次重试机会\
+                 （失败则退避翻倍，上限 {} 分钟）{}",
+                reverted.len(),
+                PROXY_RESTORE_RETRY_MAX_MS / 60_000,
+                if direct_lost > 0 {
+                    format!("；其中 {direct_lost} 个直连当时也不可达，可能就此失效")
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+
+    /// 规则 1 的核心：这次请求走代理失败了，若该上游**直连可达** → 把它的 host 切成直连。
+    ///
+    /// 判据是**两个条件同时成立**（只判"代理不可用"不够：被墙的上游直连本来就必然失败，
+    /// 拿它当判据会把好家误判成死家）。
+    fn switch_host_to_direct(&self, provider_id: &str, upstream_url: &str) -> bool {
+        if !self.proxy_on {
+            return false;
+        }
+        let Some((host, port)) = host_port_of(upstream_url) else {
+            return false;
+        };
+        if self.host_is_direct(&host) {
+            return false;
+        }
+        if !tcp_reachable(&host, port, Duration::from_millis(DIRECT_PROBE_MS)) {
+            gwlog!(
+                "[proxy] {}：代理路径失败，但 {}:{} **直连也不可达** → 不切换\
+                 （被墙的上游直连本来就必然失败；此时切直连只会把\"代理坏\"误判成\"这家坏\"）",
+                provider_id,
+                host,
+                port
+            );
+            return false;
+        }
+        let proxy_ok = self
+            .proxy_url
+            .as_deref()
+            .map(|u| proxy_reachable(u, Duration::from_millis(800)))
+            .unwrap_or(false);
+        let now = unix_ms();
+        if let Ok(mut st) = self.direct.lock() {
+            let retry_ms = st.backoff.get(&host).copied().unwrap_or(0);
+            st.hosts.insert(
+                host.clone(),
+                DirectHost {
+                    port,
+                    retry_ms,
+                    retry_at: if retry_ms > 0 { now + retry_ms } else { 0 },
+                    reason: if proxy_ok {
+                        "proxy-path-failed"
+                    } else {
+                        "proxy-unreachable"
+                    },
+                },
+            );
+            let n = st.hosts.len();
+            drop(st);
+            gwlog!(
+                "[proxy] {}：{}但**直连可达** → 已把 {} 切成直连（规则 1）。\
+                 本进程运行期直连 {} 个 host，代理恢复后会自动切回。",
+                provider_id,
+                if proxy_ok {
+                    "代理路径失败"
+                } else {
+                    "代理不可达（TCP 连不上）"
+                },
+                host,
+                n
+            );
+        }
+        true
+    }
+
+    /// 发请求：代理路径失败且直连可达时，切直连并**原地重试一次**（对齐 Node 规则 1）。
+    ///
+    /// `build` 会被调用两次（首次 + 重试），因此只能在闭包里构造请求，不能传已消费的
+    /// `RequestBuilder`。
+    async fn send_resilient<F>(
+        &self,
+        provider_id: &str,
+        upstream_url: &str,
+        build: F,
+    ) -> Result<reqwest::Response, reqwest::Error>
+    where
+        F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    {
+        self.maybe_restore_direct();
+        let host = host_port_of(upstream_url).map(|(h, _)| h).unwrap_or_default();
+        let direct = !host.is_empty() && self.host_is_direct(&host);
+        let client = if direct { &self.http_direct } else { &self.http };
+        match build(client).send().await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                // 只对"网络层连不上/超时"切直连；HTTP 4xx/5xx 是上游明确应答，切了也没用。
+                if direct || !self.proxy_on || !(e.is_connect() || e.is_timeout()) {
+                    return Err(e);
+                }
+                if !self.switch_host_to_direct(provider_id, upstream_url) {
+                    return Err(e);
+                }
+                gwlog!("[proxy] {}：改用直连重试一次", provider_id);
+                build(&self.http_direct).send().await
+            }
+        }
     }
 }
 
@@ -327,13 +609,28 @@ fn inbound_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, St
 
 async fn health(AxState(app): AxState<Shared>) -> Response {
     let accounts = app.accounts.snapshot(&app.cfg.providers);
-    let proxy = app
-        .cfg
-        .proxy
-        .as_ref()
-        .and_then(|p| p.url.as_deref().map(mask_proxy))
-        .map(|u| json!({ "enabled": true, "url": u }))
-        .unwrap_or_else(|| json!({ "enabled": false }));
+    // 规则 1 的运行期直连 host（对齐 Node proxyStatus().runtimeDirect）：
+    // 排障时要能一眼看出"为什么某几家没走代理"，而不是让人去翻 app.log。
+    let runtime_direct: Vec<String> = app
+        .direct
+        .lock()
+        .map(|st| {
+            let mut v: Vec<String> = st.hosts.keys().cloned().collect();
+            v.sort();
+            v
+        })
+        .unwrap_or_default();
+    // ⚠ 这里必须报**引擎实际采用**的代理，而不是配置里写的那个：
+    // 配置写了 7890 但启动探测判定不可达时，引擎是直连的。若仍报 enabled:true，
+    // 界面会显示"走代理"而请求实际直连，排障时与日志互相矛盾。
+    let proxy = match app.proxy_url.as_deref().filter(|_| app.proxy_on) {
+        Some(u) => json!({
+            "enabled": true,
+            "url": mask_proxy(u),
+            "runtimeDirect": if runtime_direct.is_empty() { Value::Null } else { json!(runtime_direct) },
+        }),
+        None => json!({ "enabled": false, "runtimeDirect": Value::Null }),
+    };
     // egress：Node 版这里回 outletStatus()（多出口轮换状态）。Rust 版只支持单出口
     // （proxy.url），没有 outlets 列表也没有 outletCooldown —— 但字段**必须存在**：
     // dashboard.js:355 的 doResetCooldowns 会读 `cleared.egress`，缺字段会显示 undefined。
@@ -789,40 +1086,58 @@ async fn forward_anthropic_via_openai(
             format!("provider {} 缺少 baseURL", provider.id),
         ));
     }
-    let url = format!("{base}/chat/completions");
-
-    let empty_inbound = std::collections::BTreeMap::new();
-    let mut rb;
-    if crate::freebuff_client::Lane::matches(provider) {
-        // Freebuff：最后一公里装饰（注入 metadata + 设备签名 + 精确头集合）
-        let decorated = crate::freebuff_client::decorate(provider, &app.http, "/chat/completions", &oa)
-            .await
-            .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
-        let url = format!(
+    let lane = crate::freebuff_client::Lane::matches(provider);
+    let url = if lane {
+        // Freebuff 的路径前缀是 /api/v1，不是 /v1
+        format!(
             "{}{}",
             freebuff::host_of(provider.base_url.as_deref().unwrap_or("")),
             freebuff::api_path("/chat/completions")
-        );
-        rb = app.http.post(&url).json(&decorated.body);
-        for (k, v) in &decorated.headers {
-            rb = rb.header(k.as_str(), v.as_str());
-        }
+        )
     } else {
-        let hdrs = upstream_request_headers(&empty_inbound, api_key, &app.cfg, provider, false);
-        rb = app.http.post(&url).json(&oa);
-        for (k, v) in &hdrs {
-            rb = rb.header(k.as_str(), v.as_str());
-        }
-        for (k, v) in crate::quirks::static_provider_headers(&provider.id) {
-            rb = rb.header(k, v);
-        }
-    }
+        format!("{base}/chat/completions")
+    };
+
+    let empty_inbound = std::collections::BTreeMap::new();
+    let (payload, hdrs): (Value, Vec<(String, String)>) = if lane {
+        // Freebuff：最后一公里装饰（注入 metadata + 设备签名 + 精确头集合）
+        let decorated = crate::freebuff_client::decorate(
+            provider,
+            app.client_for_url(&url),
+            "/chat/completions",
+            &oa,
+        )
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+        (decorated.body, decorated.headers)
+    } else {
+        let mut hs: Vec<(String, String)> = upstream_request_headers(
+            &empty_inbound,
+            api_key,
+            &app.cfg,
+            provider,
+            false,
+        )
+        .into_iter()
+        .collect();
+        hs.extend(crate::quirks::static_provider_headers(&provider.id).into_iter().map(|(k, v)| (k.to_string(), v)));
+        (oa.clone(), hs)
+    };
 
     let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
-    let resp = tokio::time::timeout(timeout, rb.send())
-        .await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, format!("{} 超时", provider.id)))?
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("{} 连接失败：{e}", provider.id)))?;
+    let resp = tokio::time::timeout(
+        timeout,
+        app.send_resilient(&provider.id, &url, |c| {
+            let mut b = c.post(&url).json(&payload);
+            for (k, v) in &hdrs {
+                b = b.header(k.as_str(), v.as_str());
+            }
+            b
+        }),
+    )
+    .await
+    .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, format!("{} 超时", provider.id)))?
+    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("{} 连接失败：{e}", provider.id)))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -1007,15 +1322,20 @@ async fn forward_anthropic_passthrough(
     }
     let inbound = inbound_headers(headers);
     let hdrs = upstream_request_headers(&inbound, api_key, &app.cfg, provider, true);
-    let mut rb = app.http.post(&url).json(&out);
-    for (k, v) in &hdrs {
-        rb = rb.header(k.as_str(), v.as_str());
-    }
     let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
-    let resp = tokio::time::timeout(timeout, rb.send())
-        .await
-        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, format!("{} 超时", provider.id)))?
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("{} 连接失败：{e}", provider.id)))?;
+    let resp = tokio::time::timeout(
+        timeout,
+        app.send_resilient(&provider.id, &url, |c| {
+            let mut b = c.post(&url).json(&out);
+            for (k, v) in &hdrs {
+                b = b.header(k.as_str(), v.as_str());
+            }
+            b
+        }),
+    )
+    .await
+    .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, format!("{} 超时", provider.id)))?
+    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("{} 连接失败：{e}", provider.id)))?;
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
@@ -1121,37 +1441,43 @@ async fn forward_openai(
         let mut resp_opt: Option<reqwest::Response> = None;
         let mut account_err: Option<(StatusCode, String)> = None;
         for cred in &creds {
-            let mut rb;
-            if lane {
-                let decorated =
-                    match crate::freebuff_client::decorate(provider, &app.http, upstream_path, &body)
-                        .await
-                    {
-                        Ok(d) => d,
-                        Err(e) => {
-                            gwlog!("freebuff 装饰失败：{e}");
-                            app.state.record_failure(&provider.id, &model, &e, false);
-                            last = Some((StatusCode::SERVICE_UNAVAILABLE, e));
-                            break;
-                        }
-                    };
-                rb = app.http.post(&url).json(&decorated.body);
-                for (k, v) in &decorated.headers {
-                    rb = rb.header(k.as_str(), v.as_str());
+            let (payload, hdrs): (Value, Vec<(String, String)>) = if lane {
+                match crate::freebuff_client::decorate(
+                    provider,
+                    app.client_for_url(&url),
+                    upstream_path,
+                    &body,
+                )
+                .await
+                {
+                    Ok(d) => (d.body, d.headers),
+                    Err(e) => {
+                        gwlog!("freebuff 装饰失败：{e}");
+                        app.state.record_failure(&provider.id, &model, &e, false);
+                        last = Some((StatusCode::SERVICE_UNAVAILABLE, e));
+                        break;
+                    }
                 }
             } else {
-                let hdrs =
-                    upstream_request_headers(&inbound, &cred.value, &app.cfg, provider, false);
-                rb = app.http.post(&url).json(&body);
-                for (k, v) in &hdrs {
-                    rb = rb.header(k.as_str(), v.as_str());
-                }
-                for (k, v) in crate::quirks::static_provider_headers(&provider.id) {
-                    rb = rb.header(k, v);
-                }
-            }
+                let mut hs: Vec<(String, String)> =
+                    upstream_request_headers(&inbound, &cred.value, &app.cfg, provider, false)
+                        .into_iter()
+                        .collect();
+                hs.extend(crate::quirks::static_provider_headers(&provider.id).into_iter().map(|(k, v)| (k.to_string(), v)));
+                (body.clone(), hs)
+            };
 
-            let send = tokio::time::timeout(timeout, rb.send()).await;
+            let send = tokio::time::timeout(
+                timeout,
+                app.send_resilient(&provider.id, &url, |c| {
+                    let mut b = c.post(&url).json(&payload);
+                    for (k, v) in &hdrs {
+                        b = b.header(k.as_str(), v.as_str());
+                    }
+                    b
+                }),
+            )
+            .await;
             let resp = match send {
                 Err(_) => {
                     let msg = format!("{} 超时", provider.id);
@@ -1347,6 +1673,88 @@ mod tests {
         assert!(!proxy_reachable(&format!("http://127.0.0.1:{port}"), Duration::from_millis(200)));
         // 语法完全不是地址 → 不可达，而不是 panic
         assert!(!proxy_reachable(":::", Duration::from_millis(100)));
+    }
+
+    /// 规则 1：只有「代理路径失败 + 直连可达」才切换；直连也不可达时不切 ——
+    /// 否则被墙的家会被误判成「代理坏」，一失败就把它切成直连，之后永远连不上。
+    #[test]
+    fn rule1_switches_only_when_directly_reachable() {
+        use std::net::TcpListener;
+        let app = test_app(true);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(app.switch_host_to_direct(
+            "up",
+            &format!("http://127.0.0.1:{port}/v1/chat/completions")
+        ));
+        assert!(app.host_is_direct("127.0.0.1"));
+        drop(listener);
+        // 另一个 host 没有监听 → 直连不可达 → 不切换
+        assert!(!app.switch_host_to_direct("up2", "http://127.0.0.2:1/v1/chat/completions"));
+        assert!(!app.host_is_direct("127.0.0.2"));
+    }
+
+    /// 没启用代理时「切直连」没有意义，必须直接拒绝（否则会给每个失败的家都记一条直连）。
+    #[test]
+    fn rule1_does_nothing_without_proxy() {
+        let app = test_app(false);
+        assert!(!app.switch_host_to_direct("up", "http://127.0.0.1:1/v1"));
+        assert!(!app.host_is_direct("127.0.0.1"));
+    }
+
+    /// 自动恢复：`proxy-unreachable` 在代理恢复后立刻切回；
+    /// `proxy-path-failed` 必须等退避到期，到期后交还代理并把退避设为首档（30 分钟）。
+    #[test]
+    fn rule1_restore_policy() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = test_app_with_proxy(&format!("http://127.0.0.1:{port}"));
+        let now = unix_ms();
+        {
+            let mut st = app.direct.lock().unwrap();
+            st.hosts.insert(
+                "127.0.0.1".into(),
+                DirectHost { port, retry_ms: 0, retry_at: 0, reason: "proxy-unreachable" },
+            );
+            st.hosts.insert(
+                "127.0.0.2".into(),
+                DirectHost { port, retry_ms: 0, retry_at: now + 60_000, reason: "proxy-path-failed" },
+            );
+            st.hosts.insert(
+                "127.0.0.3".into(),
+                DirectHost { port, retry_ms: 0, retry_at: now - 1, reason: "proxy-path-failed" },
+            );
+            st.probed_at = 0;
+        }
+        app.maybe_restore_direct();
+        let st = app.direct.lock().unwrap();
+        assert!(!st.hosts.contains_key("127.0.0.1"), "代理恢复后应切回代理");
+        assert!(st.hosts.contains_key("127.0.0.2"), "退避未到期应保持直连");
+        assert!(!st.hosts.contains_key("127.0.0.3"), "退避到期应交还代理");
+        assert_eq!(
+            st.backoff.get("127.0.0.3").copied(),
+            Some(PROXY_RESTORE_RETRY_BASE_MS)
+        );
+    }
+
+    fn test_app(proxy_on: bool) -> App {
+        App {
+            cfg: Config::default(),
+            state: State::new(),
+            accounts: AccountPool::new(),
+            http: client_builder().build().unwrap(),
+            http_direct: client_builder().build().unwrap(),
+            proxy_on,
+            proxy_url: if proxy_on { Some("http://127.0.0.1:1".into()) } else { None },
+            direct: std::sync::Mutex::new(DirectState::default()),
+        }
+    }
+
+    fn test_app_with_proxy(url: &str) -> App {
+        let mut app = test_app(true);
+        app.proxy_url = Some(url.to_string());
+        app
     }
 
     #[test]

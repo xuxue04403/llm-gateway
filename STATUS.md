@@ -220,10 +220,22 @@ node node_modules\electron-builder\cli.js --win nsis portable zip
   - 日志 `⚠ 配置的代理 http://127.0.0.1:7899 连不上 … → **不再使用它**。` + `没有可用的代理 → **直连**`
   - `POST /v1/chat/completions` → **200**，`content:"MOCK-OK"`（修复前这种配置必然 502）。
 - 活代理实测（同配置把 7899 起一个 TCP 监听）→ 日志 `代理已启用：http://127.0.0.1:7899`。
-- 产物：重新 `cargo build --release`（2.00 MB）→ `stage-engine` → 在 `%TEMP%\lgapp` 重建 nsis/portable/zip → 自签 → 覆盖 `D:\LLM-Gateway-Rust-1.1.1\`；`resources\engine\llm-gateway-rust.exe` 的 SHA256 与构建产物一致。
+- 产物：重新 `cargo build --release`（2.01 MB）→ `stage-engine` → 在 `%TEMP%\lgapp` 重建 nsis/portable/zip → 自签 → 覆盖 `D:\LLM-Gateway-Rust-1.1.1\`（Setup 110.30 MB、Portable 110.10 MB、zip 147.00 MB）。
+- 打包形态冒烟：`dist\win-unpacked\LLM Gateway Rust.exe` + 干净数据目录 → `/health` 返回 `engine=rust version=1.1.1-rust providers=15 accounts=22`。
+
+### 已补齐：逐 host 的运行期直连切换（规则 1）
+Node 的「单家供应商走代理失败但**直连可达** → 把该 host 临时切直连并原地重试」已对齐（`src/server.rs`）：
+
+- **触发判据**：走代理的请求返回连接/超时错误，**且**对该上游做 2.5s TCP 探测证明直连可达。两个条件必须同时成立 —— 只凭"代理请求失败"就切，会把被墙的供应商误判成代理故障，切完永远连不上。
+- **失败原因分两类**：`proxy-unreachable`（代理端口本身连不上）、`proxy-path-failed`（端口通、到该上游的链路坏）。
+- **恢复策略**：`proxy-unreachable` 只要代理端口恢复就立刻切回；`proxy-path-failed` 首次等 30 分钟给一次机会，回切后仍失败则退避翻倍（上限 2 小时）。每 60s 最多探测一轮。
+- **请求侧**：`send_resilient()` 在切换成功后用独立的 `http_direct` 客户端**原地重发一次**（不带代理），失败则照常进入账户轮换/供应商熔断。
+- 排障可见性：`/health` 的 `proxy` 现在报的是**引擎实际采用**的代理（不是配置里写的那条），并新增 `runtimeDirect` 列出当前被切成直连的 host。
+
+验证：`cargo test` → **69 passed / 0 failed**（新增 `rule1_switches_only_when_directly_reachable`、`rule1_does_nothing_without_proxy`、`rule1_restore_policy`）。
 
 ### 已知差异（未做，按需再补）
-- Node 还有「**单家**供应商走代理失败但直连可达 → 把该 host 临时切直连并原地重试」（`model-gateway.mjs:2088 switchHostToDirect`）。Rust 目前只有**启动期**全局探测，没有逐 host 的运行期切换。若代理活着但规则拦了某家域名，仍会失败；届时再加 `http_direct` 客户端做一次直连重试。
+- Node 的出口轮换（多 outlet rotateOutlet）与 `guards`（loopGuard/toolLoop/roomy）在 Rust 版仍是恒 0 的占位字段。
 
 ## 下一步（可选）
 
