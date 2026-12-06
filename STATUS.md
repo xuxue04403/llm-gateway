@@ -2,7 +2,7 @@
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构引擎（方案 B：GUI 保持 Electron），产出可运行的 **1.1.1-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-06 08:28
+> 最后更新：2026-12-06 09:30
 
 ## 目录
 
@@ -23,7 +23,7 @@
 | HTTP 服务（/health、/v1/models、/v1/messages、/v1/chat/completions、/reset-cooldowns） | ✅ |
 | SSE 双向翻译 + 非流式聚合 | ✅ |
 | 用量记账（与 GUI「使用记录」同格式同路径） | ✅ |
-| 单元测试 | ✅ **65 passed / 0 failed** |
+| 单元测试 | ✅ **70 passed / 0 failed** |
 | 与 mock 上游端到端（流式 + 非流式，OpenAI / Anthropic 两条路径） | ✅ |
 | Electron 外壳接入 Rust 引擎（含 Node 回落） | ✅ |
 | 版本号与品牌区分（1.1.1-rust / Rust 橙 logo） | ✅ |
