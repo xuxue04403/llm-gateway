@@ -2,7 +2,7 @@
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构引擎（方案 B：GUI 保持 Electron），产出可运行的 **1.1.1-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-06 08:00
+> 最后更新：2026-12-06 08:28
 
 ## 目录
 
@@ -23,7 +23,7 @@
 | HTTP 服务（/health、/v1/models、/v1/messages、/v1/chat/completions、/reset-cooldowns） | ✅ |
 | SSE 双向翻译 + 非流式聚合 | ✅ |
 | 用量记账（与 GUI「使用记录」同格式同路径） | ✅ |
-| 单元测试 | ✅ **57 passed / 0 failed** |
+| 单元测试 | ✅ **65 passed / 0 failed** |
 | 与 mock 上游端到端（流式 + 非流式，OpenAI / Anthropic 两条路径） | ✅ |
 | Electron 外壳接入 Rust 引擎（含 Node 回落） | ✅ |
 | 版本号与品牌区分（1.1.1-rust / Rust 橙 logo） | ✅ |
@@ -33,10 +33,38 @@
 | 内存与 Node 版对比 | ✅ 引擎 WS 94.2 → 7.2 MB |
 | 本地代码签名（解除 SmartScreen） | ✅ 自签证书 + `sign-local.ps1` |
 
+## 本轮（2026-12-06）关键改动
+
+### 1. 修复「概览」页账户池全空
+**根因**（两处叠加）：
+- `AppState::new` 调 `AccountPool::snapshot()` 时**没传配置**，而快照只遍历「冷却中」的账户 → 健康账户一条都不出现。
+- `credentials_of()` 的优先级是 `accounts[] → 顶层 apiKey → apiKeys[]`，与 Node `providerAccounts()` 不一致（Node：有 `accounts[]` 就**只用** accounts；否则 `apiKeys[]` → `key1..N`；否则 `apiKey` → `key1`；workbuddy/freebuff 无凭据时造单个 `auto`）。混用造成 `amd#key1` 这类**重复行**。
+
+**修法**（`src\accounts.rs`、`src\server.rs`）：
+- `snapshot(Some(cfg))`：遍历启用的供应商逐条列账户（`key = provider#acct`，`state` = ok/auth/rate/credit，带 `remainMs`/`reason`/`singleKey`），过期冷却自动清理，配置已删但仍在冷却的账户也补列。
+- `credentials_of()` 重写成与 Node `providerAccounts()` 等价（含 workbuddy/freebuff 的 `auto` 账户与「只写 `{id}`」豁免、`apiKeys` 去重）。
+- `usable_creds()`：请求路径只拿不在冷却的凭据；两条转发路径都做**账户级轮换** —— 401/403→auth、429→rate、402→credit 只冷却该账户并换下一把 Key，**不记供应商熔断**（否则一把坏 Key 会把整家关进去）。
+- 429 冷却 120s（`RATE_COOLDOWN_MS`），认证/额度才长冷却。
+
+**验证**：同一份 28 家配置（15 启用），Rust 与 Node 的 `/health.accounts` **逐行一致**：
+`22 条`，`singleKey` 同为 opencode / h-e.top / lizhiapi / x666 / windhub / agnes / aihubmix.com / gemini 这 8 家；`freebuff#auto`、`workbuddy#acct1` 都在。
+
+### 2. 重新打包并交付
+- `cargo test` → 65 passed；`cargo build --release`；`node desktop\scripts\stage-engine.mjs --profile release`。
+- ⚠ **打包必须在工作区内跑 electron-builder**：`desktop\node_modules\app-builder-bin\win\x64\app-builder.exe` 在 workspace 之外被执行时，`EnsureEmptyDir` 一律 `mkdir ...: Access is denied`（TEMP、`D:\`、`D:\IDE` 都试过）。可用写法是在 `%TEMP%\lgapp`（源文件 + `node_modules` junction）里执行
+  `node D:\IDE\dsh\llm-gateway\node_modules\electron-builder\cli.js --win nsis portable` —— 用**工作区内**的 electron-builder，产物落到 `%TEMP%\lgapp\dist` 就正常。
+- 自签 + `sign-local.ps1` → Setup / Portable 均 `Valid`。
+- 交付目录 `D:\LLM-Gateway-Rust-1.1.1\`：Setup、Portable、zip（163,554,746 B）、`使用说明.txt`。
+
+### 3. 实测
+- 便携版（`%TEMP%`，`LLM_GATEWAY_DATA_DIR` 指向干净目录）：`engine=rust version=1.1.1-rust providers=15 accounts=22`，窗口标题 `LLM Gateway Rust`。
+- 解压版（`win-unpacked\LLM Gateway Rust.exe`）：同上。
+- 网关日志：`启动 llm-gateway-rust v1.1.1-rust｜配置 …｜端口 3091｜供应商 15 个`。
+
 ## 本轮（2026-12-05）关键改动
 
 ### 1. 工程迁到 `D:\IDE\llm-gateway-rust`
-- `desktop\node_modules` 是指向 `D:\IDE\dsh\llm-gateway\node_modules` 的 **junction**（原仓库零改动又能复用依赖）。
+- `desktop\node_modules` 是**真实副本**（6,443 文件 / 639.6 MB），不是 junction —— 已实测与 `D:\IDE\dsh\llm-gateway` 完全无关，删掉原仓库不影响本工程构建。
 - `D:\IDE\dsh2`、各类 `probe-*`、`zz*` 临时目录已清理。
 
 ### 2. 版本号与 logo 区分

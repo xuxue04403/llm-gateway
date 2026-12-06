@@ -1,6 +1,6 @@
 //! HTTP 服务：路由、鉴权、回环守卫。
 
-use crate::accounts::{credentials_of, has_credential, AccountPool};
+use crate::accounts::{has_credential, AccountPool, Credential};
 use crate::config::Config;
 use crate::headers::{upstream_base, upstream_request_headers};
 use crate::freebuff;
@@ -188,8 +188,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn json_resp(status: StatusCode, body: &Value) -> Response {
-    let text = serde_json::to_string(body).unwrap_or_else(|_| "{}".into());
+/// 上游状态码是否说明「这一把 Key 不能用」——是的话只冷却该账户、换下一个账户重试，
+/// 而不是把整家供应商打进熔断（那会把同家其它好 Key 一起关掉）。
+///   401/403 —— Key 失效或被吊销（认证类）
+///   429     —— 该 Key 的额度/速率被限（限流类，用短冷却）
+///   402     —— 额度耗尽（额度类）
+fn account_failure_state(status: StatusCode) -> Option<&'static str> {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Some("auth"),
+        StatusCode::TOO_MANY_REQUESTS => Some("rate"),
+        StatusCode::PAYMENT_REQUIRED => Some("credit"),
+        _ => None,
+    }
+}
+
+fn json_resp(status: StatusCode, body: &Value) -> Response {    let text = serde_json::to_string(body).unwrap_or_else(|_| "{}".into());
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
@@ -499,73 +512,115 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
             gwlog!("skip {} (breaker open)", provider.id);
             continue;
         }
-        let creds = credentials_of(&provider);
-        if creds.is_empty() && !crate::freebuff_client::Lane::matches(&provider) {
-            gwlog!("provider {} 凭据不可用", provider.id);
+        // 账户池轮换：优先用不在冷却里的账户；整家都冷却了就跳过这家，
+        // 别拿一把已知失效的 Key 去撞（那是把短期限流升级成封号的路径）。
+        let lane = crate::freebuff_client::Lane::matches(&provider);
+        let mut creds = app.accounts.usable_creds(&provider);
+        if creds.is_empty() && !lane {
+            gwlog!("provider {} 凭据不可用（全部冷却或未配置）", provider.id);
             last_err = Some((
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("provider {} 没有可用凭据", provider.id),
             ));
             continue;
         }
-        let cred_value = creds
-            .first()
-            .map(|c| c.value.clone())
-            .unwrap_or_default();
+        if creds.is_empty() {
+            // freebuff 走本机登录态，没有 apiKey；放一个占位凭据让下面的循环统一处理。
+            creds.push(Credential {
+                account_id: "lane".to_string(),
+                value: String::new(),
+                extra: Vec::new(),
+            });
+        }
         let is_openai = provider
             .protocol
             .as_deref()
             .unwrap_or("openai-chat")
             .eq_ignore_ascii_case("openai-chat");
 
-        let started = Instant::now();
-        let result = if is_openai {
-            forward_anthropic_via_openai(
-                &app,
-                &provider,
-                &cred_value,
-                &model,
-                &cand.upstream_model,
-                &body,
-                stream,
-            )
-            .await
-        } else {
-            forward_anthropic_passthrough(
-                &app,
-                &provider,
-                &cred_value,
-                &headers,
-                &model,
-                &body,
-                stream,
-            )
-            .await
-        };
-        match result {
-            Ok(resp) => {
-                app.state.record_success(&provider.id, &model);
-                gwlog!(
-                    "[call] {model} {} status=ok stream={} dur={}ms",
-                    provider.id,
-                    stream as u8,
-                    started.elapsed().as_millis()
-                );
-                return resp;
+        let mut resp_opt: Option<axum::response::Response> = None;
+        let mut account_err: Option<(StatusCode, String)> = None;
+        for cred in &creds {
+            let started = Instant::now();
+            let result = if is_openai {
+                forward_anthropic_via_openai(
+                    &app,
+                    &provider,
+                    &cred.value,
+                    &model,
+                    &cand.upstream_model,
+                    &body,
+                    stream,
+                )
+                .await
+            } else {
+                forward_anthropic_passthrough(
+                    &app,
+                    &provider,
+                    &cred.value,
+                    &headers,
+                    &model,
+                    &body,
+                    stream,
+                )
+                .await
+            };
+            match result {
+                Ok(resp) => {
+                    app.state.record_success(&provider.id, &model);
+                    gwlog!(
+                        "[call] {model} {} status=ok stream={} dur={}ms cred={}",
+                        provider.id,
+                        stream as u8,
+                        started.elapsed().as_millis(),
+                        cred.account_id
+                    );
+                    resp_opt = Some(resp);
+                    break;
+                }
+                Err((status, msg)) => {
+                    if let Some(st) = account_failure_state(status) {
+                        // 账户级失败：只冷静这一把 Key，换下一个账户重试。
+                        // 不能记供应商熔断 —— 否则一把坏 Key 会把整家关进熔断，好 Key 也一起废。
+                        if cred.account_id != "lane" {
+                            app.accounts
+                                .mark_cooldown(&provider.id, &cred.account_id, st, &msg);
+                        }
+                        gwlog!(
+                            "[call] {model} {} 账户 {} 进入冷却({st}) dur={}ms err={}",
+                            provider.id,
+                            cred.account_id,
+                            started.elapsed().as_millis(),
+                            msg
+                        );
+                        account_err = Some((status, msg));
+                        continue;
+                    }
+                    let rate_limited = status == StatusCode::TOO_MANY_REQUESTS;
+                    app.state
+                        .record_failure(&provider.id, &model, &msg, rate_limited);
+                    gwlog!(
+                        "[call] {model} {} status={} dur={}ms err={}",
+                        provider.id,
+                        status.as_u16(),
+                        started.elapsed().as_millis(),
+                        msg
+                    );
+                    last_err = Some((status, msg));
+                    break;
+                }
             }
-            Err((status, msg)) => {
-                let rate_limited = status == StatusCode::TOO_MANY_REQUESTS;
-                app.state
-                    .record_failure(&provider.id, &model, &msg, rate_limited);
-                gwlog!(
-                    "[call] {model} {} status={} dur={}ms err={}",
-                    provider.id,
-                    status.as_u16(),
-                    started.elapsed().as_millis(),
-                    msg
-                );
-                last_err = Some((status, msg));
-            }
+        }
+        if let Some(resp) = resp_opt {
+            return resp;
+        }
+        if let Some(e) = account_err {
+            gwlog!(
+                "[call] {model} {} 所有账户都失败（最后一个 {}）",
+                provider.id,
+                e.0.as_u16()
+            );
+            last_err = Some(e);
         }
     }
 
@@ -948,20 +1003,14 @@ async fn forward_openai(
             gwlog!("skip {} (breaker open)", provider.id);
             continue;
         }
-        let creds = credentials_of(provider);
-        if creds.is_empty() && !crate::freebuff_client::Lane::matches(provider) {
-            gwlog!("provider {} 凭据不可用", provider.id);
-            continue;
-        }
-        let cred_value = creds.first().map(|c| c.value.clone()).unwrap_or_default();
-
         body["model"] = json!(cand.upstream_model);
         let base = upstream_base(provider.base_url.as_deref().unwrap_or(""));
         if base.is_empty() {
             continue;
         }
         // Freebuff 的路径前缀是 /api/v1，不是 /v1
-        let url = if crate::freebuff_client::Lane::matches(provider) {
+        let lane = crate::freebuff_client::Lane::matches(provider);
+        let url = if lane {
             format!(
                 "{}{}",
                 freebuff::host_of(provider.base_url.as_deref().unwrap_or("")),
@@ -971,65 +1020,111 @@ async fn forward_openai(
             format!("{base}{upstream_path}")
         };
         let inbound = inbound_headers(headers);
-        let mut rb;
-        if crate::freebuff_client::Lane::matches(provider) {
-            let decorated =
-                match crate::freebuff_client::decorate(provider, &app.http, upstream_path, &body)
-                    .await
-                {
-                    Ok(d) => d,
-                    Err(e) => {
-                        gwlog!("freebuff 装饰失败：{e}");
-                        app.state.record_failure(&provider.id, &model, &e, false);
-                        last = Some((StatusCode::SERVICE_UNAVAILABLE, e));
-                        continue;
-                    }
-                };
-            rb = app.http.post(&url).json(&decorated.body);
-            for (k, v) in &decorated.headers {
-                rb = rb.header(k.as_str(), v.as_str());
-            }
-        } else {
-            let hdrs = upstream_request_headers(&inbound, &cred_value, &app.cfg, provider, false);
-            rb = app.http.post(&url).json(&body);
-            for (k, v) in &hdrs {
-                rb = rb.header(k.as_str(), v.as_str());
-            }
-            for (k, v) in crate::quirks::static_provider_headers(&provider.id) {
-                rb = rb.header(k, v);
-            }
+
+        // 账户池轮换：跳过冷却中的账户；整家都冷却则换下一家。
+        let mut creds = app.accounts.usable_creds(provider);
+        if creds.is_empty() && !lane {
+            gwlog!("provider {} 凭据不可用（全部冷却或未配置）", provider.id);
+            continue;
+        }
+        if creds.is_empty() {
+            creds.push(Credential {
+                account_id: "lane".to_string(),
+                value: String::new(),
+                extra: Vec::new(),
+            });
         }
 
         let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
-        let send = tokio::time::timeout(timeout, rb.send()).await;
-        let resp = match send {
-            Err(_) => {
-                let msg = format!("{} 超时", provider.id);
-                app.state.record_failure(&provider.id, &model, &msg, false);
-                last = Some((StatusCode::GATEWAY_TIMEOUT, msg));
-                continue;
+        let mut resp_opt: Option<reqwest::Response> = None;
+        let mut account_err: Option<(StatusCode, String)> = None;
+        for cred in &creds {
+            let mut rb;
+            if lane {
+                let decorated =
+                    match crate::freebuff_client::decorate(provider, &app.http, upstream_path, &body)
+                        .await
+                    {
+                        Ok(d) => d,
+                        Err(e) => {
+                            gwlog!("freebuff 装饰失败：{e}");
+                            app.state.record_failure(&provider.id, &model, &e, false);
+                            last = Some((StatusCode::SERVICE_UNAVAILABLE, e));
+                            break;
+                        }
+                    };
+                rb = app.http.post(&url).json(&decorated.body);
+                for (k, v) in &decorated.headers {
+                    rb = rb.header(k.as_str(), v.as_str());
+                }
+            } else {
+                let hdrs =
+                    upstream_request_headers(&inbound, &cred.value, &app.cfg, provider, false);
+                rb = app.http.post(&url).json(&body);
+                for (k, v) in &hdrs {
+                    rb = rb.header(k.as_str(), v.as_str());
+                }
+                for (k, v) in crate::quirks::static_provider_headers(&provider.id) {
+                    rb = rb.header(k, v);
+                }
             }
-            Ok(Err(e)) => {
-                let msg = format!("{} 连接失败：{e}", provider.id);
-                app.state.record_failure(&provider.id, &model, &msg, false);
-                last = Some((StatusCode::BAD_GATEWAY, msg));
-                continue;
-            }
-            Ok(Ok(r)) => r,
-        };
 
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let msg = format!("upstream {} {}", provider.id, truncate(&text, 400));
-            let rate = status.as_u16() == 429;
-            app.state.record_failure(&provider.id, &model, &msg, rate);
-            last = Some((
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-                msg,
-            ));
-            continue;
+            let send = tokio::time::timeout(timeout, rb.send()).await;
+            let resp = match send {
+                Err(_) => {
+                    let msg = format!("{} 超时", provider.id);
+                    app.state.record_failure(&provider.id, &model, &msg, false);
+                    last = Some((StatusCode::GATEWAY_TIMEOUT, msg));
+                    break;
+                }
+                Ok(Err(e)) => {
+                    let msg = format!("{} 连接失败：{e}", provider.id);
+                    app.state.record_failure(&provider.id, &model, &msg, false);
+                    last = Some((StatusCode::BAD_GATEWAY, msg));
+                    break;
+                }
+                Ok(Ok(r)) => r,
+            };
+
+            let status = resp.status();
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                let msg = format!("upstream {} {}", provider.id, truncate(&text, 400));
+                let mapped = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+                if let Some(st) = account_failure_state(status) {
+                    // 账户级失败：只冷静这一把 Key，换下一个账户重试，不记供应商熔断。
+                    if cred.account_id != "lane" {
+                        app.accounts
+                            .mark_cooldown(&provider.id, &cred.account_id, st, &msg);
+                    }
+                    gwlog!(
+                        "[call] {model} {} 账户 {} 进入冷却({st}) err={}",
+                        provider.id,
+                        cred.account_id,
+                        msg
+                    );
+                    account_err = Some((mapped, msg));
+                    continue;
+                }
+                let rate = status.as_u16() == 429;
+                app.state.record_failure(&provider.id, &model, &msg, rate);
+                last = Some((mapped, msg));
+                break;
+            }
+            resp_opt = Some(resp);
+            break;
         }
+        let Some(resp) = resp_opt else {
+            if let Some(e) = account_err {
+                gwlog!(
+                    "[call] {model} {} 所有账户都失败（最后一个 {}）",
+                    provider.id,
+                    e.0.as_u16()
+                );
+                last = Some(e);
+            }
+            continue;
+        };
 
         app.state.record_success(&provider.id, &model);
         app.state.requests_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

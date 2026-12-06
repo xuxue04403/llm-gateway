@@ -2,9 +2,10 @@
 
 # 运行时产物（日志、mock 抓包、用量记录）不入库
 runtest/*.log
+runtest/*.err
+runtest/*.jsonl
 runtest/*.txt
 runtest/mock-capture.json
-runtest/usage-rust.jsonl
 
 # 测试配置含真实 apiKey 与本机绝对路径，不入库（从本机 Node 版配置复制）
 runtest/*.config.json
