@@ -201,6 +201,30 @@ node node_modules\electron-builder\cli.js --win nsis portable zip
 - ⚠ 在构建目录里跑 `asar.js extract-file src/datadir.js` 会把解出来的**旧文件**写回 `src\`，覆盖你刚同步过去的源码副本；要解包请解到独立目录。
 - ⚠ 端口：Node 现役 3091；测试用 3199 / 3200；mock 3299；打包后默认 3090（取自导入的配置）。
 
+## 2026-12-06 08:40 修：引擎无视外壳的代理降级决策（★ 导致「模型完全无法使用」）
+
+### 现场
+- 用户日志：外壳判定 `⚠ 配置的代理 http://127.0.0.1:7890 连不上 … → 直连`，但引擎紧跟着打 `代理已启用：http://127.0.0.1:7890`，随后所有供应商 `502/503`、freebuff 报 `tcp connect error 127.0.0.1:7890`。
+- 根因：外壳把最终决策放在**环境变量**里（`HTTP_PROXY`/`HTTPS_PROXY` 有值=走代理；判定直连时**主动删掉**这两个变量，并塞 `NO_PROXY`），Node 引擎走 `NODE_USE_ENV_PROXY` 所以一致；Rust 引擎只读 `config.proxy`，完全没看环境变量，于是继续把请求发给一个没人监听的端口。
+- 为什么难发现：`/health` 自检走回环、不经代理，永远绿；日志里也只有「代理已启用」，看起来一切正常。
+
+### 修法（`src/server.rs::build`）
+代理选择顺序改为：
+1. `HTTP_PROXY`/`http_proxy`/`HTTPS_PROXY`/`https_proxy` 环境变量 —— **外壳已经探测过**，直接采用；
+2. 没有环境变量 → 回落 `config.proxy`，但先做 **TCP 800ms 探测**（`proxy_reachable()`），探不通就直连，并打两条与外壳同措辞的警告；
+3. `NO_PROXY`/`no_proxy` 环境变量与 `config.proxy.noProxy` 合并后交给 `reqwest::NoProxy`。
+
+### 验证
+- `cargo test` → **66 passed / 0 failed**（新增 `server::tests::proxy_reachability_probe`：监听端口可达、无 scheme / 带账号密码 / 带尾斜杠都能解析、关闭端口不可达、`:::` 不 panic）。
+- 死代理实测（`runtest\fb-deadproxy.config.json`：`proxy.url=http://127.0.0.1:7899`、`noProxy=[]`、mock 上游 3299）：
+  - 日志 `⚠ 配置的代理 http://127.0.0.1:7899 连不上 … → **不再使用它**。` + `没有可用的代理 → **直连**`
+  - `POST /v1/chat/completions` → **200**，`content:"MOCK-OK"`（修复前这种配置必然 502）。
+- 活代理实测（同配置把 7899 起一个 TCP 监听）→ 日志 `代理已启用：http://127.0.0.1:7899`。
+- 产物：重新 `cargo build --release`（2.00 MB）→ `stage-engine` → 在 `%TEMP%\lgapp` 重建 nsis/portable/zip → 自签 → 覆盖 `D:\LLM-Gateway-Rust-1.1.1\`；`resources\engine\llm-gateway-rust.exe` 的 SHA256 与构建产物一致。
+
+### 已知差异（未做，按需再补）
+- Node 还有「**单家**供应商走代理失败但直连可达 → 把该 host 临时切直连并原地重试」（`model-gateway.mjs:2088 switchHostToDirect`）。Rust 目前只有**启动期**全局探测，没有逐 host 的运行期切换。若代理活着但规则拦了某家域名，仍会失败；届时再加 `http_direct` 客户端做一次直连重试。
+
 ## 下一步（可选）
 
 1. 用 `runtest\freebuff_mock.cjs` 再跑一遍流式，确认 Rust 引擎在**打包形态**下的用量记账落盘（`<data>\logs\usage\*.jsonl`）正常。

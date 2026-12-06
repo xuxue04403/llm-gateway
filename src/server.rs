@@ -43,25 +43,71 @@ pub fn build(cfg: Config) -> Shared {
         .connect_timeout(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(30));
 
-    if let Some(proxy) = cfg.proxy.as_ref() {
-        let enabled = proxy.enabled.unwrap_or(true);
-        if enabled {
-            if let Some(u) = proxy.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                match reqwest::Proxy::all(u) {
-                    Ok(p) => {
-                        let p = if proxy.no_proxy.is_empty() {
-                            p
-                        } else {
-                            p.no_proxy(reqwest::NoProxy::from_string(
-                                &proxy.no_proxy.join(","),
-                            ))
-                        };
-                        builder = builder.proxy(p);
-                        gwlog!("代理已启用：{}", mask_proxy(u));
-                    }
-                    Err(e) => gwlog!("代理地址无效，将直连：{e}"),
+    // 代理决策必须与 Electron 外壳一致，否则会出现"外壳判定代理不可达→直连，
+    // 引擎却仍把请求发给一个不存在的端口"，表现为**所有供应商同时 ECONNREFUSED**，
+    // 而 /health 一切正常（自检走回环）。
+    //
+    // 权威顺序：
+    //   1. `HTTP(S)_PROXY` 环境变量 —— 外壳 resolveProxy() 探测通过（或自动探测到可用代理）
+    //      后才会注入；它判定直连时会**主动删掉**这些变量。
+    //   2. 都没有 → 回落到配置里的 `proxy`，但**必须先做 TCP 探测**，
+    //      探不通就当直连（配置文件里写死一个已失效的代理是最常见的现场）。
+    //   3. 独立运行（runtest / 不开外壳）时同样走第 2 条，因此配置代理仍然可用。
+    let mut no_proxy: Vec<String> = Vec::new();
+    if let Some(p) = cfg.proxy.as_ref() {
+        no_proxy.extend(p.no_proxy.iter().cloned());
+    }
+    for key in ["NO_PROXY", "no_proxy"] {
+        if let Ok(v) = std::env::var(key) {
+            no_proxy.extend(v.split(',').map(|s| s.trim().to_string()));
+        }
+    }
+    no_proxy.retain(|s| !s.is_empty());
+
+    let env_proxy = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|v| v.trim().to_string())
+        .find(|v| !v.is_empty());
+
+    let proxy_url = match env_proxy {
+        Some(u) => Some(u),
+        None => cfg
+            .proxy
+            .as_ref()
+            .filter(|p| p.enabled.unwrap_or(true))
+            .and_then(|p| p.url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_string)
+            .and_then(|u| {
+                if proxy_reachable(&u, Duration::from_millis(800)) {
+                    Some(u)
+                } else {
+                    gwlog!(
+                        "⚠ 配置的代理 {} 连不上（代理没启动 / 端口不对 / 地址写错）→ **不再使用它**。\
+                         不这样做的话，一个不存在的代理会让网关\"健康\"但所有未标记直连的供应商请求全部失败。",
+                        mask_proxy(&u)
+                    );
+                    gwlog!(
+                        "没有可用的代理 → **直连**（供应商请求不经过任何代理）。若确实需要代理：\
+                         先启动它，或到「设置 → 网络代理」改地址 / 关掉代理开关。"
+                    );
+                    None
                 }
+            }),
+    };
+
+    if let Some(u) = proxy_url {
+        match reqwest::Proxy::all(&u) {
+            Ok(p) => {
+                let p = if no_proxy.is_empty() {
+                    p
+                } else {
+                    p.no_proxy(reqwest::NoProxy::from_string(&no_proxy.join(",")))
+                };
+                builder = builder.proxy(p);
+                gwlog!("代理已启用：{}", mask_proxy(&u));
             }
+            Err(e) => gwlog!("代理地址无效，将直连：{e}"),
         }
     }
 
@@ -72,6 +118,42 @@ pub fn build(cfg: Config) -> Shared {
         accounts: AccountPool::new(),
         http,
     })
+}
+
+/// 代理地址是否**至少能建立 TCP 连接**。
+///
+/// 只探端口，不发 HTTP：HTTP 代理对 CONNECT 的响应、SOCKS 握手各不相同，探测本身反而
+/// 会引入误判；"端口没人监听"已经覆盖了绝大多数现场（代理没启动/端口写错/机器换了）。
+fn proxy_reachable(u: &str, timeout: Duration) -> bool {
+    use std::net::ToSocketAddrs;
+    let (scheme, rest) = match u.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => (String::from("http"), u),
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        match stripped.split_once(']') {
+            Some((h, p)) => (h.to_string(), p.trim_start_matches(':').parse::<u16>().ok()),
+            None => (stripped.to_string(), None),
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()),
+            None => (authority.to_string(), None),
+        }
+    };
+    let port = port.unwrap_or(match scheme.as_str() {
+        "https" => 443,
+        "socks5" | "socks5h" | "socks4" | "socks" => 1080,
+        _ => 80,
+    });
+    match (host.as_str(), port).to_socket_addrs() {
+        Ok(addrs) => addrs.into_iter().any(|a| {
+            std::net::TcpStream::connect_timeout(&a, timeout).is_ok()
+        }),
+        Err(_) => false,
+    }
 }
 
 fn mask_proxy(u: &str) -> String {
@@ -1245,6 +1327,26 @@ mod tests {
         assert!(hostname_is_loopback("[::1]:3091"));
         assert!(!hostname_is_loopback("evil.com"));
         assert!(!hostname_is_loopback(""));
+    }
+
+    #[test]
+    fn proxy_reachability_probe() {
+        use std::net::TcpListener;
+        // 端口上有人监听 → 可达
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(proxy_reachable(&format!("http://127.0.0.1:{port}"), Duration::from_millis(500)));
+        // 不带 scheme / 带账号密码 / 带尾斜杠都要能解析出同一个 host:port
+        assert!(proxy_reachable(&format!("127.0.0.1:{port}/"), Duration::from_millis(500)));
+        assert!(proxy_reachable(
+            &format!("http://user:pass@127.0.0.1:{port}"),
+            Duration::from_millis(500)
+        ));
+        // 端口关掉 → 不可达（用一个刚释放的端口，避免撞上别的服务）
+        drop(l);
+        assert!(!proxy_reachable(&format!("http://127.0.0.1:{port}"), Duration::from_millis(200)));
+        // 语法完全不是地址 → 不可达，而不是 panic
+        assert!(!proxy_reachable(":::", Duration::from_millis(100)));
     }
 
     #[test]
