@@ -250,13 +250,18 @@ impl AnthropicStream {
             }
         }
 
+        // WorkBuddy 每帧都带 `"finish_reason": ""`（空串，表示"还没结束"）。
+        // 这里必须判非空：`Some("")` 会让第一帧就收尾，客户端会看到
+        // message_delta/message_stop 跑到 content_block 前面的错乱顺序。
         if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
-            if !self.tool_blocks.is_empty() {
-                self.stop_reason = "tool_use";
-            } else {
-                self.stop_reason = crate::translate::stop_reason_from_finish(Some(fr));
+            if !fr.is_empty() {
+                if !self.tool_blocks.is_empty() {
+                    self.stop_reason = "tool_use";
+                } else {
+                    self.stop_reason = crate::translate::stop_reason_from_finish(Some(fr));
+                }
+                out.push_str(&self.finish());
             }
-            out.push_str(&self.finish());
         }
 
         out
@@ -348,5 +353,30 @@ mod tests {
         let mut s = AnthropicStream::new("m");
         s.push(&serde_json::from_str(&chunk(json!({"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}]}))).unwrap());
         assert!(s.finish().is_empty());
+    }
+
+    /// WorkBuddy 的每帧都带 `"finish_reason": ""`。空串是"还没结束"，
+    /// 不能当收尾信号，否则 message_delta/message_stop 会跑到正文前面。
+    #[test]
+    fn empty_finish_reason_keeps_stream_open() {
+        let mut s = AnthropicStream::new("m");
+        let a = s.push(&serde_json::from_str(&chunk(json!({
+            "choices":[{"delta":{"content":""},"finish_reason":""}]
+        }))).unwrap());
+        assert!(a.contains("message_start"));
+        assert!(!a.contains("message_stop"), "空 finish_reason 不应收尾");
+
+        let b = s.push(&serde_json::from_str(&chunk(json!({
+            "choices":[{"delta":{"content":"Hi"},"finish_reason":""}]
+        }))).unwrap());
+        assert!(b.contains("text_delta"));
+        assert!(!b.contains("message_stop"));
+
+        let c = s.push(&serde_json::from_str(&chunk(json!({
+            "choices":[{"delta":{"content":""},"finish_reason":"stop"}]
+        }))).unwrap());
+        assert!(c.contains("content_block_stop"));
+        assert!(c.contains("message_stop"));
+        assert!(c.contains("\"stop_reason\":\"end_turn\""));
     }
 }

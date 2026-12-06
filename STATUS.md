@@ -23,7 +23,7 @@
 | HTTP 服务（/health、/v1/models、/v1/messages、/v1/chat/completions、/reset-cooldowns） | ✅ |
 | SSE 双向翻译 + 非流式聚合 | ✅ |
 | 用量记账（与 GUI「使用记录」同格式同路径） | ✅ |
-| 单元测试 | ✅ **75 passed / 0 failed** |
+| 单元测试 | ✅ **76 passed / 0 failed** |
 | 与 mock 上游端到端（流式 + 非流式，OpenAI / Anthropic 两条路径） | ✅ |
 | Electron 外壳接入 Rust 引擎（含 Node 回落） | ✅ |
 | 版本号与品牌区分（1.1.1-rust / Rust 橙 logo） | ✅ |
@@ -32,6 +32,39 @@
 | 安装/便携/解压版实测 | ✅ 见「验证记录」 |
 | 内存与 Node 版对比 | ✅ 引擎 WS 94.2 → 7.2 MB |
 | 本地代码签名（解除 SmartScreen） | ✅ 自签证书 + `sign-local.ps1` |
+
+## 本轮（2026-12-06 第四轮）：Anthropic 流式丢正文 + 出口状态谎报
+
+### 1. `/v1/messages` 流式内容丢失（WorkBuddy 等带空 `finish_reason` 的上游）
+
+现象：`POST /v1/messages` 要流式时，客户端只收到
+`message_start → message_delta → message_stop`，**正文一个字都没有**，而且
+`message_stop` 出现在 `content_block` 之前。非流式正常，`/v1/chat/completions`
+流式也正常（那条路径是纯透传，不经过翻译器）。
+
+根因：`src\sse.rs` 的 `push()` 用
+`choice.get("finish_reason").and_then(Value::as_str)` 判结束。WorkBuddy 的**每一帧**
+都带 `"finish_reason": ""`（空串表示"还没结束"），`Some("")` 命中了结束分支 →
+**第一帧就发 `finish()`**，`finished = true`，后面的正文帧继续输出
+`content_block_start/delta`，于是顺序错乱、看起来像"没有内容"。
+
+修法：只有非空 `finish_reason` 才收尾。Node 版语义等价（`if (choice.finish_reason)`
+是 truthy 判断，空串为假）。回归测试 `empty_finish_reason_keeps_stream_open`
+逐帧断言：空串不收尾、正文能出 `text_delta`、真 `stop` 才补
+`content_block_stop` + `message_stop`。
+
+实测修复后序列：`message_start → content_block_start → content_block_delta("Hi! 👋 …")
+→ content_block_stop → message_delta(usage 158/13, cache_read 128) → message_stop`。
+
+排查手法（下次同类问题直接用）：临时环境变量 `DSH_GATEWAY_DEBUG_SSE=1` 会把翻译器
+读到的每一行 SSE 打到引擎日志（`[sse] "data: {...}"`），一眼就能看出上游帧长什么样、
+我们有没有解析到。默认不设，零开销。
+
+### 2. `/health.egress` 在直连模式下谎报"已走代理"
+
+启动时若代理探测失败，引擎会降级直连（`proxy_on = false`），但 `egress` 仍回配置里的
+`proxy.url` → 面板显示「已走代理」，实际请求直连。改为只报**实际生效**的出口：
+直连时 `{"count":0,"active":null,"cooling":[]}`。实测确认。
 
 ## 本轮（2026-12-06 第三轮）：WorkBuddy 打通 + 用量记录字段修正
 

@@ -677,15 +677,13 @@ async fn health(AxState(app): AxState<Shared>) -> Response {
     // ⚠ 形状必须与 Node 一致：{count, active, cooling[]}。
     // ⚠ `active` 必须已脱敏 —— /health 免鉴权，本机任意进程都能读；Node 曾漏掩 outletStatus().active，
     //   配 `http://user:SuperSecret123@…` 时明文口令直接外泄（见 model-gateway.mjs maskOutletUrl 注释）。
-    //   这里复用同一个 mask_proxy，且没有 outlets 时回落到 proxy.url（Node 同款回落），
-    //   否则会谎报"直连"。
-    let egress_active = app
-        .cfg
-        .proxy
-        .as_ref()
-        .filter(|p| p.enabled.unwrap_or(true))
-        .and_then(|p| p.url.as_deref())
-        .map(mask_proxy);
+    // ⚠ 只能报**实际生效**的出口：启动时若代理探测失败，我们会降级直连（`proxy_on=false`），
+    //   此时再回配置里的 proxy.url 就是谎报（面板会显示"已走代理"，而请求其实直连）。
+    let egress_active = if app.proxy_on {
+        app.proxy_url.as_deref().map(mask_proxy)
+    } else {
+        None
+    };
     let egress = json!({
         "count": if egress_active.is_some() { 1 } else { 0 },
         "active": egress_active,
@@ -1358,6 +1356,9 @@ fn anthropic_stream_response(resp: reqwest::Response, model: &str, meter: usage:
                     let line = line.trim_end_matches(['\r', '\n']).to_string();
                     if line.is_empty() {
                         continue;
+                    }
+                    if std::env::var_os("DSH_GATEWAY_DEBUG_SSE").is_some() {
+                        gwlog!("[sse] {:?}", line);
                     }
                     if let Some(rest) = line.strip_prefix("data:") {
                         let data = rest.trim();
