@@ -276,6 +276,21 @@ pub fn upstream_request_headers(
         .clone()
         .or_else(|| std::env::var("DSH_GATEWAY_ENCODING").ok())
         .unwrap_or_else(|| "gzip, deflate, br, zstd".to_string());
+    // 只声明**真能解码**的编码。reqwest 这里没开 `zstd` feature（zstd-sys 要 C 编译器，
+    // 本机 MSVC 是坏的），而默认值里带了 zstd —— 上游（Cloudflare 那几家）就真回 zstd，
+    // 我们拿到的是 `28 B5 2F FD` 开头的二进制，再当 JSON 解析就变成
+    // 「上游返回非 JSON：(�/�…」，lizhiapi / x666 的 502 就是这么来的。
+    let encoding = encoding
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("zstd"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let encoding = if encoding.is_empty() {
+        "gzip, deflate, br".to_string()
+    } else {
+        encoding
+    };
     out.insert("accept-encoding".to_string(), encoding);
 
     if cfg.upstream_keep_alive == Some(true) {

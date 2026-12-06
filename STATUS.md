@@ -93,6 +93,21 @@ usage 记为 `status=ok`、`stream` 分别为 0/1、`endpoint` 为 `/messages`�
 **教训**：测上游适配必须用用户真实配置（尤其 `clientProfile`/`clientUA`），
 简化配置会把一类"头部被判成第三方客户端"的问题藏起来。
 
+### 7. 剩下几家 502 的根因：我们声明了 zstd 却解不了
+
+`src\headers.rs` 默认发 `accept-encoding: gzip, deflate, br, zstd`，但 `Cargo.toml`
+里 reqwest **没开 `zstd` feature**（`zstd-sys` 要 C 编译器，本机 MSVC 是坏的）。
+Cloudflare 那几家（lizhiapi、x666）真就回 zstd，我们拿到 `28 B5 2F FD` 开头的二进制，
+再当 JSON 解析 → `502 上游返回非 JSON：(�/�…`。
+
+修法：贴头前把 `accept-encoding` 里的 `zstd` **过滤掉**（配置项
+`upstreamAcceptEncoding` / 环境变量 `DSH_GATEWAY_ENCODING` 也一并过滤）。
+
+实测：`lizhiapi` 8780ms **200**、`x666` 2406ms **200**、`agentrouter` 5013ms **200**
+（修复前全是 502）。`h-e.top` 仍慢（直连 curl 也要 24s，是上游本身慢，不是我们的问题）；
+`agnes` / `gemini` 在用户配置里 `models[].id` 是空的，属于"没配模型"，不是链路问题。
+
+
 
 
 
