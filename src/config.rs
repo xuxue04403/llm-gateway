@@ -34,6 +34,17 @@ pub struct Config {
     /// 整体请求预算（毫秒）
     #[serde(rename = "requestBudgetMs", default)]
     pub request_budget_ms: Option<u64>,
+    /// 三项防护开关（缺省全开）。字段值可能是 true/false，也可能是 "on"/"off"/1/0，
+    /// 故用 Value 承接，由 `guards::cfg_bool` 归一。
+    #[serde(rename = "loopGuard", default)]
+    pub loop_guard: Option<Value>,
+    #[serde(rename = "toolLoop", default)]
+    pub tool_loop: Option<Value>,
+    #[serde(default)]
+    pub roomy: Option<Value>,
+    /// roomy 是否允许去上游 `/models` 学上下文窗口。默认关（不在请求关键路径上探测上游）。
+    #[serde(rename = "roomyLearn", default)]
+    pub roomy_learn: Option<Value>,
     #[serde(flatten, default)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -143,6 +154,35 @@ impl Config {
         self.port.unwrap_or(3091)
     }
 
+    /// 三项防护是否开启。优先级（与 Node 对齐）：配置项 > 同名环境变量 > 缺省 true。
+    pub fn guard_enabled(&self, which: GuardKind) -> bool {
+        let (cfg_v, env_name) = match which {
+            GuardKind::LoopGuard => (self.loop_guard.as_ref(), "DSH_GATEWAY_LOOP_GUARD"),
+            GuardKind::ToolLoop => (self.tool_loop.as_ref(), "DSH_GATEWAY_TOOL_LOOP"),
+            GuardKind::Roomy => (self.roomy.as_ref(), "DSH_GATEWAY_ROOMY"),
+        };
+        // Node 的 cfgBool(cfg && cfg.X, cfgBool(env, DEFAULT))：配置优先、其次环境、最后缺省。
+        if cfg_v.is_some() {
+            crate::guards::cfg_bool(cfg_v, true)
+        } else {
+            crate::guards::cfg_bool(
+                std::env::var(env_name).ok().map(Value::String).as_ref(),
+                true,
+            )
+        }
+    }
+
+    /// `roomyLearn`：允许 roomy 去上游目录学窗口（默认关）。
+    pub fn roomy_learn_enabled(&self) -> bool {
+        if let Some(v) = self.roomy_learn.as_ref() {
+            return crate::guards::cfg_bool(Some(v), false);
+        }
+        // 临时变量必须先落具名 —— `env::var(..).ok().map(..).as_ref()` 会在表达式结束时
+        // 释放 String，返回的引用指向已销毁的数据（E0515）。
+        let env_v = std::env::var("DSH_GATEWAY_ROOMY_LEARN").ok().map(Value::String);
+        crate::guards::cfg_bool(env_v.as_ref(), false)
+    }
+
     /// 启用的供应商，按 priority 升序、同级按数组顺序（稳定排序）。
     pub fn providers_for_model(&self) -> Vec<&Provider> {
         let mut list: Vec<(usize, &Provider)> = self
@@ -159,4 +199,12 @@ impl Config {
         });
         list.into_iter().map(|(_, p)| p).collect()
     }
+}
+
+/// 三项防护的标识。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardKind {
+    LoopGuard,
+    ToolLoop,
+    Roomy,
 }

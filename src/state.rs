@@ -25,6 +25,13 @@ pub struct State {
     pub requests_total: AtomicU64,
     pub requests_ok: AtomicU64,
     pub requests_fail: AtomicU64,
+    /// 三项防护的运行期计数（进程内累计，重启归零 —— 与 Node 一致：
+    /// 这三个数回答的是"这个进程替你做了什么"，不是"历史上做过多少"）。
+    pub guard_loop: AtomicU64,
+    pub guard_tool_loop: AtomicU64,
+    pub guard_roomy: AtomicU64,
+    /// `previous_response_id` 模式下"死循环无法判定"的提示：同一 response.id 只记一次。
+    loop_undetectable: Mutex<std::collections::HashSet<String>>,
 }
 
 impl State {
@@ -36,7 +43,42 @@ impl State {
             requests_total: AtomicU64::new(0),
             requests_ok: AtomicU64::new(0),
             requests_fail: AtomicU64::new(0),
+            guard_loop: AtomicU64::new(0),
+            guard_tool_loop: AtomicU64::new(0),
+            guard_roomy: AtomicU64::new(0),
+            loop_undetectable: Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    /// 记一次防护命中（loop / toolLoop / roomy）。
+    pub fn bump_guard(&self, which: crate::config::GuardKind) {
+        use crate::config::GuardKind::*;
+        let a = match which {
+            LoopGuard => &self.guard_loop,
+            ToolLoop => &self.guard_tool_loop,
+            Roomy => &self.guard_roomy,
+        };
+        a.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn guard_counts(&self) -> (u64, u64, u64) {
+        (
+            self.guard_loop.load(Ordering::Relaxed),
+            self.guard_tool_loop.load(Ordering::Relaxed),
+            self.guard_roomy.load(Ordering::Relaxed),
+        )
+    }
+
+    /// 同一个 `previous_response_id` 是否已经提示过（第一次返回 true 并记住）。
+    pub fn mark_loop_undetectable(&self, rid: &str) -> bool {
+        let mut g = match self.loop_undetectable.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if g.len() >= 256 {
+            g.clear();
+        }
+        g.insert(rid.to_string())
     }
 
     fn key(provider: &str, model: &str) -> String {

@@ -18,8 +18,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use serde_json::{json, Value};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -689,6 +690,10 @@ async fn health(AxState(app): AxState<Shared>) -> Response {
         "active": egress_active,
         "cooling": [],
     });
+    let (gl, gt, gr) = app.state.guard_counts();
+    let loop_on = app.cfg.guard_enabled(crate::config::GuardKind::LoopGuard);
+    let tool_on = app.cfg.guard_enabled(crate::config::GuardKind::ToolLoop);
+    let roomy_on = app.cfg.guard_enabled(crate::config::GuardKind::Roomy);
     json_resp(
         StatusCode::OK,
         &json!({
@@ -702,11 +707,19 @@ async fn health(AxState(app): AxState<Shared>) -> Response {
             "proxy": proxy,
             "egress": egress,
             "usage": usage::totals(),
+            // 三项防护的运行期计数 + 是否开启。
+            // ⚠ 界面把「关闭」和「开着但 0 次」画成两种状态（dashboard.js renderGuards），
+            //   所以 `enabled` 必须如实反映配置，不能恒为 false 让用户以为功能坏了。
             "guards": {
-                "loopGuard": 0,
-                "toolLoop": 0,
-                "roomy": 0,
-                "enabled": { "loopGuard": false, "toolLoop": false, "roomy": false }
+                "loopGuard": gl,
+                "toolLoop": gt,
+                "roomy": gr,
+                "enabled": {
+                    "loopGuard": loop_on,
+                    "toolLoop": tool_on,
+                    "roomy": roomy_on,
+                    "roomyLearn": app.cfg.roomy_learn_enabled(),
+                }
             }
         }),
     )
@@ -812,7 +825,7 @@ async fn models(AxState(app): AxState<Shared>, headers: HeaderMap) -> Response {
 }
 
 /// POST /v1/chat/completions 与 /v1/responses —— 原样转发（OpenAI 协议）。
-async fn chat(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body) -> Response {
+async fn chat(AxState(app): AxState<Shared>, headers: HeaderMap, uri: axum::http::Uri, body: Body) -> Response {
     if !host_is_loopback(&headers) {
         return json_resp(
             StatusCode::FORBIDDEN,
@@ -849,7 +862,14 @@ async fn chat(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body) -> 
             )
         }
     };
-    forward_openai(&app, &headers, req_body, "/chat/completions").await
+    // `/v1/responses` 也走这个 handler，但两条线的请求体形状不同（`input` vs `messages`），
+    // 死循环判定与 usage 记账都得按真实入口区分 —— 不能一律当 chat。
+    let path = if uri.path().starts_with("/v1/responses") {
+        "/responses"
+    } else {
+        "/chat/completions"
+    };
+    forward_openai(&app, &headers, req_body, path).await
 }
 
 /// POST /v1/messages —— Anthropic 协议进、按候选供应商协议出。
@@ -912,7 +932,46 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     gwlog!("[call] {model} messages stream={stream}");
 
-    let candidates = candidates_for(&app.cfg, &model, body_has_image(&body));
+    let mut candidates = candidates_for(&app.cfg, &model, body_has_image(&body));
+    // ③ roomy：装不下这次请求的候选排到最后（不删除）。
+    if app.cfg.guard_enabled(crate::config::GuardKind::Roomy) {
+        if let Some((order, est, moved)) = roomy_order(&app.cfg, &candidates, &model, &body) {
+            candidates = order;
+            app.state.bump_guard(crate::config::GuardKind::Roomy);
+            gwlog!(
+                "[route] {model}: 约 {est} tokens，装不下的候选排到最后：{}（不删除 —— 全都失败时仍会轮到它们）",
+                moved.join("、")
+            );
+        }
+    }
+    // ② toolLoop：Anthropic 协议进来了同样的死循环也要拦。
+    //   这里用 "anthropic-messages" 口径 —— 调用/结果藏在 content 的 tool_use/tool_result 块里。
+    if app.cfg.guard_enabled(crate::config::GuardKind::ToolLoop) {
+        if let Some(info) = crate::guards::detect_tool_loop(&body, "anthropic-messages") {
+            let text = crate::guards::tool_loop_notice(&info);
+            app.state.bump_guard(crate::config::GuardKind::ToolLoop);
+            gwlog!(
+                "[loop] {model}: 工具死循环 —— 连续 {} 轮相同调用（{}）→ 本地作答，不发给任何上游",
+                info.repeats,
+                info.names.join("、")
+            );
+            let mut rec = usage::Record::new(model.clone(), "(local)", "/messages");
+            rec.stream = stream;
+            rec.out_tok = crate::guards::rough_tokens(&Value::String(text.clone())) as u64;
+            usage::record(&rec);
+            if stream {
+                return sse_response(crate::guards::local_sse(
+                    "anthropic-messages",
+                    &model,
+                    &text,
+                ));
+            }
+            return json_resp(
+                StatusCode::OK,
+                &crate::guards::local_whole_body("anthropic-messages", &model, &text),
+            );
+        }
+    }
     let mut last_err: Option<(StatusCode, String)> = None;
     for cand in candidates {
         let Some(provider) = app
@@ -1274,7 +1333,7 @@ async fn forward_anthropic_via_openai(
         );
         // 「方式」列读的就是这个字段：不置 true，流式请求会全部显示成非流式。
         meter.stream = true;
-        Ok(anthropic_stream_response(resp, logical_model, meter))
+        Ok(anthropic_stream_response(resp, logical_model, meter, Some(app.clone())))
     } else {
         let ctype = resp
             .headers()
@@ -1337,8 +1396,24 @@ fn truncate(s: &str, n: usize) -> String {
 /// `meter` 为旁路记账器：它**只读不改**字节，翻译逻辑看到的仍是原始 SSE。
 /// 之所以包在翻译之前而不是之后：上游带 `include_usage`，用量分片在
 /// OpenAI 格式里；翻译后 Anthropic 帧的 usage 语义已被改写，还得再反解一次。
-fn anthropic_stream_response(resp: reqwest::Response, model: &str, meter: usage::Record) -> Response {
-    let stream = resp.bytes_stream().map(move |chunk| {
+/// 把上游 OpenAI SSE 流翻译成 Anthropic SSE 流。
+///
+/// `guard`：非空时在外层再包一层环守卫。**必须包在翻译器外面** —— 翻译器逐帧吐
+/// Anthropic 事件，而环守卫要看的是上游原始帧里的正文增量；顺序反了就看不到增量。
+fn anthropic_stream_response(
+    resp: reqwest::Response,
+    model: &str,
+    meter: usage::Record,
+    guard: Option<Shared>,
+) -> Response {
+    let mut tr = AnthropicStream::new(model);
+    let model_owned = model.to_string();
+    let want_guard = guard
+        .as_ref()
+        .map(|a| a.cfg.guard_enabled(crate::config::GuardKind::LoopGuard))
+        .unwrap_or(false);
+    let armed = guard.clone();
+    let raw = resp.bytes_stream().map(move |chunk| {
         let chunk = match chunk {
             Ok(c) => c,
             Err(_) => return Err(std::io::Error::other("upstream stream error")),
@@ -1347,11 +1422,29 @@ fn anthropic_stream_response(resp: reqwest::Response, model: &str, meter: usage:
     });
     // Box::pin 是为了拿到 Unpin —— reqwest 的 bytes_stream 不保证 Unpin，
     // 而 MeteredStream 要靠 Pin::new(&mut inner) 转发。
-    let stream = usage::MeteredStream::new(Box::pin(stream), meter);
+    let raw: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> = Box::pin(raw);
 
-    let mut translator = AnthropicStream::new(model);
+    // 环守卫包在**最内层**（贴着上游原始帧），MeteredStream 再包在它外面。
+    // 这样 `finish_ok()` 仍是具体类型上的方法，不会被类型擦除掉；
+    // 环守卫补的收尾帧里没有 usage 字段，不会干扰记账嗅探。
+    let guarded: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> = if want_guard {
+        let mut gs = crate::guards::LoopGuardStream::new(raw, "anthropic-messages");
+        if let Some(a) = armed {
+            let who = model_owned.clone();
+            gs = gs.on_trip(move |msg| {
+                a.state.bump_guard(crate::config::GuardKind::LoopGuard);
+                gwlog!("[loop] {who}: 检测到重复 → 已切断并停止拉取上游：{msg}");
+            });
+        }
+        Box::pin(gs)
+    } else {
+        raw
+    };
+
+    let mut stream = usage::MeteredStream::new(guarded, meter);
+    // unfold 里要 `stream.finish_ok()` —— 直接把它作为状态带着走，不要先 move 进不可变绑定。
     let body_stream = futures_util::stream::unfold(
-        (stream, translator, String::new(), false),
+        (stream, tr, String::new(), false),
         |(mut stream, mut tr, mut buf, done)| async move {
             if done {
                 return None;
@@ -1537,6 +1630,62 @@ async fn forward_openai(
                 "model \"{model}\" is not offered by any configured provider — 请检查网关配置里该模型所属供应商的 models 列表"
             )),
         );
+    }
+
+    // ③ roomy：把"装不下这次请求"的候选排到最后。
+    //   ⚠ 只重排、不删除 —— 全都失败时仍会轮到它们（Nest 版的承诺，也是用户回滚的退路）。
+    if app.cfg.guard_enabled(crate::config::GuardKind::Roomy) {
+        if let Some((order, est, moved)) = roomy_order(&app.cfg, &candidates, &model, &body) {
+            candidates = order;
+            app.state.bump_guard(crate::config::GuardKind::Roomy);
+            gwlog!(
+                "[route] {model}: 约 {est} tokens，装不下的候选排到最后：{}（不删除 —— 全都失败时仍会轮到它们）",
+                moved.join("、")
+            );
+        }
+    }
+
+    // ② toolLoop：同一批工具调用连着重复 N 轮、结果也一样 → 本地作答，不发给任何上游。
+    //   必须在候选循环之前判 —— 目的就是"一次都不发给上游"。
+    if app.cfg.guard_enabled(crate::config::GuardKind::ToolLoop) {
+        let wire = if upstream_path.contains("responses") {
+            "openai-responses"
+        } else {
+            "openai-chat"
+        };
+        if let Some(info) = crate::guards::detect_tool_loop(&body, wire) {
+            let text = crate::guards::tool_loop_notice(&info);
+            app.state.bump_guard(crate::config::GuardKind::ToolLoop);
+            gwlog!(
+                "[loop] {model}: 工具死循环 —— 连续 {} 轮相同调用（{}）→ 本地作答，不发给任何上游",
+                info.repeats,
+                info.names.join("、")
+            );
+            let mut rec = usage::Record::new(model.clone(), "(local)", upstream_path);
+            rec.stream = stream;
+            rec.out_tok = crate::guards::rough_tokens(&Value::String(text.clone())) as u64;
+            usage::record(&rec);
+            if stream {
+                return sse_response(crate::guards::local_sse(wire, &model, &text));
+            }
+            return json_resp(
+                StatusCode::OK,
+                &crate::guards::local_whole_body(wire, &model, &text),
+            );
+        }
+        // previous_response_id 有状态模式：body 里只有本轮增量，死循环判不出来 ——
+        // 每个 response id 只提示一次，免得刷屏。
+        if wire == "openai-responses" {
+            if let Some(rid) = body.get("previous_response_id").and_then(Value::as_str) {
+                if crate::guards::tool_exchanges(&body, wire).is_empty()
+                    && app.state.mark_loop_undetectable(rid)
+                {
+                    gwlog!(
+                        "[loop] previous_response_id 模式：本轮 body 只有增量条目，死循环无法判定（如需保护请关闭有状态模式或把历史放进 input）"
+                    );
+                }
+            }
+        }
     }
 
     let mut last: Option<(StatusCode, String)> = None;
@@ -1727,12 +1876,33 @@ async fn forward_openai(
             // 同上：流式标记必须显式置位，否则「方式」列全部显示非流式。
             rec.stream = true;
             let meter = usage::MeteredStream::new(resp.bytes_stream(), rec);
+            // ① loopGuard：边转发边嗅探正文增量，判出循环就停止拉上游并在流尾补错误帧。
+            //   ⚠ 必须在 MeteredStream 之外再包一层 —— 内层负责记账（靠 Drop 收尾），
+            //     外层负责"提前停止拉取"；顺序反了就会先记完账再切断，账目与实际不符。
+            let wire = if upstream_path.contains("responses") {
+                "openai-responses"
+            } else {
+                "openai-chat"
+            };
+            let body_stream: axum::body::Body = if app.cfg.guard_enabled(crate::config::GuardKind::LoopGuard) {
+                // 闭包要能记计数，只能把 App 的 Arc 一起搬进去（State 本身不 Clone）。
+                let app2 = app.clone();
+                let m2 = model.clone();
+                let mut gs = crate::guards::LoopGuardStream::new(Box::pin(meter), wire);
+                gs = gs.on_trip(move |msg| {
+                    app2.state.bump_guard(crate::config::GuardKind::LoopGuard);
+                    gwlog!("[loop] {m2}: 检测到重复 → 已切断并停止拉取上游：{msg}");
+                });
+                Body::from_stream(Box::pin(gs))
+            } else {
+                Body::from_stream(meter)
+            };
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
                 .header(header::CACHE_CONTROL, "no-cache")
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .body(Body::from_stream(meter))
+                .body(body_stream)
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
         // 客户端要非流式、上游却回 SSE（freebuff / opencode / codex 这类"只接受流式"的车道）：
@@ -1758,7 +1928,10 @@ async fn forward_openai(
             }
             usage::record(&rec);
             return match agg {
-                Ok(v) => json_resp(StatusCode::OK, &v),
+                Ok(v) => match loop_text_of_openai(&app, &model, &v) {
+                    Some(msg) => loop_guard_response(app, &model, upstream_path, stream, &msg),
+                    None => json_resp(StatusCode::OK, &v),
+                },
                 Err(reason) => json_resp(
                     StatusCode::BAD_GATEWAY,
                     &json!({ "error": { "message": reason, "type": "upstream_truncated" } }),
@@ -1778,7 +1951,10 @@ async fn forward_openai(
             );
         }
         usage::record(&rec);
-        return json_resp(StatusCode::OK, &v);
+        return match loop_text_of_openai(&app, &model, &v) {
+            Some(msg) => loop_guard_response(app, &model, upstream_path, stream, &msg),
+            None => json_resp(StatusCode::OK, &v),
+        };
     }
 
     let (status, msg) = last.unwrap_or((
@@ -1794,8 +1970,134 @@ async fn forward_openai(
     json_resp(status, &crate::quirks::error_body(&msg))
 }
 
-fn body_has_image_openai(body: &Value) -> bool {
-    body.get("messages")
+/// 从一条**已聚合**的 OpenAI 形状回复里跑一遍环守卫。
+///
+/// 流式路径能边转发边判，非流式只能等整包到齐后再扫一遍 —— 但两者必须用
+/// **同一套判据**，否则同一个模型流式能拦、非流式漏过去，用户会觉得"有时灵有时不灵"。
+///
+/// 这里刻意只看 `choices[].message.content`（等价于 Node 的 `loopGuardWordsOf`），
+/// 不看 `reasoning_content` —— 模型反复权衡同一件事时 reasoning 天然高重复。
+fn loop_text_of_openai(app: &Shared, model: &str, v: &Value) -> Option<String> {
+    if !app.cfg.guard_enabled(crate::config::GuardKind::LoopGuard) {
+        return None;
+    }
+    let mut g = crate::guards::LoopGuard::new();
+    let mut any = false;
+    if let Some(choices) = v.get("choices").and_then(Value::as_array) {
+        for ch in choices {
+            let Some(text) = ch
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            any = true;
+            if let Some(msg) = g.feed(text) {
+                return Some(msg);
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    // 兜尾：末尾没有句读的那一截本来不会被计数，补一个换行把它 flush 成单元。
+    // 少了这一步，"整段都是同一句话、但最后没写标点"就会漏判 —— 而这恰好是最常见形态。
+    g.feed("\n")
+}
+
+/// 环守卫命中后的统一响应：非流式回 502 风格的错误体，流式回一帧 `loop_guard` 事件。
+///
+/// 为什么非流式要**改写状态码**而不是像流式那样"截断后正常结束"：
+/// 非流式客户端拿到的是一整条 JSON，截断它等于给出一段没头没尾的话；
+/// 明确报错至少让调用方能重试，而不是把半截内容当成成功结果记账。
+fn loop_guard_response(
+    app: &Shared,
+    model: &str,
+    endpoint: &str,
+    stream: bool,
+    msg: &str,
+) -> Response {
+    app.state.bump_guard(crate::config::GuardKind::LoopGuard);
+    gwlog!("[loop] {model}: 非流式回复重复 → 已改成错误返回：{msg}");
+    let mut rec = usage::Record::new(model.to_string(), "(local)", endpoint);
+    rec.stream = stream;
+    rec.status = "ok".into();
+    usage::record(&rec);
+    if stream {
+        return sse_response(crate::guards::local_sse("openai-chat", model, ""));
+    }
+    json_resp(
+        StatusCode::BAD_GATEWAY,
+        &json!({ "error": { "message": msg, "type": "loop_guard", "code": "loop_guard" } }),
+    )
+}
+
+/// ③ roomy 的候选重排：把"窗口装不下这次请求"的候选挪到队尾。
+///
+/// 返回 `(新顺序, 估算 tokens, 被挪走的候选标签)`；不需要重排时返回 `None`。
+///
+/// 三条边界（都来自 Node 版踩过的坑）：
+///  · 只有一个候选 → 不动（挪了也没得选，只是让日志更吵）；
+///  · 窗口未知（0）→ 当作"装得下"，**绝不**因为不知道就往后排；
+///  · 一个都装不下 → 不动（全都超长时重排没有任何收益，只会掩盖真实原因）。
+fn roomy_order(
+    cfg: &crate::config::Config,
+    candidates: &[crate::router::Candidate],
+    model: &str,
+    body: &Value,
+) -> Option<(Vec<crate::router::Candidate>, usize, Vec<String>)> {
+    if candidates.len() < 2 {
+        return None;
+    }
+    let est = crate::guards::rough_tokens(body);
+    if est == 0 {
+        return None;
+    }
+    let mut fits: Vec<crate::router::Candidate> = Vec::new();
+    let mut too_big: Vec<crate::router::Candidate> = Vec::new();
+    let mut moved: Vec<String> = Vec::new();
+    for c in candidates {
+        let win = cfg
+            .providers
+            .iter()
+            .find(|p| p.id == c.provider_id)
+            .map(|p| {
+                // ⚠ 取**第一条有值**的窗口声明，不能用 find() 取第一条 —— 同一逻辑名
+                //   在多家可能只有部分声明了窗口，取到空的那条等于没判。
+                crate::models::model_entries(p)
+                    .into_iter()
+                    .filter(|e| e.logical == model)
+                    .find_map(|e| e.context_window)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        if win > 0 && (win as usize) < est {
+            moved.push(format!("{}({}K)", c.provider_id, win / 1024));
+            too_big.push(c.clone());
+        } else {
+            fits.push(c.clone());
+        }
+    }
+    if too_big.is_empty() || fits.is_empty() {
+        return None;
+    }
+    fits.extend(too_big);
+    Some((fits, est, moved))
+}
+
+/// 直接回一段 SSE 文本（本地作答 / 透传固定帧时用）。
+fn sse_response(text: String) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Body::from(text))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn body_has_image_openai(body: &Value) -> bool {    body.get("messages")
         .and_then(Value::as_array)
         .map(|msgs| {
             msgs.iter().any(|m| match m.get("content") {

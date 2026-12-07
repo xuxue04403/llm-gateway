@@ -10,7 +10,13 @@ static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
 
 pub fn init(path: PathBuf) {
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            // 以前这里 `let _ =` 吞掉错误，结果整场会话的日志全丢、只剩界面空白。
+            eprintln!(
+                "[gateway] 无法创建日志目录（{}）：{e}（将退化为只写 stderr）",
+                dir.display()
+            );
+        }
     }
     if let Ok(mut g) = LOG_PATH.lock() {
         *g = Some(path);
@@ -33,15 +39,27 @@ pub fn log(msg: &str) {
 
     let path = LOG_PATH.lock().ok().and_then(|g| g.clone());
     if let Some(p) = path {
-        match std::fs::OpenOptions::new()
+        let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&p)
-            .and_then(|mut f| f.write_all(line.as_bytes()))
-        {
+            .and_then(|mut f| f.write_all(line.as_bytes()));
+        match written {
             Ok(_) => {}
             Err(e) => {
-                if !WRITE_FAILED.swap(true, Ordering::Relaxed) {
+                // 目录可能在启动后被删掉（用户清缓存、安全软件隔离）——
+                // 重建一次再试，避免整场会话的日志全丢；只有重建也失败才报错。
+                let recovered = p
+                    .parent()
+                    .map(|d| std::fs::create_dir_all(d).is_ok())
+                    .unwrap_or(false)
+                    && std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&p)
+                        .and_then(|mut f| f.write_all(line.as_bytes()))
+                        .is_ok();
+                if !recovered && !WRITE_FAILED.swap(true, Ordering::Relaxed) {
                     eprintln!("[gateway] 日志写入失败（{}）：{e}", p.display());
                 }
             }

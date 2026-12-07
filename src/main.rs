@@ -9,6 +9,7 @@ mod accounts;
 mod config;
 mod freebuff;
 mod freebuff_client;
+mod guards;
 mod headers;
 mod log;
 mod models;
