@@ -14,7 +14,12 @@
 | `shell\` | **Tauri 2 桌面外壳**（当前使用） |
 | `desktop\` | 旧 Electron 外壳副本（保留作参考，不再打包） |
 | `runtest\` | mock 上游与测试配置（含真实 key 的配置已 gitignore） |
-| `D:\LLM-Gateway-Rust-1.1.2\` | **交付目录**（签名后的三个 exe + README） |
+| `deliver\1.1.2-rust\` | **交付目录**（签名后的三个 exe + README；二进制不入库） |
+
+> 约定：**所有代码、测试与交付物都在 `D:\IDE\llm-gateway-rust\` 之内**。
+> 不要再往 `D:\` 根、`D:\IDE\` 直属或 `%TEMP%` 下建测试目录 —— 2026-12-07 曾散落
+> 23 个 `D:\IDE\lgw-*` 与 144 个 `%TEMP%\lgw-*`，清理时容易误删。
+> 临时目录一律用 `target\` 下（该目录已 gitignore，且是本会话沙箱里唯一允许子进程写的区域）。
 
 ## 当前进度
 
