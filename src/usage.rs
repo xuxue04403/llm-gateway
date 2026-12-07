@@ -58,6 +58,9 @@ pub struct Record {
     pub cache_write: u64,
     /// 见模块注释：OpenAI 的 prompt_tokens 含缓存命中，要先减掉
     pub in_tok_includes_cache: bool,
+    /// 请求编号（`r000123`）。流式请求在流结束才记账，那时早已离开入口作用域，
+    /// 只能把它随 `Record` 带过去 —— 否则日志里这条用量行对不上是哪次调用。
+    pub req_id: String,
 }
 
 impl Record {
@@ -69,6 +72,12 @@ impl Record {
             status: "ok".into(),
             ..Default::default()
         }
+    }
+
+    /// 带上请求编号（链式写法，六处记账点都靠它把用量行和 [call] 行串起来）。
+    pub fn with_req(mut self, req_id: impl Into<String>) -> Self {
+        self.req_id = req_id.into();
+        self
     }
 
     /// 从一份 `usage` 对象里吸取 token 数。同时认两家协议：
@@ -177,7 +186,43 @@ pub fn record(r: &Record) {
     if r.model.is_empty() {
         return;
     }
+    log_summary(r);
     log_to_dir(r, USAGE_DIR.lock().ok().and_then(|g| g.clone()));
+}
+
+/// 把一次调用摊成人能读的一行，写进网关日志。
+///
+/// 为什么放在这里而不是各条转发路径里：引擎里记账的入口有 6 处（流式嗅探、
+/// 非流式、Anthropic 转换、本地守卫作答、全失败兜底、透传），逐个加日志必然
+/// 漏一两处 —— 正是"日志内容过少"的成因。`record()` 是它们唯一的汇合点，
+/// 在这里打就天然覆盖全部路径，也不会重复（`MeteredStream` 自己去了重）。
+fn log_summary(r: &Record) {
+    let tag = if r.req_id.is_empty() {
+        "-".to_string()
+    } else {
+        r.req_id.clone()
+    };
+    // inTek 落盘口径是"非缓存输入"，这里把缓存读/写补齐，方便一眼看出缓存有没有命中
+    let mut cache = String::new();
+    if r.cache_read > 0 || r.cache_write > 0 {
+        cache = format!(" cache={}/{}", r.cache_read, r.cache_write);
+    }
+    let ttfb = if r.ttfb_ms > 0 {
+        format!(" ttfb={}ms", r.ttfb_ms)
+    } else {
+        String::new()
+    };
+    crate::log::gwlog!(
+        "[usage] {tag} {} {} {} status={} stream={} in={} out={}{cache}{ttfb} dur={}ms",
+        r.model,
+        r.provider,
+        r.endpoint,
+        r.status,
+        if r.stream { 1 } else { 0 },
+        r.in_tok,
+        r.out_tok,
+        r.dur_ms
+    );
 }
 
 /// 记账主体。`dir` 为 `None`（未 `init`）时只累计进程内 totals，不落盘 ——
@@ -299,6 +344,17 @@ impl<S> MeteredStream<S> {
             started: std::time::Instant::now(),
             ttfb_ms: 0,
         }
+    }
+
+    /// 用**请求入口**的时刻当计时起点。
+    ///
+    /// 默认的 `new` 只能从「拿到上游响应头」开始计时，于是流式请求的 `dur` 恒为
+    /// 0~几毫秒（上游首个字节一到就结束了计时窗口）—— 日志里 `stream=1 dur=0ms`
+    /// 看起来像没耗时，实际这次调用花了几秒在排队/建连/上游思考上。
+    /// 把入口时刻传进来，`dur` 才是用户真正等待的时长。
+    pub fn with_start(mut self, at: std::time::Instant) -> Self {
+        self.started = at;
+        self
     }
 
     /// 流已经在语义上正常收尾（看到 `[DONE]` / `message_stop`）。

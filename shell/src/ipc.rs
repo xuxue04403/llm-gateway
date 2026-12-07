@@ -189,6 +189,10 @@ pub fn spawn_log_pump(gw: Gateway, app: AppHandle) {
 }
 
 /// 每秒检查一次引擎状态，变化时广播（Electron 版是事件驱动，这里轮询更省事且够快）。
+///
+/// 顺带维护托盘图标：Electron 版托盘菜单是事件驱动的，能同时在「启动/停止」时改
+/// tooltip；这里只有这一处状态轮询，托盘的提示文字与图标颜色必须跟着它走 ——
+/// 只在 `build()` 时设一次 tooltip 会导致明明在跑、悬停却写着「已停止」。
 pub fn spawn_state_watch(st: Shared, app: AppHandle) {
     std::thread::spawn(move || {
         let mut last = String::new();
@@ -204,6 +208,7 @@ pub fn spawn_state_watch(st: Shared, app: AppHandle) {
             if sig != last {
                 last = sig.clone();
                 st.broadcast(&app);
+                sync_tray(&st, &app);
             }
         }
     });
@@ -221,6 +226,69 @@ pub fn tray_tip(st: &Shared) -> String {
     } else {
         format!("{APP_NAME} · 已停止")
     }
+}
+
+/// 网关是否"活着"（启动中或已就绪都算）—— 决定托盘图标是原色还是灰色。
+fn gateway_alive(st: &Shared) -> bool {
+    let g = st.gw.get_state();
+    g.get("running").and_then(Value::as_bool).unwrap_or(false)
+        || g.get("ready").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// 把图标转成灰度，并整体降一点亮度 —— 表示「已停止」。
+///
+/// 为什么不另做一套灰色 PNG 资源：图标只有一张，运行中/停止两种状态靠同一份
+/// RGBA 现算灰度即可，省得为每个尺寸各维护两个文件、也不会出现两份图标不同步。
+fn desaturate(px: &[u8]) -> Vec<u8> {
+    let mut out = px.to_vec();
+    for c in out.chunks_exact_mut(4) {
+        // Rec. 601 亮度。透明像素不动，避免边缘出现一圈灰边
+        if c[3] == 0 {
+            continue;
+        }
+        let y = (0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32) as u8;
+        // 压到 78%：纯灰度在深色任务栏上太扎眼，"灰掉"应该更暗一档
+        let g = (y as f32 * 0.78) as u8;
+        c[0] = g;
+        c[1] = g;
+        c[2] = g;
+    }
+    out
+}
+
+/// 同步托盘提示文字与图标颜色（运行=原色红，停止=灰色）。
+pub fn sync_tray(st: &Shared, app: &AppHandle) {
+    let Some(tray) = app.tray_by_id("main-tray") else {
+        return;
+    };
+    let tip = tray_tip(st);
+    let _ = tray.set_tooltip(Some(&tip));
+    let alive = gateway_alive(st);
+    // 只在提示文字真的变了时记一行：托盘刷新很频繁（状态轮询 + 手动起停），
+    // 每次都写日志会把应用日志刷满，反而看不到别的。
+    {
+        static LAST: Mutex<Option<String>> = Mutex::new(None);
+        let mut last = match LAST.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if last.as_deref() != Some(tip.as_str()) {
+            *last = Some(tip.clone());
+            st.log.info(format!(
+                "托盘状态：{tip}（图标{}）",
+                if alive { "原色" } else { "灰色" }
+            ));
+        }
+    }
+    let Some(base) = app.default_window_icon() else {
+        return;
+    };
+    let icon = if alive {
+        base.clone()
+    } else {
+        tauri::image::Image::new_owned(desaturate(base.rgba()), base.width(), base.height())
+    };
+    let _ = tray.set_icon(Some(icon));
 }
 
 fn st(app: &AppHandle) -> Result<Shared, Value> {
@@ -1241,4 +1309,41 @@ fn rand_suffix() -> String {
     let mut b = [0u8; 4];
     rand::thread_rng().fill_bytes(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 透明像素必须原样保留：托盘图标边缘是抗锯齿的半透明像素，
+    /// 一旦被涂成灰色就会在深色任务栏上出现一圈灰边。
+    #[test]
+    fn desaturate_keeps_alpha_and_skips_transparent() {
+        let px = vec![
+            220, 40, 30, 255, // 品牌红 → 变成同一个灰度值
+            200, 100, 50, 128, // 半透明 → 灰度化但 alpha 不动
+            0, 0, 0, 0, // 全透明 → 一个字节都不改
+        ];
+        let out = desaturate(&px);
+        assert_eq!(out.len(), 12);
+        assert_eq!(out[3], 255);
+        assert_eq!(out[7], 128);
+        assert_eq!(&out[8..12], &[0, 0, 0, 0]);
+        // 三个通道相等 = 真的灰了
+        assert_eq!(out[0], out[1]);
+        assert_eq!(out[1], out[2]);
+        assert_eq!(out[4], out[5]);
+        assert_eq!(out[5], out[6]);
+        // 亮红转灰后必须比原红暗（0.78 系数）
+        assert!(out[0] < 220);
+    }
+
+    /// 同一个图标不能被就地改写 —— 托盘要在原色/灰色间来回切，
+    /// `desaturate` 若复用输入缓冲，切回原色时拿到的是已被灰化的数据。
+    #[test]
+    fn desaturate_does_not_mutate_input() {
+        let px = vec![220, 40, 30, 255];
+        let _ = desaturate(&px);
+        assert_eq!(px, vec![220, 40, 30, 255]);
+    }
 }

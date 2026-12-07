@@ -3,7 +3,7 @@
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
 > 产出可运行的 **1.1.2-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-07 16:45
+> 最后更新：2026-12-07 19:30
 
 ## 目录
 
@@ -14,7 +14,8 @@
 | `shell\` | **Tauri 2 桌面外壳**（当前使用） |
 | `desktop\` | 旧 Electron 外壳副本（保留作参考，不再打包） |
 | `runtest\` | mock 上游与测试配置（含真实 key 的配置已 gitignore） |
-| `deliver\1.1.2-rust\` | **交付目录**（签名后的**两个** exe + README；二进制不入库） |
+| `out\LLM-Gateway\` | **打包前验证目录**：最新免安装程序 + 真实数据；验完才发 `deliver\` |
+| `deliver\1.1.2-rust\` | **交付目录（发布位）**（签名后的**两个** exe + README；二进制不入库） |
 
 > 约定：**所有代码、测试与交付物都在 `D:\IDE\llm-gateway-rust\` 之内**。
 > 不要再往 `D:\` 根、`D:\IDE\` 直属或 `%TEMP%` 下建测试目录 —— 2026-12-07 曾散落
@@ -35,7 +36,7 @@
 | **同一供应商多接入点自动切换（`baseURLs`，新增功能）** | ✅ 引擎 + 校验 + 界面，mock 四条路径实测 |
 | 引擎单元测试 | ✅ **96 passed / 0 failed** |
 | **Tauri 2 外壳：24 个 IPC 动作全部移植** | ✅ |
-| 外壳单元测试 | ✅ **78 passed / 0 failed** |
+| 外壳单元测试 | ✅ **80 passed / 0 failed** |
 | 8 页逐页截图回归（0 JS 异常） | ✅ |
 | 一键写入（dsh / claude-code / codex / opencode / envscript） | ✅ 五目标全部实跑，预览给整份文件 |
 | 连通性测试 / 目录抓取 / 模型列表 / 测速 | ✅ 用本地 mock 验证 |
@@ -45,6 +46,98 @@
 | 进程身份校验（不误杀 Electron 版引擎） | ✅ |
 | **引擎嵌入主程序、首次运行释放（单文件分发）** | ✅ 实测：单 exe 起，引擎自动释放到 `<data>\engine\` |
 | **端口被占自动让路（3091→3092…）** | ✅ 实测：日志 + 界面 + `/health` 均报实际端口 |
+| **日志可分析（`[req]`/`[route]`/`[call]`/`[usage]` + 请求编号）** | ✅ 引擎 + 日志页分色，mock 实测 |
+| **托盘图标随状态变色（运行原色 / 停止灰色）** | ✅ 实测：tooltip 与图标同步 |
+| **`out\LLM-Gateway\` 打包前验证目录** | ✅ 已建立并跑通（见下节） |
+
+## 本次（2026-12-07 晚）：日志可分析 + 托盘状态 + out 验证目录
+
+### 1. 日志「内容过少」的根因与整改（用户 m10927 第 1 条）
+
+用户贴的日志页只有一行 `[call] deepseek-v4.1-flash opencode status=ok stream=1 dur=1987ms cred=key1`。
+根因不是日志页过滤掉了，而是**引擎本来就没记那么多**：`[call]` 只有 9 个输出点，
+成功路径只写「模型名 + 状态 + 耗时 + 凭据」，没有 token 数、没有上游 URL、没有请求规模、
+没有请求级串联 ID；而用量记录（`usage::Record`）里这些字段**全都有**，只是在另一个文件里。
+
+- `src\log.rs`：新增 `next_req_id()` → `r000001` 形式的请求号（`AtomicU64`）。
+  短号而非 UUID：日志要能人眼扫、能复制到命令行 grep。
+- `src\usage.rs`：`Record` 加 `req_id`（流式请求在流结束才记账，那时已离开入口作用域，
+  只能随 Record 带过去）；新增 `log_summary()`，在 `record()` 里 `log_to_dir` **之前**调用 ——
+  `record()` 是六处记账点的唯一汇合点，在这里打日志天然覆盖全部路径且不会重复。
+  输出：`[usage] r000001 model provider /path status=ok stream=1 in=51 out=12 ttfb=5ms dur=7ms`。
+- `src\usage.rs` 新增 `MeteredStream::with_start(at)`：`new()` 从「拿到响应头」起计时，
+  流式请求的 `dur` 恒为 0~几毫秒（看起来像没耗时，实际几秒花在排队/建连/上游思考上）；
+  改用请求入口时刻，`dur` 才是用户真正等待的时长。
+- `src\server.rs` 新增 `ReqShape`（`msgs` / `tools` / `~tok` / `max_tokens` / `image`）：
+  入口打一行 `[req] r000001 POST /chat/completions mock-alpha stream=0 msgs=1 tools=1 ~11tok max_tokens=60`。
+  **只统计不记录正文** —— 日志会被贴到 issue/群聊里，正文含用户代码与密钥。
+- 所有 `[call]`/`[route]` 行加请求号；成功行补 `url=`；`forward_openai` 补 `[route]` 候选行。
+- `forward_anthropic_passthrough`（Anthropic 原生协议透传）原来**完全没有日志、没有记账**：
+  流式裸传 `resp.bytes_stream()`。现在补了 `[call] … passthrough stream=… url=…`，
+  流式包 `MeteredStream`，非流式 `absorb_usage` 后 `usage::record`。
+- 日志页 `shell\renderer\js\logs.js`：新增 `logLineHtml()`，把一行拆成
+  `<span class="ts">[时间]</span>` + `<span class="tag t-{name}">[来源]</span>` + 正文，
+  分色显示（`t-req` 紫 / `t-route` 蓝 / `t-call` 青 / `t-usage` 灰）。
+  以前一行同色，三个 `[..]` 把真正要看的内容挤到 60 字符之后，几乎没法扫。
+- 实测（mock，`out\LLM-Gateway` 版外壳 + 真实渲染层，`eval-cdp` 取 DOM）：
+  ```
+  [req]   r000001 POST /chat/completions mock-alpha stream=0 msgs=1 tools=1 ~11tok max_tokens=60
+  [route] r000001 mock-alpha → mockprov / mock-alpha
+  [call]  r000001 mock-alpha mockprov status=ok stream=0 dur=5ms url=http://127.0.0.1:3472 from=local
+  [usage] r000001 mock-alpha mockprov /chat/completions status=ok stream=0 in=51 out=12 dur=5ms
+  [req]   r000002 POST /messages mock-beta stream=1 msgs=1 tools=1 ~11tok max_tokens=64
+  [call]  r000002 mock-beta mockprov status=ok stream=1 dur=4ms cred=key1
+  [usage] r000002 mock-beta mockprov /messages status=ok stream=1 in=64 out=19 ttfb=5ms dur=5ms
+  ```
+  DOM 里 `#logBox .ln` 8 行，tag class 恰为 `t-req/t-route/t-call/t-usage`。
+
+### 2. 托盘一直显示「已停止」（用户 m11624）
+
+根因：`shell\src\main.rs` 的 `.tooltip(ipc::tray_tip(&state))` 只在 `TrayIconBuilder`
+构建时设一次，之后从不更新。启动时网关还没起，于是 tooltip 永久停在「已停止」——
+哪怕网关随后真的跑起来了（顶栏已经是绿色「运行中 · 端口 3091」）。
+
+- 新增 `ipc::sync_tray(st, app)`：状态变化时同步 tooltip 与**图标**。
+- 图标：运行时用 `app.default_window_icon()` 原色；停止时用 `desaturate()`
+  按 Rec.601 亮度乘 0.78 转灰（`alpha==0` 的像素原样跳过，避免抗锯齿边缘出现灰边；
+  返回新 Vec，不就地改输入 —— 托盘要在原色/灰之间来回切）。
+- 挂点三处：`spawn_state_watch` 的 `sig != last` 分支、托盘菜单 `gw-start`/`gw-stop`、
+  以及 `main.rs` 里 `tray.build()` 之后立刻同步一次（此时 autoStart 还没跑，图标应为灰）。
+- 实测 app.log：
+  ```
+  托盘状态：LLM Gateway Rust · 已停止（图标灰色）
+  网关已按设置自动启动
+  托盘状态：LLM Gateway Rust · 运行中 :3091（图标原色）
+  ```
+- `shell\src\ipc.rs` 加 2 个单测：透明像素不被涂灰、不就地修改输入。外壳测试 **80 passed**。
+
+### 3. `out\LLM-Gateway\`：打包前的固定验证位（用户 m10927 第 2 条）
+
+用户要求：「新建 `D:\IDE\llm-gateway-rust\out\LLM-Gateway` 用于存放最新版的免安装程序和数据，
+保持该目录下的交付程序版本最新，每个版本在正式打包前先在该目录下进行更新验证，
+验证无误再在 deliver 下发布最新版本」。
+
+```
+out\LLM-Gateway\
+  LLM-Gateway-Rust.exe              免安装主程序（引擎已嵌入）
+  LLMGateway-Setup-1.1.2-rust-x64.exe
+  data\                             真实数据目录（配置/日志/用量/引擎副本）
+  README.md                         说明与发布流程
+```
+
+- 为什么这个目录必须存在：`deliver\` 是发布位，里面的东西**验证过才能换**；
+  但验证本身需要「跑一次真实请求、看日志、看托盘」，会在数据目录里留下
+  `data\logs\`、`data\engine\`。放在 `out\` 里跑，`deliver\` 才能保持干净。
+- `.gitignore` 加 `/out/**/*.exe`、`/out/**/*.zip`、`/out/**/data/`：
+  二进制与真实配置不入库，`out\LLM-Gateway\README.md` 入库。
+- 发布流程（写进 `out\LLM-Gateway\README.md` 与本文档）：
+  1. `cargo build --release`（引擎）→ `cargo build --release`（`shell\`，会 chk 引擎）
+  2. `cd shell; npx @tauri-apps/cli@2 build` 出 NSIS
+  3. 把新 exe/安装包**覆盖**到 `out\LLM-Gateway\`
+  4. 在 `out\LLM-Gateway\` 启动、真实请求、看日志页与托盘
+  5. 验证无误后，才复制到 `deliver\1.1.2-rust\` 并更新 `deliver` 的 README
+- 本轮已按此流程跑通：out 版启动 → `引擎已就绪 …（2.2 MB，sha256 5fa023abc83e…）`
+  → `托盘状态 … 运行中 :3091（图标原色）` → `网关已就绪`；8 页 smoke `errorCount:0`。
 
 ## 本次（2026-12-07 下午）：单文件分发 + 端口让路
 

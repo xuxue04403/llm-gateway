@@ -17,6 +17,9 @@
 两个 exe 均已用本机自签证书签名（`CN=LLM Gateway Rust (Local Build)`）。
 **仅在本机有效** —— 别的机器没有这张根证书，SmartScreen 仍会提示未知发布者。
 
+> 发布前验证在 `..\..\out\LLM-Gateway\` 做（同一份 exe + 真实数据），验证通过才覆盖到本目录。
+> 这样交付目录里不会留下测试日志、释放出来的引擎副本。
+
 ## 与原 Electron 版的关键区别
 
 | 项 | Electron 版 1.1.1 | Tauri 版 1.1.2 |
@@ -32,7 +35,7 @@
 
 ## 已验证
 
-- 引擎 96 个单元测试、外壳 78 个单元测试全绿。
+- 引擎 96 个单元测试、外壳 **80** 个单元测试全绿。
 - 装好的安装包用真实 28 家供应商配置启动：`/health` → `engine=rust version=1.1.2-rust providers=15 accounts=22`。
 - **三种协议对真实上游全部 200**：`/v1/chat/completions`（2.2s）、`/v1/messages` 非流式（2.2s，`stop_reason=end_turn`）、
   `/v1/messages` 流式（12 帧含 `message_stop`）、`/v1/responses`（10.2s，`status=completed`）。
@@ -43,6 +46,17 @@
   恢复经验证**逐字节等于原文**，用户已有的其它配置（如 `kingrouter` 供应商、`KEEP_ME` 环境变量、
   TOML 注释与 `[other]` 表）全部原样保留。
 - 连通性测试 / 目录抓取 / 模型列表 / 测速：用本地 mock 上游验证（不打真实供应商）。
+- **日志可分析**：一次请求在日志里留下四行同一请求号 ——
+  ```
+  [req]   r000001 POST /chat/completions mock-alpha stream=0 msgs=1 tools=1 ~11tok max_tokens=60
+  [route] r000001 mock-alpha → mockprov / mock-alpha
+  [call]  r000001 mock-alpha mockprov status=ok stream=0 dur=5ms url=http://… from=local
+  [usage] r000001 mock-alpha mockprov /chat/completions status=ok stream=0 in=51 out=12 dur=5ms
+  ```
+  以前只有一行 `[call] … status=ok dur=1987ms cred=key1`，看不出带了几条消息、几个工具、
+  多长上下文、花在输入/输出各多少 token。日志页把 `[时间] [来源] 正文` 分色显示。
+- **托盘图标随状态变色**：运行中显示原色 Rust 橙，停止时显示灰色，tooltip 同步
+  `运行中 :3091` / `已停止`（以前 tooltip 只在启动时设一次，网关后来起来了仍显示「已停止」）。
 - 三项防护（概览页「防护计数」）全部真实生效，用本地 mock 逐项触发过：
   - **循环守卫**：上游连吐 300 段相同的「正在思考。」→ 第 259 帧处切断并补 `loop_guard` 错误帧；
     非流式请求回 502 + 明确错误码。正常文本（含反复权衡的 reasoning）不误判。

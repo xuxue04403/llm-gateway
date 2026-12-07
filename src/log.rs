@@ -2,11 +2,22 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 static LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
+/// 请求流水号。一次请求从入口到收尾共用同一个编号，
+/// 界面按编号过滤就能把一次调用的全部行（候选、换址、账户冷却、用量）串起来。
+static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 取一个请求编号，格式 `r000123`。
+///
+/// 为什么不用 UUID：日志要能人眼扫、要能复制到命令行 grep，
+/// 短号比 36 字符的 UUID 好读得多；进程内唯一就够了。
+pub fn next_req_id() -> String {
+    format!("r{:06}", REQ_SEQ.fetch_add(1, Ordering::Relaxed))
+}
 
 pub fn init(path: PathBuf) {
     if let Some(dir) = path.parent() {

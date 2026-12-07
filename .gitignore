@@ -46,3 +46,10 @@ probe-mock*.log
 # smoke.mjs 的截图输出目录（node smoke.mjs <outDir> <port> 写错了就会落到这里）
 /shell/scripts/[0-9]*/
 
+# out/ 是「打包前先在这里跑一遍」的验证目录（用户 2026-12-07 要求）：
+# 里面永远是最新一版的免安装程序 + 真实数据（含 apiKey），验完才往 deliver/ 发。
+# 二进制和 data 都不入库 —— deliver 才是发布位。
+/out/**/*.exe
+/out/**/*.zip
+/out/**/data/
+

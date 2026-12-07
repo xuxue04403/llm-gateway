@@ -415,6 +415,15 @@ select.input { cursor: pointer; }
 .log .ln.warn { color: #ffd479; }
 .log .ln.ok { color: #8ff0b4; }
 .log .ln.hl { color: #9dc0ff; }
+/* 时间戳压暗、来源标签单独上色：一行里往往有三个 [..]，全同色时扫不动 */
+.log .ts { color: #5d6b82; }
+.log .tag { font-weight: 600; }
+.log .t-req { color: #c08bff; }
+.log .t-route { color: #6fb3ff; }
+.log .t-call { color: #57d8c9; }
+.log .t-usage { color: #a8b6cc; }
+.log .t-loop { color: #ff9c9c; }
+.log .t-write, .log .t-write-dsh { color: #ffb86b; }
 
 /* ================= 帮助 ================= */
 .help-list { margin: 0; padding-left: 20px; line-height: 1.9; color: var(--text-dim); }

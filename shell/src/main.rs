@@ -180,12 +180,14 @@ fn main() {
                         if let Some(s) = app.try_state::<Shared>() {
                             let _ = s.gw.start();
                             s.broadcast(app);
+                            ipc::sync_tray(&s, app);
                         }
                     }
                     "gw-stop" => {
                         if let Some(s) = app.try_state::<Shared>() {
                             let _ = s.gw.stop();
                             s.broadcast(app);
+                            ipc::sync_tray(&s, app);
                         }
                     }
                     "quit" => {
@@ -212,6 +214,8 @@ fn main() {
                 tray = tray.icon(icon);
             }
             tray.build(app)?;
+            // 建完立刻按真实状态刷一次：此时 autoStart 还没跑，图标应是灰的
+            ipc::sync_tray(&state, &handle);
 
             // ── 日志泵 / 状态泵 ──
             ipc::spawn_log_pump(gw.clone(), handle.clone());

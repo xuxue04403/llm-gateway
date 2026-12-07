@@ -48,7 +48,7 @@ function logLineClass(line) {
     }
   }
 
-  if (/\[write-dsh\]|一键写入/.test(s)) return 'hl';
+  if (/\[write-dsh\]|一键写入|\[req\]/.test(s)) return 'hl';
   // ③ 警告。
   //    后半段是**failover 的决策行**：它们既不含"错误"也不含"失败"，旧实现一律无色，
   //    用户扫日志时直接跳过 —— 而这正是"为什么这次请求走了那家/为什么被拒"的答案。
@@ -64,6 +64,29 @@ function logLineClass(line) {
   return '';
 }
 
+/** 把一行日志拆成 [时间] [来源] 正文，分别上色。
+ *
+ *  为什么要在前端拆：引擎写的是纯文本（`[2026-12-07 19:07:16.860] [usage] r000001 …`），
+ *  一整行同色时，时间戳和 `[req]`/`[call]`/`[usage]` 这些标签会把真正要看的内容挤到
+ *  60 个字符之后；一行里同时有 3 个 `[..]` 时几乎没法扫。分开上色后，眼睛可以直接
+ *  跳到「来源」列，再顺着 `r000123` 追一次请求。
+ */
+function logLineHtml(line, cls) {
+  const s = String(line == null ? '' : line);
+  // 可选的时间戳 + 可选的来源标签；两者都没有就整行当正文
+  const m = /^(\[[0-9]{4}-[0-9]{2}-[0-9]{2}[^\]]*\])?\s*(\[[a-z][a-z0-9-]*\])?\s*(.*)$/i.exec(s);
+  if (!m) return `<span class="ln ${cls}">${esc(s)}</span>`;
+  const [, ts, tag, rest] = m;
+  const tagCls = tag ? 'tag t-' + tag.slice(1, -1).replace(/[^a-z0-9-]/gi, '') : '';
+  return (
+    `<span class="ln ${cls}">` +
+    (ts ? `<span class="ts">${esc(ts)} </span>` : '') +
+    (tag ? `<span class="${tagCls}">${esc(tag)} </span>` : '') +
+    esc(rest) +
+    '</span>'
+  );
+}
+
 function renderLogs() {
   const box = $('#logBox');
   if (!box) return;
@@ -73,10 +96,7 @@ function renderLogs() {
   if (q) lines = lines.filter((l) => l.toLowerCase().includes(q));
 
   const near = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-  box.innerHTML = lines.map((l) => {
-    const c = logLineClass(l);
-    return `<span class="ln ${c}">${esc(l)}</span>`;
-  }).join('');
+  box.innerHTML = lines.map((l) => logLineHtml(l, logLineClass(l))).join('');
 
   const auto = $('#logAutoScroll');
   if (auto && auto.checked && (near || !box.dataset.inited)) {

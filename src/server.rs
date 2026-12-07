@@ -947,7 +947,15 @@ async fn chat(AxState(app): AxState<Shared>, headers: HeaderMap, uri: axum::http
     } else {
         "/chat/completions"
     };
-    forward_openai(&app, &headers, req_body, path).await
+    let req_id = crate::log::next_req_id();
+    let shape = ReqShape::of(&req_body);
+    gwlog!(
+        "[req] {req_id} POST {path} {} stream={} {}",
+        req_body.get("model").and_then(Value::as_str).unwrap_or(""),
+        req_body.get("stream").and_then(Value::as_bool).unwrap_or(false) as u8,
+        shape.render()
+    );
+    forward_openai(&app, &headers, req_body, path, req_id).await
 }
 
 /// POST /v1/messages —— Anthropic 协议进、按候选供应商协议出。
@@ -1008,7 +1016,13 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
     // 客户端可能带 "[1m]" 这类后缀，清掉
     let model = clean_model_name(&raw_model);
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    gwlog!("[call] {model} messages stream={stream}");
+    let req_id = crate::log::next_req_id();
+    let shape = ReqShape::of(&body);
+    gwlog!(
+        "[req] {req_id} POST /messages {model} stream={} {}",
+        stream as u8,
+        shape.render()
+    );
 
     let mut candidates = candidates_for(&app.cfg, &model, body_has_image(&body));
     // ③ roomy：装不下这次请求的候选排到最后（不删除）。
@@ -1017,7 +1031,7 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
             candidates = order;
             app.state.bump_guard(crate::config::GuardKind::Roomy);
             gwlog!(
-                "[route] {model}: 约 {est} tokens，装不下的候选排到最后：{}（不删除 —— 全都失败时仍会轮到它们）",
+                "[route] {req_id} {model}: 约 {est} tokens，装不下的候选排到最后：{}（不删除 —— 全都失败时仍会轮到它们）",
                 moved.join("、")
             );
         }
@@ -1033,7 +1047,7 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
                 info.repeats,
                 info.names.join("、")
             );
-            let mut rec = usage::Record::new(model.clone(), "(local)", "/messages");
+            let mut rec = usage::Record::new(model.clone(), "(local)", "/messages").with_req(&req_id);
             rec.stream = stream;
             rec.out_tok = crate::guards::rough_tokens(&Value::String(text.clone())) as u64;
             usage::record(&rec);
@@ -1104,6 +1118,7 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
                     &cand.upstream_model,
                     &body,
                     stream,
+                    &req_id,
                 )
                 .await
             } else {
@@ -1115,6 +1130,7 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
                     &model,
                     &body,
                     stream,
+                    &req_id,
                 )
                 .await
             };
@@ -1122,7 +1138,7 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
                 Ok(resp) => {
                     app.state.record_success(&provider.id, &model);
                     gwlog!(
-                        "[call] {model} {} status=ok stream={} dur={}ms cred={}",
+                        "[call] {req_id} {model} {} status=ok stream={} dur={}ms cred={}",
                         provider.id,
                         stream as u8,
                         started.elapsed().as_millis(),
@@ -1140,7 +1156,7 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
                                 .mark_cooldown(&provider.id, &cred.account_id, st, &msg);
                         }
                         gwlog!(
-                            "[call] {model} {} 账户 {} 进入冷却({st}) dur={}ms err={}",
+                            "[call] {req_id} {model} {} 账户 {} 进入冷却({st}) dur={}ms err={}",
                             provider.id,
                             cred.account_id,
                             started.elapsed().as_millis(),
@@ -1153,7 +1169,7 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
                     app.state
                         .record_failure(&provider.id, &model, &msg, rate_limited);
                     gwlog!(
-                        "[call] {model} {} status={} dur={}ms err={}",
+                        "[call] {req_id} {model} {} status={} dur={}ms err={}",
                         provider.id,
                         status.as_u16(),
                         started.elapsed().as_millis(),
@@ -1169,7 +1185,7 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
         }
         if let Some(e) = account_err {
             gwlog!(
-                "[call] {model} {} 所有账户都失败（最后一个 {}）",
+                "[call] {req_id} {model} {} 所有账户都失败（最后一个 {}）",
                 provider.id,
                 e.0.as_u16()
             );
@@ -1270,6 +1286,7 @@ async fn forward_anthropic_via_openai(
     upstream_model: &str,
     body: &Value,
     want_stream: bool,
+    req_id: &str,
 ) -> Result<Response, (StatusCode, String)> {
     // WorkBuddy 的 Key 不是配置里那个空字符串，而是从桌面凭据解出来的 accessToken；
     // 解封失败要当成账户级失败交给上层冷却，不能带着空 Key 去撞上游。
@@ -1433,10 +1450,17 @@ async fn forward_anthropic_via_openai(
             logical_model.to_string(),
             provider.id.clone(),
             "/messages",
-        );
+        )
+        .with_req(req_id);
         // 「方式」列读的就是这个字段：不置 true，流式请求会全部显示成非流式。
         meter.stream = true;
-        Ok(anthropic_stream_response(resp, logical_model, meter, Some(app.clone())))
+        Ok(anthropic_stream_response(
+            resp,
+            logical_model,
+            meter,
+            Some(app.clone()),
+            started,
+        ))
     } else {
         let ctype = resp
             .headers()
@@ -1473,7 +1497,8 @@ async fn forward_anthropic_via_openai(
             .map(|m| translate::estimate_tokens(&serde_json::to_string(m).unwrap_or_default()))
             .unwrap_or(0);
         let out = translate::openai_to_anthropic_message(&json_in, logical_model, fallback_in);
-        let mut rec = usage::Record::new(logical_model.to_string(), provider.id.clone(), "/messages");
+        let mut rec = usage::Record::new(logical_model.to_string(), provider.id.clone(), "/messages")
+            .with_req(req_id);
         rec.dur_ms = started.elapsed().as_millis() as u64;
         // 记账要用**上游原始** usage：翻译成 Anthropic 形状后 `input_tokens` 已经含缓存，
         // 再按 Anthropic 语义（不减）记一遍，`cache_read` 会被重复计入，输入 token 虚高
@@ -1494,6 +1519,79 @@ fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// 一次请求的体量与形状，写进 `[req]` 行。
+///
+/// 为什么要有这一行：日志页以前只有一行 `[call] <模型> <供应商> status=ok`，
+/// 用户看不出「这次带了几条消息、几个工具、多长的上下文、限额多少」——
+/// 而排查「为什么被上游拒 / 为什么很慢」恰恰全靠这几个数。
+///
+/// 这里**只统计不记录正文**：日志可能被分享出去，正文里有用户代码与密钥。
+struct ReqShape {
+    msgs: usize,
+    tools: usize,
+    /// 粗略 token 估算（护栏用的同一套算法，字符串长度 / 4）
+    rough: usize,
+    /// 请求里的 `max_tokens` / `max_output_tokens`，没写就是 None
+    max_tokens: Option<u64>,
+    image: bool,
+}
+
+impl ReqShape {
+    /// 同时认三种请求体：
+    ///   · OpenAI chat —— `messages[]` + `tools[]`
+    ///   · OpenAI responses —— `input`（字符串或数组）+ `max_output_tokens`
+    ///   · Anthropic —— `messages[]` + `tools[]` + `system`（顶层字段，不在 messages 里）
+    fn of(body: &Value) -> Self {
+        let msgs = match body.get("messages") {
+            Some(Value::Array(a)) => a.len(),
+            // responses 的 input 可以是纯字符串，按 1 条算
+            _ => match body.get("input") {
+                Some(Value::Array(a)) => a.len(),
+                Some(_) => 1,
+                None => 0,
+            },
+        };
+        let tools = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let max_tokens = body
+            .get("max_tokens")
+            .or_else(|| body.get("max_completion_tokens"))
+            .or_else(|| body.get("max_output_tokens"))
+            .and_then(Value::as_u64);
+        Self {
+            msgs,
+            tools,
+            rough: crate::guards::rough_tokens(body),
+            max_tokens,
+            // 两套形状的图片判定入口不同，这里统一到「四种常见写法里有没有 image 块」
+            image: body_has_image(body) || body_has_image_openai(body),
+        }
+    }
+
+    fn render(&self) -> String {
+        let mt = match self.max_tokens {
+            Some(n) => format!(" max_tokens={n}"),
+            None => String::new(),
+        };
+        // 超过 1000 就折成 "4k" —— 日志行要短，一眼能看完
+        let rough = if self.rough > 1000 {
+            format!("{}k", self.rough / 1000)
+        } else {
+            self.rough.to_string()
+        };
+        format!(
+            "msgs={} tools={} ~{rough}tok{mt}{}",
+            self.msgs,
+            self.tools,
+            if self.image { " image=1" } else { "" }
+        )
+    }
+}
+
+
 /// 把上游 OpenAI SSE 流包成 Anthropic SSE 响应。
 ///
 /// `meter` 为旁路记账器：它**只读不改**字节，翻译逻辑看到的仍是原始 SSE。
@@ -1508,6 +1606,7 @@ fn anthropic_stream_response(
     model: &str,
     meter: usage::Record,
     guard: Option<Shared>,
+    started: Instant,
 ) -> Response {
     let mut tr = AnthropicStream::new(model);
     let model_owned = model.to_string();
@@ -1544,7 +1643,7 @@ fn anthropic_stream_response(
         raw
     };
 
-    let mut stream = usage::MeteredStream::new(guarded, meter);
+    let mut stream = usage::MeteredStream::new(guarded, meter).with_start(started);
     // unfold 里要 `stream.finish_ok()` —— 直接把它作为状态带着走，不要先 move 进不可变绑定。
     let body_stream = futures_util::stream::unfold(
         (stream, tr, String::new(), false),
@@ -1627,7 +1726,9 @@ async fn forward_anthropic_passthrough(
     logical_model: &str,
     body: &Value,
     want_stream: bool,
+    req_id: &str,
 ) -> Result<Response, (StatusCode, String)> {
+    let started = Instant::now();
     let (api_key, wb_headers): (String, Vec<(String, String)>) = if is_workbuddy(provider) {
         workbuddy_auth(app, provider, cred, logical_model)
             .await
@@ -1706,17 +1807,46 @@ async fn forward_anthropic_passthrough(
         ));
     }
     app.state.base_record_success(&provider.id, &picked);
+    // 这条路径以前一条日志都不写：客户端看到响应，日志页却像什么都没发生。
+    // 透传的请求体与 OpenAI 路径同源（都是 Anthropic 形状），体积估算用同一套。
+    let shape = ReqShape::of(body);
+    gwlog!(
+        "[call] {req_id} {} {} passthrough stream={} url={} {}",
+        logical_model,
+        provider.id,
+        want_stream as u8,
+        url,
+        shape.render()
+    );
     if want_stream {
+        let meter = usage::Record::new(logical_model.to_string(), provider.id.clone(), "/messages")
+            .with_req(req_id);
+        let mut meter = meter;
+        meter.stream = true;
+        let stream = usage::MeteredStream::new(resp.bytes_stream(), meter).with_start(started);
         Ok(Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-cache")
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .body(Body::from_stream(resp.bytes_stream()))
+            .body(Body::from_stream(stream))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
     } else {
         let text = resp.text().await.unwrap_or_default();
         let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        // 非流式透传同样要把 usage 记下来 —— 以前这里只把 JSON 回给客户端，
+        // 用量页因此看不到走 Anthropic 原生协议的调用。
+        let mut rec =
+            usage::Record::new(logical_model.to_string(), provider.id.clone(), "/messages")
+                .with_req(req_id);
+        if let Some(u) = v.get("usage") {
+            rec.absorb_usage(u);
+        }
+        // 上游回 200 但正文不是 JSON：如实记失败，别让用量页显示成正常调用
+        if v.is_null() {
+            rec.status = "fail".into();
+        }
+        usage::record(&rec);
         Ok(json_resp(StatusCode::OK, &v))
     }
 }
@@ -1727,6 +1857,7 @@ async fn forward_openai(
     headers: &HeaderMap,
     mut body: Value,
     upstream_path: &str,
+    req_id: String,
 ) -> Response {
     let model = body
         .get("model")
@@ -1765,7 +1896,7 @@ async fn forward_openai(
             candidates = order;
             app.state.bump_guard(crate::config::GuardKind::Roomy);
             gwlog!(
-                "[route] {model}: 约 {est} tokens，装不下的候选排到最后：{}（不删除 —— 全都失败时仍会轮到它们）",
+                "[route] {req_id} {model}: 约 {est} tokens，装不下的候选排到最后：{}（不删除 —— 全都失败时仍会轮到它们）",
                 moved.join("、")
             );
         }
@@ -1787,7 +1918,7 @@ async fn forward_openai(
                 info.repeats,
                 info.names.join("、")
             );
-            let mut rec = usage::Record::new(model.clone(), "(local)", upstream_path);
+            let mut rec = usage::Record::new(model.clone(), "(local)", upstream_path).with_req(&req_id);
             rec.stream = stream;
             rec.out_tok = crate::guards::rough_tokens(&Value::String(text.clone())) as u64;
             usage::record(&rec);
@@ -1820,7 +1951,7 @@ async fn forward_openai(
             continue;
         };
         if app.state.breaker_is_open(&provider.id, &model) {
-            gwlog!("skip {} (breaker open)", provider.id);
+            gwlog!("[call] {req_id} skip {} (breaker open)", provider.id);
             continue;
         }
         body["model"] = json!(cand.upstream_model);
@@ -1829,9 +1960,14 @@ async fn forward_openai(
         if upstream_base(&picked).is_empty() {
             continue;
         }
+        gwlog!(
+            "[route] {req_id} {model} → {} / {}",
+            provider.id,
+            cand.upstream_model
+        );
         if let Some(from) = &switched_from {
             gwlog!(
-                "{}：首选地址 {} 暂不可用 → 改用 {}",
+                "[call] {req_id} {}：首选地址 {} 暂不可用 → 改用 {}",
                 provider.id,
                 from,
                 picked
@@ -1884,7 +2020,7 @@ async fn forward_openai(
                 match workbuddy_auth(app, provider, cred, &model).await {
                     Ok(v) => v,
                     Err(e) => {
-                        gwlog!("[call] {model} {} 凭据不可用：{e}", provider.id);
+                        gwlog!("[call] {req_id} {model} {} 凭据不可用：{e}", provider.id);
                         last = Some((StatusCode::SERVICE_UNAVAILABLE, e));
                         continue;
                     }
@@ -1995,13 +2131,13 @@ async fn forward_openai(
                     }
                     if defer {
                         gwlog!(
-                            "[call] {model} {} 账户 {} 在这条接入点被限流 —— 先换地址再重试，暂不冷静 Key",
+                            "[call] {req_id} {model} {} 账户 {} 在这条接入点被限流 —— 先换地址再重试，暂不冷静 Key",
                             provider.id,
                             cred.account_id
                         );
                     } else {
                         gwlog!(
-                            "[call] {model} {} 账户 {} 进入冷却({st}) err={}",
+                            "[call] {req_id} {model} {} 账户 {} 进入冷却({st}) err={}",
                             provider.id,
                             cred.account_id,
                             msg
@@ -2061,7 +2197,7 @@ async fn forward_openai(
     let Some(resp) = resp_opt else {
             if let Some(e) = account_err {
                 gwlog!(
-                    "[call] {model} {} 所有账户都失败（最后一个 {}）",
+                    "[call] {req_id} {model} {} 所有账户都失败（最后一个 {}）",
                     provider.id,
                     e.0.as_u16()
                 );
@@ -2073,11 +2209,12 @@ async fn forward_openai(
         app.state.record_success(&provider.id, &model);
         app.state.requests_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         gwlog!(
-            "[call] {} {} status=ok stream={} dur={}ms from={}",
+            "[call] {req_id} {} {} status=ok stream={} dur={}ms url={} from={}",
             model,
             provider.id,
             stream as u8,
             started.elapsed().as_millis(),
+            picked,
             headers
                 .get("x-forwarded-for")
                 .and_then(|v| v.to_str().ok())
@@ -2088,10 +2225,11 @@ async fn forward_openai(
         //     这里**不能**先记一次，否则一次请求落两条账。
         //   · 非流式 —— 拿到完整 body 后再记，能带上真实 usage。
         if stream {
-            let mut rec = usage::Record::new(model.clone(), provider.id.clone(), upstream_path);
+            let mut rec = usage::Record::new(model.clone(), provider.id.clone(), upstream_path)
+                .with_req(&req_id);
             // 同上：流式标记必须显式置位，否则「方式」列全部显示非流式。
             rec.stream = true;
-            let meter = usage::MeteredStream::new(resp.bytes_stream(), rec);
+            let meter = usage::MeteredStream::new(resp.bytes_stream(), rec).with_start(started);
             // ① loopGuard：边转发边嗅探正文增量，判出循环就停止拉上游并在流尾补错误帧。
             //   ⚠ 必须在 MeteredStream 之外再包一层 —— 内层负责记账（靠 Drop 收尾），
             //     外层负责"提前停止拉取"；顺序反了就会先记完账再切断，账目与实际不符。
@@ -2130,7 +2268,8 @@ async fn forward_openai(
             .unwrap_or("")
             .to_string();
         let text = resp.text().await.unwrap_or_default();
-        let mut rec = usage::Record::new(model.clone(), provider.id.clone(), upstream_path);
+        let mut rec = usage::Record::new(model.clone(), provider.id.clone(), upstream_path)
+            .with_req(&req_id);
         rec.dur_ms = started.elapsed().as_millis() as u64;
         if ctype.to_ascii_lowercase().contains("event-stream") || text.starts_with("data:") {
             let agg = crate::translate::aggregate_openai_sse(&text);
@@ -2177,11 +2316,17 @@ async fn forward_openai(
         StatusCode::SERVICE_UNAVAILABLE,
         format!("model \"{model}\" 的所有候选都不可用"),
     ));
+    gwlog!(
+        "[call] {req_id} {model} 全部失败 status={} dur={}ms err={}",
+        status.as_u16(),
+        started.elapsed().as_millis(),
+        msg
+    );
     usage::record(&usage::Record {
         status: "fail".into(),
         provider: "-".into(),
         dur_ms: started.elapsed().as_millis() as u64,
-        ..usage::Record::new(model.clone(), "-", upstream_path)
+        ..usage::Record::new(model.clone(), "-", upstream_path).with_req(&req_id)
     });
     json_resp(status, &crate::quirks::error_body(&msg))
 }
