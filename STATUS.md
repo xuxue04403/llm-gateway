@@ -423,3 +423,17 @@ Node 的「单家供应商走代理失败但**直连可达** → 把该 host 临
 1. 用 `runtest\freebuff_mock.cjs` 再跑一遍流式，确认 Rust 引擎在**打包形态**下的用量记账落盘（`<data>\logs\usage\*.jsonl`）正常。
 2. 若要让安装版也直接带上 28 家供应商：安装后把 `desktop\data\gateway.config.json` 拷到 `<安装目录>\data\`，或设 `LLM_GATEWAY_IMPORT_CONFIG` 指向它。
 3. 提交本轮改动（`desktop/` 为新目录；`engine/`、`dist/`、`data/`、`testdata*/` 均在 gitignore）。
+
+---
+
+## 外壳 Rust 化评估（2026-12-06 晚，仅评估未动工）
+
+结论：**推荐 Tauri 2 复用现有渲染层**，分两步 —— 先把 writers/probe/usage 等纯逻辑沉进引擎（2–3 周），
+再替换窗口层（3–4 周）。不建议为一个 24 动作的管理面板推倒重写原生 GUI。
+
+- 完整评估：`docs/外壳Rust化评估.md`（含实测体积/内存、四方案对比、工期与风险清单、验收标准）
+- 关键数据：外壳运行时 JS 11,845 行（不含已 Rust 化的 Node 引擎 17,241 行）；渲染层 4,459 行、
+  **纯原生 JS 无框架**、桥仅 24 个动作、`window.lgw.*` 36 处调用 → Tauri 迁移只需一个 ~50 行垫片；
+  Electron 绑定面只有 1 个窗口 / 1 个托盘 / 96 处 API 调用。
+- 当前基线：安装包 110.4 MB、安装后 363 MB、外壳工作集 424 MB（私有 220 MB）、引擎 13.2 MB。
+  预期 Tauri 后可到 ~15–25 MB / ~30–45 MB / ~120–200 MB。

@@ -31,4 +31,4 @@ runtest/*/*.json
 runtest/*/usage/
 runtest/audit/
 runtest/wbud*/
-runtest/wbtest.config.json
+runtest/wbtest.config.jsonprobe-mock.*.log

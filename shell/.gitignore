@@ -1,0 +1,6 @@
+# Tauri 外壳的构建产物
+/target
+/gen
+
+# 引擎可执行文件由 stage-engine 拷入，不进仓库
+/engine/*.exe

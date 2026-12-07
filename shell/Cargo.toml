@@ -1,0 +1,42 @@
+[package]
+name = "llm-gateway-shell"
+version = "1.1.2"
+edition = "2021"
+description = "LLM Gateway Rust — Tauri desktop shell"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls", "gzip", "brotli", "deflate", "charset", "http2"] }
+futures-util = "0.3"
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+base64 = "0.22"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+# CREATE_NO_WINDOW：隐藏控制台窗口。/ 读取注册表判断开机自启。
+# 不用 windows-sys 的其它模块（本机 MSVC cl.exe 损坏，能少编一个 C 依赖就少一个风险）。
+windows-sys = { version = "0.59", features = [
+  "Win32_System_Threading",
+  "Win32_Foundation",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
