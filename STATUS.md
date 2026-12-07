@@ -3,7 +3,7 @@
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
 > 产出可运行的 **1.1.2-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-07 19:30
+> 最后更新：2026-12-07 20:05
 
 ## 目录
 
@@ -34,9 +34,9 @@
 | 逐 host 代理失败切直连（规则 1） | ✅ |
 | 三项防护（环守卫 / 工具死循环拦截 / 上下文窗口过滤） | ✅ 端到端验证，界面计数同步 |
 | **同一供应商多接入点自动切换（`baseURLs`，新增功能）** | ✅ 引擎 + 校验 + 界面，mock 四条路径实测 |
-| 引擎单元测试 | ✅ **96 passed / 0 failed** |
+| 引擎单元测试 | ✅ **97 passed / 0 failed** |
 | **Tauri 2 外壳：24 个 IPC 动作全部移植** | ✅ |
-| 外壳单元测试 | ✅ **80 passed / 0 failed** |
+| 外壳单元测试 | ✅ **81 passed / 0 failed** |
 | 8 页逐页截图回归（0 JS 异常） | ✅ |
 | 一键写入（dsh / claude-code / codex / opencode / envscript） | ✅ 五目标全部实跑，预览给整份文件 |
 | 连通性测试 / 目录抓取 / 模型列表 / 测速 | ✅ 用本地 mock 验证 |
@@ -50,7 +50,62 @@
 | **托盘图标随状态变色（运行原色 / 停止灰色）** | ✅ 实测：tooltip 与图标同步 |
 | **`out\LLM-Gateway\` 打包前验证目录** | ✅ 已建立并跑通（见下节） |
 
-## 本次（2026-12-07 晚）：日志可分析 + 托盘状态 + out 验证目录
+## 本次（2026-12-07 20:00）：日志页只剩一行 + `/health` 端口为空
+
+### 1. 日志页只显示最新一条（用户 m12294）
+
+现象：网关日志页永远只有一行，新日志来了把旧的挤掉，看不到历史。
+
+根因（两层，都在外壳）：
+- `shell\src\ipc.rs` 每个 chunk 都按「最后 200 行」重算 `Send { text }` —— 这叫快照，不叫增量。
+- `shell\renderer\js\logs.js` 的 `onLog` **整段替换** `logBox.textContent = payload.text` ——
+  就算外壳发的是全量，页面上也只渲染外壳快照的最后一段。
+- 另外 `app.js` 的 `applyState()` 每次状态心跳（约 1s）都 `await loadLogs()` 重拉快照，
+  于是两秒内就被覆盖一次。
+
+修法（三层都改，缺一层都会复发）：
+- `shell\src\ipc.rs`：`Send` 加 `seq` / `epoch`；`LOG_SEQ` 单调 +1，`LOG_EPOCH` 在
+  `gw_action` 的 start/restart 时 +1 并清空 `LOG_BUF`、截断 `logs\gateway.log`
+  （否则重启后页面清空了，文件里却还是上一轮的旧内容，「打开日志文件」与页面不一致）。
+  `snapshot()` 返回 `{lines, seq, epoch}` 而不是拼字符串。
+- `shell\renderer\js\logs.js`：按 `seq` 去重后**追加**到 `logBox`；`epoch` 变了才清空重来；
+  超过 `MAX_LINES=4000` 从头部裁；清屏只清页面并记 `clearedSeq`。
+- `shell\renderer\js\app.js`：`applyState()` 不再重拉日志，只在首次进入日志页时
+  `loadLogs()` 拉一次快照。
+- 文件侧：`LOG_FILE_LIMIT` 由 2 MB 降到 1 MB（原来 2 MB 且每 chunk 都全量读回，
+  频繁请求时 CPU 偏高）。
+
+实测（`target\logfix`，引擎 3481 / mock 3482）：文件 10 行 ↔ 页面 DOM 10 行完全一致；
+重启后页面清空、`epoch` 从 1 变 2，上一轮 2 行 + 新一轮 2 行 = 4 行且无重复；
+再发请求 → 6 行；8 页 smoke `errorCount:0`。新增 2 个单测（epoch 变化才清、seq 去重），
+外壳测试 **81 passed**。
+
+### 2. `/health` 的 `port` 字段为空（用户 m12126）
+
+根因：`src\server.rs` 的 `/health` 把 `"port"` 写成 `s.cfg.port`，但 `Settings` 里没有
+`port` 字段（端口是外壳通过 `--port` 传的）。`serde_json::json!` 取不到字段 → 省略该键，
+前端读 `undefined` → 显示空。
+
+修法：`AppState` 增加 `listen_port: AtomicU16`，`serve()` 在 `TcpListener::bind` 成功后
+`store(实际端口)`；`/health` 用 `s.listen_port.load(Relaxed)`。这样端口让路到 3092 时
+`/health` 也报 3092，而不是配置里的 3091。新增单测 `health_reports_actual_listen_port`，
+引擎测试 **97 passed**。
+
+实测：`GET http://127.0.0.1:3481/health` → `{"ok":true,…,"port":3481,…}`；界面顶栏
+「运行中 · 端口 3481」正常显示。
+
+### 3. 交付更新
+
+| 文件 | 大小 | 签名 |
+| --- | --- | --- |
+| `LLM-Gateway-Rust.exe` | 6,955,008 B | Valid |
+| `LLMGateway-Setup-1.1.2-rust-x64.exe` | 2,393,128 B | Valid |
+
+`npx @tauri-apps/cli@2 build` 只签安装包与 NSIS 插件 DLL，交付目录里的主程序必须用
+`shell\scripts\sign-one.ps1` 手工补签（**用 `pwsh` 跑，Windows PowerShell 5.1 会把无 BOM 的
+中文脚本按 ANSI 解码而解析失败**）。
+
+## 上一轮（2026-12-07 晚）：日志可分析 + 托盘状态 + out 验证目录
 
 ### 1. 日志「内容过少」的根因与整改（用户 m10927 第 1 条）
 

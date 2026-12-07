@@ -16,6 +16,13 @@ const LG = {
   configLoaded: false,
   dirty: false,
   logText: '',
+  // 已显示的日志末尾的绝对字符偏移（与主进程 logEnd / 增量的 from 同一坐标系，
+  // 用来裁掉「快照与增量重叠」的那几行；见 logs.js appendLogDelta）
+  logEnd: 0,
+  // 日志代数（主进程 clear_log 会 +1）。代数变化说明偏移量已归零，必须重拉快照。
+  logEpoch: 0,
+  logSyncing: false,    // 正在拉完整日志快照（期间的增量先缓存，见 logs.js appendLogDelta）
+  logSyncBuf: [],       // [{text, from}]
   health: null,
   testResults: {},      // providerId -> 探测结果
   clientDetect: [],     // 一键写入目标的检测结果

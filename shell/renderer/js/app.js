@@ -129,7 +129,7 @@ async function boot() {
   // 旧实现里 gw:state 没在 preload 上绑定，这段是空操作 → 日志页启动后永远是空的。
   try {
     const full = await window.lgw.gwState();
-    if (full && typeof full.log === 'string') setLogText(full.log);
+    if (full && typeof full.log === 'string') setLogSnapshot(full.log, full.logEnd, full.logEpoch);
     if (full && full.app) LG.state = full;
   } catch (_) { /* 拿不到就算了，后面的 onState 会补 */ }
 
@@ -180,7 +180,14 @@ async function boot() {
     LG.state = snap;
     renderAll();
     if (LG.activeView === 'settings') LG.renders.settings();
-    if (!wasRunning && snap.gateway.running) refreshHealth();
+    if (!wasRunning && snap.gateway.running) {
+      // 新一次启动：外壳已在 do_start 里清空日志缓冲与 gateway.log。
+      // 界面这一份也得跟着重置，否则上一轮的行会永远留在最前面；
+      // 用主进程的完整快照重灌（而不是直接置空），才不会丢掉
+      // 「启动→状态广播」这一小段已经推过来的增量。
+      resyncLogFromGateway();
+      refreshHealth();
+    }
     if (portChanged) {
       // 让路不是"用户自己改了端口"，措辞要说清楚是谁占了、这次用了哪个，
       // 否则用户会以为自己没保存过却"端口自己变了"。
@@ -193,7 +200,13 @@ async function boot() {
       refreshHealth();
     }
   });
-  window.lgw.onLog((text) => setLogText(text));
+  // gw:log 推的是**增量**（引擎 stdout 的 delta），必须 append。
+  // 旧实现这里调 setLogText（整段替换），于是日志页永远只剩最后一行。
+  // 载荷是 `{text, from}`：from 是这段的绝对起点，用来裁掉与快照重叠的部分。
+  window.lgw.onLog((p) => {
+    if (typeof p === 'string') return appendLogDelta(p, NaN);
+    if (p && typeof p === 'object') return appendLogDelta(p.text, p.from, p.epoch);
+  });
 
   startHealthLoop();
 }

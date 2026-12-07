@@ -105,21 +105,98 @@ function renderLogs() {
   box.dataset.inited = '1';
 }
 
-function setLogText(text) {
+/** 用完整快照重置日志（首屏从 gwState().log 载入、重启后清空）。
+ *  `end` 是快照末尾的绝对字符偏移，`epoch` 是日志代数（clear_log 会 +1）。 */
+function setLogSnapshot(text, end, epoch) {
   LG.logText = String(text == null ? '' : text);
+  LG.logEnd = Number.isFinite(Number(end)) ? Number(end) : LG.logText.length;
+  LG.logEpoch = Number.isFinite(Number(epoch)) ? Number(epoch) : LG.logEpoch;
   // 只在日志页可见时重绘（避免后台每 800ms 一次无谓的 DOM 重建）
+  if (LG.activeView === 'logs') renderLogs();
+}
+
+/**
+ * 追加一段增量日志（`gw:log` 推来的是**引擎 stdout 的增量**，不是完整快照）。
+ *
+ * ⚠ 这里曾经调 `setLogText`（替换）—— 于是每来一段只有最后一行留下，
+ * 日志页永远只显示"最新的一条"，看起来像日志根本不累计。
+ * `gw:log` 的语义是 delta，必须 append；只有 `gwState().log` / 清屏才是 replace。
+ *
+ * ⚠ 还要按绝对偏移裁掉与快照重叠的开头：启动瞬间「快照已含 A 段」而
+ * `gw:log` 又把 A 段推了一遍，不去重就会整段重复（实测首屏 4 行 → 8 行）。
+ */
+function appendLogDelta(text, from, epoch) {
+  const add = String(text == null ? '' : text);
+  if (!add) return;
+  // 代数变了 = 主进程清空过日志（重启 / 清屏），偏移量已归零：
+  // 用旧的 logEnd 去裁新代数 from=0 的增量会把每一段都当重复丢掉。
+  // 这里不做局部修补，直接重拉一份快照。
+  if (Number.isFinite(Number(epoch)) && Number(epoch) !== LG.logEpoch) {
+    resyncLogFromGateway();
+    return;
+  }
+  // 正在从主进程拉完整快照：先缓存，等快照落地后再补上，避免这一小段被覆盖掉
+  if (LG.logSyncing) {
+    LG.logSyncBuf.push({ text: add, from: Number(from) || 0, epoch: Number(epoch) || 0 });
+    return;
+  }
+  let chunk = add;
+  const f = Number(from);
+  if (Number.isFinite(f)) {
+    const overlap = LG.logEnd - f;
+    if (overlap >= chunk.length) {
+      // 整段都已经显示过
+      LG.logEnd = Math.max(LG.logEnd, f + chunk.length);
+      return;
+    }
+    if (overlap > 0) chunk = chunk.slice(overlap);
+    LG.logEnd = f + add.length;
+  } else {
+    LG.logEnd += add.length;
+  }
+  LG.logText += chunk;
+  // 内存缓冲也要有上界：跑几天不关，几千行 × 长行会把渲染拖死
+  const lines = LG.logText.split(/\r?\n/);
+  if (lines.length > LOG_MAX_LINES * 1.5) {
+    LG.logText = lines.slice(-LOG_MAX_LINES).join('\n');
+  }
   if (LG.activeView === 'logs') renderLogs();
 }
 
 LG.renders.logs = renderLogs;
 
+/**
+ * 从主进程重新灌一份完整日志（网关刚启动时调用）。
+ * 期间到达的增量先进 logSyncBuf，快照落地后再按偏移补，避免"先置空再 append"吃掉几行。
+ */
+async function resyncLogFromGateway() {
+  if (LG.logSyncing) return;
+  LG.logSyncing = true;
+  LG.logSyncBuf = [];
+  try {
+    const full = await window.lgw.gwState();
+    const snap = (full && typeof full.log === 'string') ? full.log : '';
+    const end = (full && Number.isFinite(Number(full.logEnd))) ? Number(full.logEnd) : 0;
+    const ep = (full && Number.isFinite(Number(full.logEpoch))) ? Number(full.logEpoch) : LG.logEpoch;
+    setLogSnapshot(snap, end, ep);
+  } catch (_) {
+    setLogSnapshot('', 0, LG.logEpoch);
+  } finally {
+    LG.logSyncing = false;
+    const buf = LG.logSyncBuf;
+    LG.logSyncBuf = [];
+    for (const d of buf) appendLogDelta(d.text, d.from, d.epoch);
+  }
+}
+
 LG.initLogs = function initLogs() {
   $('#logFilter').addEventListener('input', () => renderLogs());
   $('#btnLogClear').addEventListener('click', async () => {
     await window.lgw.gwAction('clear-log');
-    LG.logText = '';
-    renderLogs();
-    toast('已清屏（仅清界面缓冲，日志文件不动）', 'ok', 2600);
+    // 主进程把偏移量归零、代数 +1 了；直接重拉一份快照，
+    // 免得界面自己猜新代数（猜错下一条增量就会被整段丢掉）。
+    await resyncLogFromGateway();
+    toast('已清屏（界面缓冲与 logs\\gateway.log 都已清空）', 'ok', 2600);
   });
   $('#btnLogFile').addEventListener('click', () => {
     if (LG.state) window.lgw.openPath(LG.state.dataDir + '\\logs\\gateway.log');

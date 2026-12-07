@@ -482,6 +482,21 @@ pub struct GwState {
     pub port: u16,
     pub log_tail: String,
     pub pending_log: String,
+    /// 日志的**绝对字符偏移**（自进程内日志重置起累计）。
+    ///
+    /// 渲染层要在「完整快照」与「增量」两条通道之间做无缝拼接：
+    /// 快照给出 `end`，增量给出 `from`，两者一减就能裁掉重叠的部分。
+    /// 没有这套偏移量时，启动瞬间「快照已含这几行 + 增量又推了一遍」
+    /// 会让日志页开头出现整段重复（实测首屏 4 行变 8 行）。
+    pub log_total: u64,
+    /// 当前 `pending_log` 首字符的绝对偏移。
+    pub pending_start: u64,
+    /// 日志重置代数：`clear_log()` 每次 +1。
+    ///
+    /// 增量与快照都带它。渲染层一旦看到代数变了就知道「偏移量已归零」，
+    /// 必须重新拉快照 —— 否则旧界面用旧的 logEnd 去裁新代数里 from=0 的增量，
+    /// 会把每一段都当成重复内容整段丢掉（重启后日志页不再更新）。
+    pub log_epoch: u64,
     pub crash: Option<Value>,
     pub proxy_decision: Option<Value>,
     pub last_activity_ms: i64,
@@ -500,6 +515,9 @@ impl Default for GwState {
             port: 3091,
             log_tail: String::new(),
             pending_log: String::new(),
+            log_total: 0,
+            pending_start: 0,
+            log_epoch: 0,
             crash: None,
             proxy_decision: None,
             last_activity_ms: 0,
@@ -881,31 +899,50 @@ impl Gateway {
     }
 
     pub fn log_tail_text(&self, max_chars: usize) -> String {
-        let st = match self.inner.state.lock() {
+        self.log_snapshot(max_chars).0
+    }
+
+    /// 取「完整快照 + 末尾绝对偏移 + 当前代数」，并在同一把锁里清空待推送增量。
+    ///
+    /// 清增量与取快照必须原子：否则「快照拿了 A 段、增量随后又推 A 段」
+    /// 渲染层无法判断重叠。清掉之后，A 段只经由快照抵达界面。
+    pub fn log_snapshot(&self, max_chars: usize) -> (String, u64, u64) {
+        let mut st = match self.inner.state.lock() {
             Ok(s) => s,
-            Err(_) => return String::new(),
+            Err(_) => return (String::new(), 0, 0),
         };
+        let end = st.log_total;
+        let epoch = st.log_epoch;
         let n = st.log_tail.chars().count();
-        if n <= max_chars {
+        let text: String = if n <= max_chars {
             st.log_tail.clone()
         } else {
             st.log_tail.chars().skip(n - max_chars).collect()
-        }
+        };
+        st.pending_log.clear();
+        (text, end, epoch)
     }
 
     pub fn clear_log(&self) {
         if let Ok(mut st) = self.inner.state.lock() {
             st.log_tail.clear();
             st.pending_log.clear();
+            st.log_total = 0;
+            st.pending_start = 0;
+            st.log_epoch += 1;
         }
         let _ = std::fs::write(&self.inner.log_path, "");
     }
 
-    /// 取走尚未推送的日志（界面的日志页轮询它）
-    pub fn take_pending_log(&self) -> String {
+    /// 取走尚未推送的日志：`(增量文本, 首字符绝对偏移, 当前代数)`。
+    pub fn take_pending_log(&self) -> (String, u64, u64) {
         match self.inner.state.lock() {
-            Ok(mut st) => std::mem::take(&mut st.pending_log),
-            Err(_) => String::new(),
+            Ok(mut st) => {
+                let from = st.pending_start;
+                let epoch = st.log_epoch;
+                (std::mem::take(&mut st.pending_log), from, epoch)
+            }
+            Err(_) => (String::new(), 0, 0),
         }
     }
 
@@ -925,9 +962,16 @@ impl Gateway {
                 }
                 st.log_tail = st.log_tail[idx..].to_string();
             }
+            // 增量的起点只在「上一段已被取走」时记录，保证 from 指向这段的首字符
+            if st.pending_log.is_empty() {
+                st.pending_start = st.log_total;
+            }
+            st.log_total += text.encode_utf16().count() as u64;
             st.pending_log.push_str(text);
             if st.pending_log.len() > 256 * 1024 {
+                // 溢出丢的是「未推送」的那段，渲染层靠 from/end 会看出缺口并自行重灌
                 st.pending_log.clear();
+                st.pending_start = st.log_total;
             }
         }
     }
@@ -1263,6 +1307,12 @@ impl Gateway {
             st.stopping = false;
             st.port = port;
         }
+        // 每次「启动」都从空日志开始：上一轮的行留在界面上会让新一次启动的
+        // 第一行埋在旧记录里，排障时分不清哪条属于这次运行。
+        // 先杀残留再清 —— 反过来的话，旧引擎可能还在往这个文件里追加几行。
+        self.kill_stale();
+        // 只清内存缓冲与本轮日志文件，不动 logs\app.log（外壳自己的运行记录）。
+        self.clear_log();
         self.say(&format!("网关：启动（端口 {port}，引擎 {}）…", if kind == "rust" { "Rust" } else { "Node" }));
 
         self.kill_stale();
@@ -1705,5 +1755,39 @@ mod tests {
             r#"{"port":3091,"providers":[]}"#,
         );
         Gateway::new(dir, Arc::new(|_: &str| {}))
+    }
+
+    /// 回归：快照与增量必须共用同一套绝对偏移，且清空后偏移归零、代数 +1。
+    ///
+    /// 渲染层靠 `(end, from, epoch)` 三者做无缝拼接：
+    /// - 启动瞬间快照已含 A 段、增量又推 A 段 → 靠 from/end 裁掉重叠（否则整段重复）
+    /// - 重启清空后 from 回到 0，若代数不变，旧界面会把整段当重复丢掉（日志页卡死不更新）
+    #[test]
+    fn log_snapshot_and_delta_share_offsets() {
+        let gw = fake_gateway_for_port_tests();
+        gw.push_log("甲\n乙\n");
+        let (text, end, epoch) = gw.log_snapshot(200_000);
+        assert_eq!(text, "甲\n乙\n");
+        assert_eq!(end, 4, "3 个字符 + 1 个换行 = 4");
+        assert_eq!(epoch, 0);
+        // 快照清空了待推送增量：同一段不会经两条通道各到一次
+        let (d, _, _) = gw.take_pending_log();
+        assert!(d.is_empty(), "快照之后增量为空");
+
+        gw.push_log("丙\n");
+        let (d, from, ep) = gw.take_pending_log();
+        assert_eq!(d, "丙\n");
+        assert_eq!(from, 4, "增量起点接在快照末尾");
+        assert_eq!(ep, 0);
+
+        // 清空：归零 + 代数 +1，旧偏移量从此失效
+        gw.clear_log();
+        let (text, end, epoch) = gw.log_snapshot(200_000);
+        assert_eq!(text, "");
+        assert_eq!(end, 0);
+        assert_eq!(epoch, 1, "clear_log 必须让代数前进");
+        gw.push_log("新\n");
+        let (d, from, ep) = gw.take_pending_log();
+        assert_eq!((d.as_str(), from, ep), ("新\n", 0, 1));
     }
 }

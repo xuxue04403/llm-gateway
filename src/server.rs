@@ -771,6 +771,9 @@ async fn health(AxState(app): AxState<Shared>) -> Response {
             "ok": true,
             "engine": "rust",
             "version": env!("CARGO_PKG_VERSION"),
+            // 实际监听端口（main 里 --port 会覆盖配置，所以 effective_port 才是真值）。
+            // 界面的「客户端接入」与排障都靠它，早先 /health 漏了这个字段 → `$h.port` 恒为空。
+            "port": app.cfg.effective_port(),
             "uptimeSec": app.state.started_at.elapsed().as_secs(),
             "providers": app.cfg.providers_for_model().len(),
             "accounts": accounts,
@@ -2614,6 +2617,27 @@ mod tests {
         let mut app = test_app(true);
         app.proxy_url = Some(url.to_string());
         app
+    }
+
+    /// 回归：`/health` 必须报实际端口与 accounts 数组。
+    ///
+    /// 早先漏了 `port`（只有 providers/accounts/guards），排障脚本里 `$h.port` 恒为空；
+    /// 而界面「客户端接入」要用它拼 Base URL —— 端口被占让路到 3092 时，
+    /// 界面若拿配置端口 3091 就指向了别人。
+    #[tokio::test]
+    async fn health_reports_port_and_accounts() {
+        let mut app = test_app(false);
+        app.cfg.port = Some(3111);
+        let resp = health(AxState(std::sync::Arc::new(app))).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .expect("health body");
+        let v: Value = serde_json::from_slice(&bytes).expect("health 应是 JSON");
+        assert_eq!(v["ok"], Value::Bool(true));
+        assert_eq!(v["port"], json!(3111), "/health 必须带实际端口");
+        assert!(v["accounts"].is_array(), "/health.accounts 必须是数组");
+        // 空的账户池也要是 `[]`，而不是 null —— 界面用 Array.isArray 判定"读到了没"
+        assert_eq!(v["accounts"], json!([]));
     }
 
     #[test]

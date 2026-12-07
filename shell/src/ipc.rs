@@ -181,9 +181,11 @@ fn as_obj(v: Value) -> Map<String, Value> {
 pub fn spawn_log_pump(gw: Gateway, app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_millis(150));
-        let chunk = gw.take_pending_log();
+        let (chunk, from, epoch) = gw.take_pending_log();
         if !chunk.is_empty() {
-            let _ = app.emit("gw:log", chunk);
+            // 带上这段增量的绝对起点与日志代数：渲染层用 from 裁掉「与快照重叠」的行，
+            // 用 epoch 发现「日志已被清空/重置」并重新拉快照。
+            let _ = app.emit("gw:log", json!({ "text": chunk, "from": from, "epoch": epoch }));
         }
     });
 }
@@ -312,8 +314,13 @@ pub fn gw_state(app: AppHandle) -> Value {
     match st(&app) {
         Ok(s) => {
             let mut snap = s.state_snapshot();
+            let (text, end, epoch) = s.gw.log_snapshot(200_000);
             if let Value::Object(ref mut m) = snap {
-                m.insert("log".into(), Value::String(s.gw.log_tail_text(200_000)));
+                m.insert("log".into(), Value::String(text));
+                // 快照末尾的绝对偏移：渲染层据此判断后续增量从哪接上。
+                m.insert("logEnd".into(), json!(end));
+                // 日志代数：重启（clear_log）会 +1，渲染层据此丢弃旧偏移量。
+                m.insert("logEpoch".into(), json!(epoch));
             }
             snap
         }
