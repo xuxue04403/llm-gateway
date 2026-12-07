@@ -300,6 +300,50 @@ pub fn validate_config_text(text: &str) -> Verdict {
             }
         }
 
+        // baseURLs（备用接入点）：同一家的其它地址，失败时自动切换。
+        // 与 baseURL 一样必须是 http(s) 绝对地址；重复地址会让"冷却一个、换到同一个"
+        // 变成空转，所以直接拦下。
+        if let Some(extra) = po.get("baseURLs") {
+            let arr = match extra {
+                Value::Array(a) => a,
+                _ => {
+                    return bad(format!(
+                        "供应商 {id} 的 baseURLs 必须是字符串数组（每项一个完整地址），当前：{}",
+                        j(extra)
+                    ))
+                }
+            };
+            for (k, item) in arr.iter().enumerate() {
+                let s = match item.as_str() {
+                    Some(s) => s,
+                    None => {
+                        return bad(format!(
+                            "供应商 {id} 的 baseURLs 第 {} 项不是字符串：{}",
+                            k + 1,
+                            j(item)
+                        ))
+                    }
+                };
+                match s.trim().parse::<url::Url>() {
+                    Ok(u) if u.scheme() == "http" || u.scheme() == "https" => {}
+                    _ => {
+                        return bad(format!(
+                            "供应商 {id} 的 baseURLs 第 {} 项必须是 http(s) 绝对地址，当前：{}",
+                            k + 1,
+                            j(item)
+                        ))
+                    }
+                }
+                if s.trim().trim_end_matches('/') == base.trim().trim_end_matches('/') {
+                    return bad(format!(
+                        "供应商 {id} 的 baseURLs 第 {} 项与 baseURL 相同（{}）—— 首选地址已经在用，不用重复",
+                        k + 1,
+                        j(item)
+                    ));
+                }
+            }
+        }
+
         // models
         if let Some(models) = po.get("models") {
             let who = format!("供应商 {id} 的 models");
@@ -630,5 +674,36 @@ mod tests {
         assert!(check(&v).ok);
         v["providers"][0]["models"] = serde_json::json!([{"id": "m", "wire": "nonsense"}]);
         assert!(!check(&v).ok);
+    }
+
+    #[test]
+    fn base_urls_accepts_http_list_and_rejects_junk() {
+        let mut v = base();
+        v["providers"][0]["baseURLs"] = serde_json::json!(["https://backup.example.com/v1"]);
+        assert!(check(&v).ok);
+
+        // 不是数组
+        v["providers"][0]["baseURLs"] = serde_json::json!("https://backup.example.com/v1");
+        let r = check(&v);
+        assert!(!r.ok);
+        assert!(r.error.unwrap().contains("必须是字符串数组"));
+
+        // 项不是字符串
+        v["providers"][0]["baseURLs"] = serde_json::json!([123]);
+        assert!(!check(&v).ok);
+
+        // 非 http(s)
+        v["providers"][0]["baseURLs"] = serde_json::json!(["ftp://backup.example.com"]);
+        assert!(!check(&v).ok);
+    }
+
+    #[test]
+    fn base_urls_duplicating_primary_is_rejected() {
+        let mut v = base();
+        // base() 的首选是 https://api.example.com/v1；末尾斜杠不同也算重复。
+        v["providers"][0]["baseURLs"] = serde_json::json!(["https://api.example.com/v1/"]);
+        let r = check(&v);
+        assert!(!r.ok);
+        assert!(r.error.unwrap().contains("与 baseURL 相同"));
     }
 }

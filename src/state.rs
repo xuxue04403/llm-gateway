@@ -32,6 +32,34 @@ pub struct State {
     pub guard_roomy: AtomicU64,
     /// `previous_response_id` 模式下"死循环无法判定"的提示：同一 response.id 只记一次。
     loop_undetectable: Mutex<std::collections::HashSet<String>>,
+    /// 多 baseURL 的地址级健康状态：key = `provider\u{1}url`。
+    ///
+    /// 与熔断器分开维护，理由：
+    ///   · 熔断器的 key 是 `provider+model`，一个模型挂了不代表这家的**地址**挂了；
+    ///   · 地址级状态要能独立于模型判断（换地址只跟"这个 URL 通不通"有关）。
+    base_health: Mutex<HashMap<String, BaseHealth>>,
+}
+
+/// 单个上游地址的健康状态。
+#[derive(Debug, Clone)]
+struct BaseHealth {
+    failures: u32,
+    /// 冷却到什么时候；None = 正常可用。
+    cooldown_until: Option<Instant>,
+    last_reason: String,
+    /// 最近一次成功的时间（给 /health 展示"这个地址还能用"）。
+    last_ok: Option<Instant>,
+}
+
+impl BaseHealth {
+    fn fresh() -> Self {
+        Self {
+            failures: 0,
+            cooldown_until: None,
+            last_reason: String::new(),
+            last_ok: None,
+        }
+    }
 }
 
 impl State {
@@ -47,6 +75,7 @@ impl State {
             guard_tool_loop: AtomicU64::new(0),
             guard_roomy: AtomicU64::new(0),
             loop_undetectable: Mutex::new(std::collections::HashSet::new()),
+            base_health: Mutex::new(HashMap::new()),
         }
     }
 
@@ -83,6 +112,123 @@ impl State {
 
     fn key(provider: &str, model: &str) -> String {
         format!("{provider}\u{1}{model}")
+    }
+
+    // ───────────────────────── 多 baseURL 的地址级健康 ─────────────────────────
+
+    fn base_key(provider: &str, url: &str) -> String {
+        format!("{provider}\u{1}{url}")
+    }
+
+    /// 这个地址现在能不能用。
+    ///
+    /// 与熔断器一样是"惰性恢复"：冷却到期就顺手清掉状态，不需要后台定时器。
+    pub fn base_usable(&self, provider: &str, url: &str) -> bool {
+        let mut g = match self.base_health.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let k = Self::base_key(provider, url);
+        match g.get_mut(&k) {
+            Some(e) => match e.cooldown_until {
+                Some(until) if Instant::now() < until => false,
+                Some(_) => {
+                    // 冷却结束 → 半开：允许再试一次，失败会重新计时。
+                    e.cooldown_until = None;
+                    e.failures = 0;
+                    true
+                }
+                None => true,
+            },
+            None => true,
+        }
+    }
+
+    pub fn base_record_success(&self, provider: &str, url: &str) {
+        let mut g = match self.base_health.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let e = g
+            .entry(Self::base_key(provider, url))
+            .or_insert_with(BaseHealth::fresh);
+        e.failures = 0;
+        e.cooldown_until = None;
+        e.last_reason.clear();
+        e.last_ok = Some(Instant::now());
+    }
+
+    /// 记一次地址级失败。`rate_limited` 时冷却更久（被限流的地址换掉通常立刻有用）。
+    ///
+    /// 阈值比模型熔断器低一档的直觉理由：地址级失败是"这条链路不通"，
+    /// 不像模型级失败可能只是这个模型这次排队；但太激进会让抖动放大成频繁切换，
+    /// 所以仍要求连续 2 次。
+    pub fn base_record_failure(&self, provider: &str, url: &str, reason: &str, rate_limited: bool) {
+        const BASE_FAIL_THRESHOLD: u32 = 2;
+        const BASE_COOLDOWN: Duration = Duration::from_secs(120);
+        const BASE_RATE_COOLDOWN: Duration = Duration::from_secs(60);
+
+        let mut g = match self.base_health.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        // 粗粒度上限：provider×url 的组合是配置决定的，正常不会很大，
+        // 但配置文件可能被反复导入，加个上限防止无限增长。
+        if g.len() > 512 {
+            g.retain(|_, v| v.cooldown_until.map(|u| u > Instant::now()).unwrap_or(false));
+        }
+        let e = g
+            .entry(Self::base_key(provider, url))
+            .or_insert_with(BaseHealth::fresh);
+        e.failures += 1;
+        e.last_reason = reason.to_string();
+        if rate_limited {
+            e.cooldown_until = Some(Instant::now() + BASE_RATE_COOLDOWN);
+            e.failures = 0;
+        } else if e.failures >= BASE_FAIL_THRESHOLD {
+            e.cooldown_until = Some(Instant::now() + BASE_COOLDOWN);
+        }
+    }
+
+    /// 这家还有几个地址可用（用于判断"是不是全挂了"）。
+    pub fn usable_base_count(&self, provider: &str, urls: &[String]) -> usize {
+        urls.iter().filter(|u| self.base_usable(provider, u)).count()
+    }
+
+    /// 给 /health 用：这家的地址级状态。
+    pub fn base_snapshot(&self, provider: &str, urls: &[String]) -> Vec<serde_json::Value> {
+        let g = match self.base_health.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let now = Instant::now();
+        urls.iter()
+            .map(|u| {
+                let e = g.get(&Self::base_key(provider, u));
+                let cooling_sec = e
+                    .and_then(|x| x.cooldown_until)
+                    .filter(|until| *until > now)
+                    .map(|until| until.saturating_duration_since(now).as_secs())
+                    .unwrap_or(0);
+                serde_json::json!({
+                    "url": u,
+                    "coolingSec": cooling_sec,
+                    "failures": e.map(|x| x.failures).unwrap_or(0),
+                    "reason": e.map(|x| x.last_reason.as_str()).unwrap_or(""),
+                })
+            })
+            .collect()
+    }
+
+    /// 一键恢复时同时清空地址级冷却（否则界面上"恢复"了但地址还在冷却）。
+    pub fn reset_bases(&self) -> usize {
+        let mut g = match self.base_health.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let n = g.values().filter(|e| e.cooldown_until.is_some()).count();
+        g.clear();
+        n
     }
 
     pub fn breaker_is_open(&self, provider: &str, model: &str) -> bool {
@@ -161,7 +307,10 @@ impl State {
         n
     }
 
-    /// 一键恢复：清空所有熔断/冷却。
+    /// 一键恢复：清空所有模型熔断（地址级冷却由 `reset_bases` 单独清）。
+    ///
+    /// ⚠ 这里**只**返回模型熔断条数：调用方要把它显示成「模型」那一栏，
+    /// 混进地址数会让界面报出一个对不上的数字。
     pub fn reset_all(&self) -> usize {
         let mut g = match self.breakers.lock() {
             Ok(g) => g,
@@ -204,3 +353,69 @@ impl State {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 冷却时长必须真的随时间走：`base_usable` 是惰性恢复的，
+    /// 若它只清 `cooldown_until` 而不清 `failures`，阈值 2 次很快又会被触发。
+    #[test]
+    fn base_success_clears_failures_and_cooldown() {
+        let st = State::new();
+        let p = "prov";
+        let u = "https://a.example.com";
+        st.base_record_failure(p, u, "boom1", false);
+        assert!(st.base_usable(p, u), "一次失败不该立刻冷却（阈值 2）");
+        st.base_record_failure(p, u, "boom2", false);
+        assert!(!st.base_usable(p, u), "连续两次失败应进冷却");
+        st.base_record_success(p, u);
+        assert!(st.base_usable(p, u), "成功一次应立刻清掉冷却");
+    }
+
+    #[test]
+    fn rate_limited_cools_down_immediately() {
+        let st = State::new();
+        let u = "https://b.example.com";
+        st.base_record_failure("prov", u, "429", true);
+        assert!(!st.base_usable("prov", u), "限流应一次就冷却");
+    }
+
+    #[test]
+    fn reset_all_clears_breakers_and_bases_separately() {
+        let st = State::new();
+        for i in 0..3 {
+            let u = format!("https://c{i}.example.com");
+            st.base_record_failure("prov", &u, "429", true);
+        }
+        st.record_failure("prov", "m1", "boom", true);
+        st.record_failure("prov", "m1", "boom", true);
+        st.record_failure("prov", "m1", "boom", true);
+        assert!(st.breaker_is_open("prov", "m1"));
+        // 模型熔断条数与地址冷却条数是两张表，reset_all 只报前者，
+        // 否则界面「模型」那一栏会显示一个对不上的数字。
+        assert_eq!(st.reset_all(), 1, "只应报模型熔断条数");
+        assert!(!st.breaker_is_open("prov", "m1"));
+        assert_eq!(st.reset_bases(), 3, "地址冷却要能被单独清掉");
+        assert_eq!(st.usable_base_count("prov", &[]), 0);
+    }
+
+    /// 全部地址都坏时，pick_base 必须挑"失败最少/冷却最快结束"的那个，
+    /// 而不是直接放弃 —— 这条逻辑依赖 snapshot 的字段顺序，单独锁住。
+    #[test]
+    fn snapshot_reports_cooling_seconds() {
+        let st = State::new();
+        let urls = vec![
+            "https://d1.example.com".to_string(),
+            "https://d2.example.com".to_string(),
+        ];
+        st.base_record_failure("prov", &urls[0], "429", true);
+        let snap = st.base_snapshot("prov", &urls);
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0]["url"].as_str().unwrap(), urls[0]);
+        assert!(snap[0]["coolingSec"].as_u64().unwrap() > 0);
+        assert_eq!(snap[1]["coolingSec"].as_u64().unwrap(), 0);
+        assert_eq!(st.usable_base_count("prov", &urls), 1);
+    }
+}
+

@@ -285,6 +285,54 @@ impl App {
         }
     }
 
+    /// 这家供应商现在**实际应该用**哪个上游地址。
+    ///
+    /// 规则（顺序即优先级）：
+    ///   1. 没配多地址 → 直接用第一个（或空串），完全不碰状态机，零额外开销；
+    ///   2. 有多个地址 → 取第一个不在冷却的；
+    ///   3. 全在冷却 → 取失败次数最少的那个（**不放弃**：与其直接报错，
+    ///      不如再试一次最不坏的那个 —— 上游恢复往往就在冷却期内）；
+    ///   4. 一个都没配 → 空串，调用方按"缺少 baseURL"处理。
+    ///
+    /// 返回 `(url, switched_from)`：`switched_from` 非空表示"这次用的不是首选地址"，
+    /// 调用方据此在日志里写一条可追溯的换址记录（每请求都写会淹掉日志，只在换了时写）。
+    fn pick_base(&self, provider: &crate::config::Provider) -> (String, Option<String>) {
+        let urls = provider.base_urls();
+        if urls.is_empty() {
+            return (String::new(), None);
+        }
+        let first = urls[0].clone();
+        if urls.len() == 1 {
+            return (first, None);
+        }
+        for u in &urls {
+            if self.state.base_usable(&provider.id, u) {
+                if u == &first {
+                    return (first, None);
+                }
+                return (u.clone(), Some(first));
+            }
+        }
+        // 全冷却：选失败最少、冷却最快结束的那个。
+        let snap = self.state.base_snapshot(&provider.id, &urls);
+        let best = snap
+            .iter()
+            .min_by_key(|v| {
+                let f = v["failures"].as_u64().unwrap_or(u64::MAX);
+                let c = v["coolingSec"].as_u64().unwrap_or(0);
+                (f, c)
+            })
+            .and_then(|v| v["url"].as_str().map(str::to_string))
+            .unwrap_or_else(|| first.clone());
+        gwlog!(
+            "{}：{} 个上游地址全部在冷却中 → 仍尝试 {}（失败最少的一个）",
+            provider.id,
+            urls.len(),
+            best
+        );
+        (best, Some(first))
+    }
+
     /// 规则 1 的自动恢复（对齐 Node `maybeRestoreProxy`）：
     /// - `proxy-unreachable`：代理端口现在通了 = 真恢复 → 立刻切回代理；
     /// - `proxy-path-failed`：代理端口一直通，坏的只是到该上游的链路，没有低成本恢复信号，
@@ -691,6 +739,29 @@ async fn health(AxState(app): AxState<Shared>) -> Response {
         "cooling": [],
     });
     let (gl, gt, gr) = app.state.guard_counts();
+    // 多地址（baseURLs）的运行期状态：哪几家配了多个接入点、当前哪个在用、哪些在冷却。
+    // 只报配了多地址的 —— 单地址的家报出来只是噪声，而这里每 2s 被 dashboard 拉一次。
+    let mut bases: Vec<Value> = Vec::new();
+    for p in &app.cfg.providers {
+        let urls = p.base_urls();
+        if urls.len() < 2 {
+            continue;
+        }
+        let usable = app.state.usable_base_count(&p.id, &urls);
+        // 报**下次请求真的会用**的地址，而不是数组第一项：
+        // 第一项正在冷却时仍报它，排障的人会以为"明明在用首选"却看到失败日志。
+        let active = urls
+            .iter()
+            .find(|u| app.state.base_usable(&p.id, u))
+            .or_else(|| urls.first());
+        bases.push(json!({
+            "provider": p.id,
+            "count": urls.len(),
+            "usable": usable,
+            "active": active,
+            "details": app.state.base_snapshot(&p.id, &urls),
+        }));
+    }
     let loop_on = app.cfg.guard_enabled(crate::config::GuardKind::LoopGuard);
     let tool_on = app.cfg.guard_enabled(crate::config::GuardKind::ToolLoop);
     let roomy_on = app.cfg.guard_enabled(crate::config::GuardKind::Roomy);
@@ -706,6 +777,9 @@ async fn health(AxState(app): AxState<Shared>) -> Response {
             "modelBreaker": app.state.breaker_snapshot(),
             "proxy": proxy,
             "egress": egress,
+            // 配了多个 baseURL 的供应商：地址数、可用数、当前用的、逐个状态。
+            // 没配多地址时是空数组 —— 界面据此决定要不要显示这一段。
+            "baseURLs": bases,
             "usage": usage::totals(),
             // 三项防护的运行期计数 + 是否开启。
             // ⚠ 界面把「关闭」和「开着但 0 次」画成两种状态（dashboard.js renderGuards），
@@ -734,12 +808,16 @@ async fn reset_cooldowns(AxState(app): AxState<Shared>, headers: HeaderMap) -> R
     }
     let accounts = app.accounts.reset();
     let breakers = app.state.reset_all();
-    gwlog!("[reset] 一键恢复：清空账户冷却 {accounts} 条、模型熔断 {breakers} 个");
+    // 地址级冷却单独统计：界面把它显示在「出口」那一栏，混进「模型」会报出对不上的数字。
+    let egress = app.state.reset_bases();
+    gwlog!(
+        "[reset] 一键恢复：清空账户冷却 {accounts} 条、模型熔断 {breakers} 个、地址冷却 {egress} 条"
+    );
     json_resp(
         StatusCode::OK,
         // 形状对齐 Node 的 resetAllCooldowns() 返回值（accounts/modelAccounts/providers/models/notOffered/egress）。
-        // Rust 版只有账户级冷却与模型熔断两张表，其余恒为 0 —— 但键必须在，dashboard.js:350-355
-        // 对所有键无条件 `Number(c[k] || 0)` 后按 >0 回显，缺键等同于 0，这里显式给出来更清楚。
+        // Rust 版只有账户级冷却、模型熔断、地址冷却三张表，其余恒为 0 —— 但键必须在，
+        // dashboard.js:350-355 对所有键无条件 `Number(c[k] || 0)` 后按 >0 回显。
         &json!({
             "ok": true,
             "cleared": {
@@ -748,7 +826,7 @@ async fn reset_cooldowns(AxState(app): AxState<Shared>, headers: HeaderMap) -> R
                 "providers": 0,
                 "models": breakers,
                 "notOffered": 0,
-                "egress": 0
+                "egress": egress
             }
         }),
     )
@@ -1235,7 +1313,17 @@ async fn forward_anthropic_via_openai(
         }
     }
 
-    let base = upstream_base(provider.base_url.as_deref().unwrap_or(""));
+    // 多地址：优先用当前健康的那个（pick_base 内部处理冷却与全坏兜底）。
+    let (picked, switched_from) = app.pick_base(provider);
+    if let Some(from) = &switched_from {
+        gwlog!(
+            "{}：首选地址 {} 暂不可用 → 改用 {}",
+            provider.id,
+            from,
+            picked
+        );
+    }
+    let base = upstream_base(&picked);
     if base.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1247,7 +1335,7 @@ async fn forward_anthropic_via_openai(
         // Freebuff 的路径前缀是 /api/v1，不是 /v1
         format!(
             "{}{}",
-            freebuff::host_of(provider.base_url.as_deref().unwrap_or("")),
+            freebuff::host_of(&picked),
             freebuff::api_path("/chat/completions")
         )
     } else {
@@ -1309,12 +1397,26 @@ async fn forward_anthropic_via_openai(
         }),
     )
     .await
-    .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, format!("{} 超时", provider.id)))?
-    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("{} 连接失败：{e}", provider.id)))?;
+    .map_err(|_| {
+        // 800/超时：这条地址大概率不通，记一次地址级失败（连续 2 次才进冷却）。
+        app.state
+            .base_record_failure(&provider.id, &picked, "超时", false);
+        (StatusCode::GATEWAY_TIMEOUT, format!("{} 超时", provider.id))
+    })?
+    .map_err(|e| {
+        app.state
+            .base_record_failure(&provider.id, &picked, &e.to_string(), false);
+        (StatusCode::BAD_GATEWAY, format!("{} 连接失败：{e}", provider.id))
+    })?;
 
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
+        // 429：这个地址被限流，换地址通常立刻有用 → 直接记地址级冷却。
+        if status.as_u16() == 429 {
+            app.state
+                .base_record_failure(&provider.id, &picked, "429 限流", true);
+        }
         return Err((
             StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
             format!(
@@ -1324,6 +1426,7 @@ async fn forward_anthropic_via_openai(
             ),
         ));
     }
+    app.state.base_record_success(&provider.id, &picked);
 
     if want_stream {
         let mut meter = usage::Record::new(
@@ -1533,7 +1636,17 @@ async fn forward_anthropic_passthrough(
         (cred.value.clone(), Vec::new())
     };
     let api_key = api_key.as_str();
-    let base = upstream_base(provider.base_url.as_deref().unwrap_or(""));
+    // 多地址：与 OpenAI 路径同一套选路逻辑，保证两条协议的换址行为一致。
+    let (picked, switched_from) = app.pick_base(provider);
+    if let Some(from) = &switched_from {
+        gwlog!(
+            "{}：首选地址 {} 暂不可用 → 改用 {}",
+            provider.id,
+            from,
+            picked
+        );
+    }
+    let base = upstream_base(&picked);
     if base.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1570,16 +1683,29 @@ async fn forward_anthropic_passthrough(
         }),
     )
     .await
-    .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, format!("{} 超时", provider.id)))?
-    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("{} 连接失败：{e}", provider.id)))?;
+    .map_err(|_| {
+        app.state
+            .base_record_failure(&provider.id, &picked, "超时", false);
+        (StatusCode::GATEWAY_TIMEOUT, format!("{} 超时", provider.id))
+    })?
+    .map_err(|e| {
+        app.state
+            .base_record_failure(&provider.id, &picked, &e.to_string(), false);
+        (StatusCode::BAD_GATEWAY, format!("{} 连接失败：{e}", provider.id))
+    })?;
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 429 {
+            app.state
+                .base_record_failure(&provider.id, &picked, "429 限流", true);
+        }
         return Err((
             StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
             format!("upstream {} {}", provider.id, truncate(&text, 400)),
         ));
     }
+    app.state.base_record_success(&provider.id, &picked);
     if want_stream {
         Ok(Response::builder()
             .status(StatusCode::OK)
@@ -1698,21 +1824,28 @@ async fn forward_openai(
             continue;
         }
         body["model"] = json!(cand.upstream_model);
-        let base = upstream_base(provider.base_url.as_deref().unwrap_or(""));
-        if base.is_empty() {
+        // 多地址：这一家有几个接入点时，选当前健康的那个（冷却中的自动跳过）。
+        let (picked, switched_from) = app.pick_base(provider);
+        if upstream_base(&picked).is_empty() {
             continue;
         }
-        // Freebuff 的路径前缀是 /api/v1，不是 /v1
+        if let Some(from) = &switched_from {
+            gwlog!(
+                "{}：首选地址 {} 暂不可用 → 改用 {}",
+                provider.id,
+                from,
+                picked
+            );
+        }
+        // 同一请求内的换址候选：首选 + 其它地址。
+        // 最多试 3 个：再多就等于把一次用户请求拖成一次全网扫描，时延不可接受。
+        let mut base_tries: Vec<String> = vec![picked.clone()];
+        for u in provider.base_urls() {
+            if u != picked && base_tries.len() < 3 {
+                base_tries.push(u);
+            }
+        }
         let lane = crate::freebuff_client::Lane::matches(provider);
-        let url = if lane {
-            format!(
-                "{}{}",
-                freebuff::host_of(provider.base_url.as_deref().unwrap_or("")),
-                freebuff::api_path(upstream_path)
-            )
-        } else {
-            format!("{base}{upstream_path}")
-        };
         let inbound = inbound_headers(headers);
 
         // 账户池轮换：跳过冷却中的账户；整家都冷却则换下一家。
@@ -1732,7 +1865,20 @@ async fn forward_openai(
         let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
         let mut resp_opt: Option<reqwest::Response> = None;
         let mut account_err: Option<(StatusCode, String)> = None;
-        for cred in &creds {
+        for (bi, base_try) in base_tries.iter().enumerate() {
+            let is_last_base = bi + 1 == base_tries.len();
+            // Freebuff 的路径前缀是 /api/v1，不是 /v1
+            let url = if lane {
+                format!(
+                    "{}{}",
+                    freebuff::host_of(base_try),
+                    freebuff::api_path(upstream_path)
+                )
+            } else {
+                format!("{}{}", upstream_base(base_try), upstream_path)
+            };
+            let picked = base_try.clone();
+            for cred in &creds {
             // WorkBuddy：Key 来自桌面端加密凭据，解不出来就算账户级失败（不撞上游）。
             let (wb_key, wb_headers): (String, Vec<(String, String)>) = if is_workbuddy(provider) {
                 match workbuddy_auth(app, provider, cred, &model).await {
@@ -1801,13 +1947,23 @@ async fn forward_openai(
             let resp = match send {
                 Err(_) => {
                     let msg = format!("{} 超时", provider.id);
-                    app.state.record_failure(&provider.id, &model, &msg, false);
+                    // 供应商级熔断只在**最后一个接入点**失败时记：一家配了 3 个地址，
+                    // 一次请求里挨个失败 3 次就记 3 条，会让熔断阈值凭空快 3 倍触发。
+                    if is_last_base {
+                        app.state.record_failure(&provider.id, &model, &msg, false);
+                    }
+                    app.state
+                        .base_record_failure(&provider.id, &picked, "超时", false);
                     last = Some((StatusCode::GATEWAY_TIMEOUT, msg));
                     break;
                 }
                 Ok(Err(e)) => {
                     let msg = format!("{} 连接失败：{e}", provider.id);
-                    app.state.record_failure(&provider.id, &model, &msg, false);
+                    if is_last_base {
+                        app.state.record_failure(&provider.id, &model, &msg, false);
+                    }
+                    app.state
+                        .base_record_failure(&provider.id, &picked, &e.to_string(), false);
                     last = Some((StatusCode::BAD_GATEWAY, msg));
                     break;
                 }
@@ -1819,30 +1975,90 @@ async fn forward_openai(
                 let text = resp.text().await.unwrap_or_default();
                 let msg = format!("upstream {} {}", provider.id, truncate(&text, 400));
                 let mapped = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+                // 429：这个地址被限流 → 记地址级冷却，下次请求会换下一个地址。
+                // ⚠ 仍要往下走账户级判断：有些家用 429 表达"这把 Key 超配额"，
+                //   那种情况换地址没用、换 Key 才有用。
+                if status.as_u16() == 429 {
+                    app.state
+                        .base_record_failure(&provider.id, &picked, "429 限流", true);
+                }
                 if let Some(st) = account_failure_state(status) {
                     // 账户级失败：只冷静这一把 Key，换下一个账户重试，不记供应商熔断。
-                    if cred.account_id != "lane" {
+                    // ⚠ 但 429 是例外：这次限流可能是**这条接入点**的配额，而不是这把 Key 的。
+                    //   若在换地址之前就把 Key 打进冷却，后面那条好好的地址也会因为
+                    //   "没有可用账户"而直接跳过 —— 明明只是首选地址限流，结果整家不可用。
+                    //   所以 429 只在「这是最后一个地址」时才冷静 Key；还有别的地址就留给它们试。
+                    let defer = status.as_u16() == 429 && !is_last_base;
+                    if cred.account_id != "lane" && !defer {
                         app.accounts
                             .mark_cooldown(&provider.id, &cred.account_id, st, &msg);
                     }
-                    gwlog!(
-                        "[call] {model} {} 账户 {} 进入冷却({st}) err={}",
-                        provider.id,
-                        cred.account_id,
-                        msg
-                    );
+                    if defer {
+                        gwlog!(
+                            "[call] {model} {} 账户 {} 在这条接入点被限流 —— 先换地址再重试，暂不冷静 Key",
+                            provider.id,
+                            cred.account_id
+                        );
+                    } else {
+                        gwlog!(
+                            "[call] {model} {} 账户 {} 进入冷却({st}) err={}",
+                            provider.id,
+                            cred.account_id,
+                            msg
+                        );
+                    }
                     account_err = Some((mapped, msg));
                     continue;
                 }
                 let rate = status.as_u16() == 429;
-                app.state.record_failure(&provider.id, &model, &msg, rate);
+                // 同上：只有在最后一个接入点失败时才记供应商级熔断。
+                if is_last_base {
+                    app.state.record_failure(&provider.id, &model, &msg, rate);
+                }
                 last = Some((mapped, msg));
                 break;
             }
+            // 这条地址真的把请求送到了上游并拿到 2xx —— 清掉它的失败记录。
+            app.state.base_record_success(&provider.id, &picked);
             resp_opt = Some(resp);
             break;
         }
-        let Some(resp) = resp_opt else {
+        // 这一条地址的所有账户都试过了。
+        if resp_opt.is_some() {
+            break;
+        }
+        // 两种值得换地址的情况：
+        //   · 网络层失败（连不上/超时）—— 这条接入点本身坏了；
+        //   · 一把 Key 在所有账户上都 429 —— 可能是这条接入点的限流，也可能是 Key 的配额。
+        //     ⚠ 分不清是哪种，但换地址的代价只是一次额外请求，而"直接失败"的代价是
+        //     用户明明配了可用镜像却拿不到结果。所以这里换，并在日志里写明用的是同一把 Key。
+        // 4xx（401/403/404/400）不换：那是上游明确拒绝，换个镜像照样被拒，
+        // 白等一轮还把错误信息换成别家的，反而更难排查。
+        let conn_level = matches!(
+            last.as_ref().map(|(s, _)| *s),
+            Some(StatusCode::BAD_GATEWAY) | Some(StatusCode::GATEWAY_TIMEOUT)
+        );
+        let rate_limited = account_err
+            .as_ref()
+            .map(|(s, _)| *s == StatusCode::TOO_MANY_REQUESTS)
+            .unwrap_or(false);
+        if (conn_level || rate_limited) && !is_last_base {
+            gwlog!(
+                "{}：接入点 {} {}，换下一个地址重试（多地址故障转移）",
+                provider.id,
+                picked,
+                if conn_level {
+                    "连不上".to_string()
+                } else {
+                    "限流（429，同一把 Key）".to_string()
+                }
+            );
+            continue;
+        }
+        break;
+    }
+    // for base_tries 结束
+    let Some(resp) = resp_opt else {
             if let Some(e) = account_err {
                 gwlog!(
                     "[call] {model} {} 所有账户都失败（最后一个 {}）",

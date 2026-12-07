@@ -83,6 +83,15 @@ pub struct Provider {
     pub id: String,
     #[serde(rename = "baseURL", default)]
     pub base_url: Option<String>,
+    /// 同一家的备用上游地址（新增能力，Node 版没有）。
+    ///
+    /// 用途：一家供应商可能同时有多个接入点（镜像站、不同区域的网关、官方与中转），
+    /// 主地址挂了不必等到熔断冷却，直接换下一个地址重试。
+    ///
+    /// 写法：`"baseURL": "主地址", "baseURLs": ["备用1", "备用2"]`。
+    /// `baseURL` 保持字符串（不接受数组）—— 两种写法并存会让"哪个是主"变得含糊。
+    #[serde(rename = "baseURLs", default, alias = "baseUrls", alias = "base_urls")]
+    pub base_urls_extra: Vec<String>,
     #[serde(rename = "apiKey", default)]
     pub api_key: Option<String>,
     /// 多把 Key（轮换）
@@ -146,6 +155,94 @@ impl Provider {
                     .map(str::to_string)
             })
             .unwrap_or_default()
+    }
+
+    /// 这家供应商所有可用的上游地址（去重、去空、保序）。
+    ///
+    /// `baseURL` 与 `baseURLs` 合在一起看：`baseURL` 永远排第一（保持旧配置行为不变），
+    /// `baseURLs` 里与它重复的项跳过。只有 `baseURLs` 没写 `baseURL` 时也能工作。
+    pub fn base_urls(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |raw: &str| {
+            let v = raw.trim().trim_end_matches('/').to_string();
+            if !v.is_empty() && !out.iter().any(|x| x == &v) {
+                out.push(v);
+            }
+        };
+        if let Some(b) = self.base_url.as_deref() {
+            push(b);
+        }
+        for b in &self.base_urls_extra {
+            push(b);
+        }
+        out
+    }
+
+    /// 只配了一个地址（或一个都没配）时不需要切换逻辑。
+    pub fn has_multiple_bases(&self) -> bool {
+        self.base_urls().len() > 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider(json: Value) -> Provider {
+        serde_json::from_value(json).expect("provider 反序列化失败")
+    }
+
+    /// 向后兼容：老配置只有 `baseURL` 字符串，行为必须与改造前完全一致。
+    #[test]
+    fn single_base_url_unchanged() {
+        let p = provider(serde_json::json!({
+            "id": "a", "baseURL": "https://api.example.com/",
+            "models": ["m1"]
+        }));
+        assert_eq!(p.base_urls(), vec!["https://api.example.com"]);
+        assert!(!p.has_multiple_bases());
+    }
+
+    /// 新增：`baseURL` 打头，`baseURLs` 依次追加；重复项去重、尾部斜杠归一。
+    #[test]
+    fn base_urls_merge_and_dedupe() {
+        let p = provider(serde_json::json!({
+            "id": "a", "baseURL": "https://api.example.com",
+            "baseURLs": ["https://api.example.com/", " https://b.example.com/ ", "", "https://c.example.com"],
+            "models": ["m1"]
+        }));
+        assert_eq!(
+            p.base_urls(),
+            vec![
+                "https://api.example.com",
+                "https://b.example.com",
+                "https://c.example.com"
+            ]
+        );
+        assert!(p.has_multiple_bases());
+    }
+
+    /// 只写 `baseURLs` 不写 `baseURL` 也要能工作（用户从别处抄地址时常见）。
+    #[test]
+    fn base_urls_only_is_allowed() {
+        let p = provider(serde_json::json!({
+            "id": "a", "baseURLs": ["https://only.example.com"], "models": ["m1"]
+        }));
+        assert_eq!(p.base_urls(), vec!["https://only.example.com"]);
+        assert!(!p.has_multiple_bases());
+    }
+
+    /// 别名与空配：`baseUrls`/`base_urls` 都认，不写时是空数组而不是报错。
+    #[test]
+    fn base_urls_aliases_and_default() {
+        let p = provider(serde_json::json!({ "id": "a", "models": ["m1"] }));
+        assert!(p.base_urls_extra.is_empty(), "缺省必须是空数组");
+        for key in ["baseURLs", "baseUrls", "base_urls"] {
+            let p = provider(serde_json::json!({
+                "id": "a", key: ["https://x.example.com"], "models": ["m1"]
+            }));
+            assert_eq!(p.base_urls(), vec!["https://x.example.com"], "别名 {key} 未生效");
+        }
     }
 }
 

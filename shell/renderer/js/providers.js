@@ -42,6 +42,11 @@ LG.renders.providers = function renderProviders() {
     const t = LG.testResults[p.id];
     const dotCls = !t ? '' : (t.busy ? 'busy' : (t.ok === true ? 'ok' : (t.ok === null ? '' : 'bad')));
     const keys = Array.isArray(p.apiKeys) && p.apiKeys.length ? p.apiKeys.length : (p.apiKey ? 1 : 0);
+    // 备用接入点数量（只数真正在用的那些：与首选重复的不算，引擎也会去重）
+    const primary = String(p.baseURL || '').trim().replace(/\/+$/, '');
+    const extraCount = Array.isArray(p.baseURLs)
+      ? p.baseURLs.filter((u) => String(u || '').trim().replace(/\/+$/, '') !== primary && u).length
+      : 0;
     const tags = [];
     if (p.protocol) tags.push(`<span class="tag sm">${esc(p.protocol)}</span>`);
     if (p.clientProfile) tags.push(`<span class="tag sm purple">仿真 ${esc(p.clientProfile)}</span>`);
@@ -63,7 +68,7 @@ LG.renders.providers = function renderProviders() {
           <span class="tag sm">优先级 ${esc(p.priority == null ? 1 : p.priority)}</span>
           ${tags.join('')}
         </div>
-        <div class="url" title="${attr(p.baseURL || '')}">${esc(p.baseURL || '(缺 baseURL)')} · ${logical.size} 个模型</div>
+        <div class="url" title="${attr(p.baseURL || '')}">${esc(p.baseURL || '(缺 baseURL)')} · ${logical.size} 个模型${extraCount ? ` · <span class="tag sm" title="首选失效时自动切换">＋${extraCount} 个备用地址</span>` : ''}</div>
         ${t && t.verdict ? `<div class="url" style="color:${t.ok === true ? '#7ee2a8' : (t.ok === null ? '#ffd479' : '#ff9a9a')}">${esc(t.verdict)}</div>` : ''}
       </div>
       <div class="meta">
@@ -333,6 +338,7 @@ function openEditor(i) {
   const keys = Array.isArray(p.apiKeys) && p.apiKeys.length ? p.apiKeys.join('\n') : (p.apiKey || '');
   const models = modelEntriesOf(p);
   const accountsText = Array.isArray(p.accounts) ? JSON.stringify(p.accounts, null, 2) : '';
+  const extraUrls = Array.isArray(p.baseURLs) ? p.baseURLs.join('\n') : '';
   const headersText = (p.headers && typeof p.headers === 'object')
     ? Object.keys(p.headers).map((k) => k + ': ' + p.headers[k]).join('\n')
     : '';
@@ -344,6 +350,12 @@ function openEditor(i) {
 
       <label>Base URL</label>
       <div class="field"><input class="input" id="edUrl" value="${attr(p.baseURL || '')}" placeholder="https://api.example.com/v1" /></div>
+
+      <label>备用接入点</label>
+      <div class="field" style="align-items:flex-start;">
+        <textarea class="code" id="edUrls" rows="2" placeholder="每行一个完整地址，可留空。首选连不上或限流时自动换下一个（同一家、同一把 Key）">${esc(extraUrls)}</textarea>
+        <span class="hint">同一家供应商的其它地址（镜像站/另一区域）。失败会自动切换，连续失败 2 次或遇到 429 会冷却 1–2 分钟后再回到首选。</span>
+      </div>
 
       <label>API Key</label>
       <div class="field" style="align-items:flex-start;">
@@ -1189,6 +1201,22 @@ function applyEditor() {
   const next = Object.assign({}, prev);
   next.id = id;
   next.baseURL = url;
+  // 备用接入点：每行一个；与首选重复的丢掉（引擎侧也会去重，这里先清掉免得配置里
+  // 出现两条一模一样的地址让用户以为配错了）。
+  const extraUrlsRaw = String($('#edUrls') ? $('#edUrls').value : '')
+    .split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+    .filter((s, i, arr) => s !== url && arr.indexOf(s) === i);
+  for (const u of extraUrlsRaw) {
+    try {
+      const parsed = new URL(u);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return fail('备用接入点必须是 http(s) 绝对地址：' + u);
+      }
+    } catch (_) {
+      return fail('备用接入点不是合法的绝对地址（要以 https:// 或 http:// 开头）：' + u);
+    }
+  }
+  if (extraUrlsRaw.length) next.baseURLs = extraUrlsRaw; else delete next.baseURLs;
   next.priority = Number($('#edPriority').value) || 1;
   next.enabled = $('#edEnabled').checked;
 

@@ -328,6 +328,19 @@ pub fn compute_no_proxy(cfg: &Value) -> String {
                     }
                 }
             }
+            // 备用接入点同样要进 NO_PROXY —— 否则「该家直连」的主地址走直连、
+            // 切到备用后却被塞进代理，换址就白换了。
+            if let Some(extra) = p.get("baseURLs").and_then(|b| b.as_array()) {
+                for e in extra {
+                    if let Some(base) = e.as_str() {
+                        if let Ok(u) = url::Url::parse(base) {
+                            if let Some(h) = u.host_str() {
+                                list.push(h.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     // forceProxy 里点名的从清单里删掉（回环除外）

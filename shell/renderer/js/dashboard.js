@@ -25,6 +25,18 @@ LG.renders.dashboard = function renderDashboard() {
     : `共 ${all.length} 家，其中 ${all.length - on.length} 家已停用`;
 
   /* --- 账户池 --- */
+  // 备用接入点（baseURLs）的当前状态：配了多地址的家才显示。
+  // 只说"有几个地址能通用 + 是不是已经切走了"，具体地址细节留给日志页。
+  const bases = (LG.health && Array.isArray(LG.health.baseURLs)) ? LG.health.baseURLs : [];
+  const baseSuffix = () => {
+    if (!bases.length) return '';
+    const moved = bases.filter((b) => b && b.active && b.active !== (b.details && b.details[0] && b.details[0].url)).length;
+    const cooling = bases.reduce((n, b) => n + ((b.details || []).filter((d) => d.coolingSec > 0).length), 0);
+    return ' <span class="tag sm" title="同一家有多个接入点，首选不可用时自动切换">'
+      + `${bases.length} 家有备用地址</span>`
+      + (moved ? ` <span class="tag warn">${moved} 家已切到备用</span>` : '')
+      + (cooling ? ` <span class="tag warn">${cooling} 个地址冷却中</span>` : '');
+  };
   const accts = (LG.health && Array.isArray(LG.health.accounts)) ? LG.health.accounts : null;
   if (!running) {
     $('#dashAccounts').textContent = '—';
@@ -57,9 +69,10 @@ LG.renders.dashboard = function renderDashboard() {
         : esc(proxyText);
       $('#dashProxy').innerHTML = head
         + (rt.length ? ` <span class="tag warn">${rt.length} 个域名已自动切直连</span>`
-          + `<span class="hint">（${esc(rt.join(', '))}）</span>` : '');
+          + `<span class="hint">（${esc(rt.join(', '))}）</span>` : '')
+        + baseSuffix();
     } else {
-      $('#dashProxy').textContent = proxyText;
+      $('#dashProxy').innerHTML = esc(proxyText) + baseSuffix();
     }
   }
 
@@ -352,7 +365,7 @@ async function doResetCooldowns() {
   if (n('providers')) parts.push(`供应商熔断 ${n('providers')}`);
   if (n('models')) parts.push(`模型熔断 ${n('models')}`);
   if (n('notOffered')) parts.push(`"不提供该模型"记忆 ${n('notOffered')}`);
-  if (n('egress')) parts.push(`出口冷却 ${n('egress')}`);
+  if (n('egress')) parts.push(`接入点冷却 ${n('egress')}`);
   if (parts.length === 0) toast('没有任何冷却中的条目 —— 所有供应商本来就是可用的', 'ok', 4000);
   else toast('已恢复：' + parts.join('、'), 'ok', 6000);
   await refreshHealth();

@@ -32,9 +32,10 @@
 | 用量记账（与 GUI「使用记录」同格式同路径） | ✅ |
 | 逐 host 代理失败切直连（规则 1） | ✅ |
 | 三项防护（环守卫 / 工具死循环拦截 / 上下文窗口过滤） | ✅ 端到端验证，界面计数同步 |
-| 引擎单元测试 | ✅ **88 passed / 0 failed** |
+| **同一供应商多接入点自动切换（`baseURLs`，新增功能）** | ✅ 引擎 + 校验 + 界面，mock 四条路径实测 |
+| 引擎单元测试 | ✅ **96 passed / 0 failed** |
 | **Tauri 2 外壳：24 个 IPC 动作全部移植** | ✅ |
-| 外壳单元测试 | ✅ **70 passed / 0 failed** |
+| 外壳单元测试 | ✅ **72 passed / 0 failed** |
 | 8 页逐页截图回归（0 JS 异常） | ✅ |
 | 一键写入（dsh / claude-code / codex / opencode / envscript） | ✅ 五目标全部实跑，预览给整份文件 |
 | 连通性测试 / 目录抓取 / 模型列表 / 测速 | ✅ 用本地 mock 验证 |
@@ -44,6 +45,35 @@
 | 进程身份校验（不误杀 Electron 版引擎） | ✅ |
 
 ## 本次（2026-12-07）：外壳从 Electron 换成 Tauri 2
+
+### -1. 新增：同一供应商多接入点自动切换（`baseURLs`）
+
+原版没有这个功能 —— 原版说的「出口轮换」是**代理节点池**（`proxy.outlets`，换的是出口 IP），
+用户明确不要那套。这次做的是**同一家的多个 API 地址**的故障转移，配置写法：
+
+```json
+{ "id": "multi", "baseURL": "https://a.example.com/v1",
+  "baseURLs": ["https://b.example.com/v1", "https://c.example.com/v1"] }
+```
+
+`baseURL` 仍是主地址（保持字符串，不接受数组 —— 两种写法并存会让"哪个是主"含糊）。
+
+行为：
+- 首选可用就用首选（单地址时零额外开销，不碰任何状态机）。
+- 首选连续失败 2 次或遇到 429 → 冷却 120s / 60s，自动换下一个可用地址。
+- **同一请求内最多试 3 个地址**（再多等于把一次请求拖成全网扫描）；4xx（401/403/404/400）
+  不换 —— 上游明确拒绝，换镜像照样被拒。
+- 429 时**不再直接冷静 Key**：先换地址重试，因为首选限流不代表 Key 坏了，
+  先冷静 Key 会让后面那条好地址因"没有可用账户"被跳过。
+- 供应商级熔断只在**最后一个**接入点也失败时才记一次 —— 否则一次请求挨个失败
+  3 个地址会记 3 条，熔断阈值凭空快 3 倍触发。
+- 全部地址都在冷却 → 仍尝试失败最少的那个（不当场判死）。
+- `/health.baseURLs` 只列配了 ≥2 地址的家：`{provider, count, usable, active, details[]}`，
+  `active` 报的是"下次请求真的会用"的那个；`/reset-cooldowns` 的 `cleared.egress`
+  现在是真实清掉的地址冷却条数，界面提示也从「出口冷却」改成「接入点冷却」。
+
+验证（本地 mock，端口 3430–3435）：首选死/备用活 → 200 且日志有换址记录；
+429 → 200；全坏 → 502 且模型熔断只记 1 次；`/reset-cooldowns` 后回到首选。
 
 ### 0. 三项防护从「已关闭」变成真的在工作
 
@@ -135,7 +165,7 @@ patch 里 `other-plugin` 与 `- id: llm-pi-ai` 并存；恢复后三份文件逐
 
 ## 验证记录（2026-12-07）
 
-- `cargo test`（引擎）→ **76 passed**；`cargo test`（shell）→ **70 passed**。
+- `cargo test`（引擎）→ **96 passed**；`cargo test`（shell）→ **72 passed**。
 - 安装包静默安装到 `D:\IDE\lgw-install-test2` → 三个 exe 签名状态全部 `Valid`。
 - 装好的程序用**真实 28 家供应商配置**启动（端口改 3092 避开 Electron 版）：
   `/health` → `engine=rust version=1.1.2-rust providers=15 accounts=22`。
@@ -145,6 +175,13 @@ patch 里 `other-plugin` 与 `- id: llm-pi-ai` 并存；恢复后三份文件逐
 - `gwFetchCatalog` → `_src` 逐字段标「上游」/「已知表」；无参数模型给 `note` 而不是编数字。
 - 一键写入（`LLM_GATEWAY_WRITE_HOME` 沙箱）→ codex 保留原注释与 `[other]` 表、顶层键写在表头前；
   claude 7 个键字母序 + `keepMe` 保留；恢复能找回 `.bak-llmgateway`。
+- 多接入点（`baseURLs`）：交付目录里的**免安装版**实测（端口 3441，`engine\llm-gateway-rust.exe`）——
+  首选 3431 连不上 → 引擎日志 `multi：接入点 http://127.0.0.1:3431 连不上，换下一个地址重试`，
+  请求 `HTTP 200` 且正文来自备用 3430；`/health.baseURLs[0]` 报 `count=2 usable=2 active=3431
+  details=[3431 failures=1, 3430 failures=0]`。429 路径、全坏路径、`/reset-cooldowns` 清地址冷却
+  均用 `target\release` 二进制验证过。
+- 界面：供应商卡片显示 `＋1 个备用地址`，概览「代理」行尾显示 `1 家有备用地址`；
+  配置校验三个分支（重复首选 / 非数组 / 非 http(s)）在 WebView2 里逐条点过。
 
 
 ## 本轮（2026-12-06 第四轮）：Anthropic 流式丢正文 + 出口状态谎报
