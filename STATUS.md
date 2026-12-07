@@ -1,37 +1,90 @@
 # llm-gateway-rust 交接状态
 
-> 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构引擎（方案 B：GUI 保持 Electron），产出可运行的 **1.1.1-rust**。
+> 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
+> 产出可运行的 **1.1.2-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-06 09:30
+> 最后更新：2026-12-07 10:30
 
 ## 目录
 
 | 路径 | 说明 |
 | --- | --- |
-| `D:\IDE\llm-gateway-rust\` | 工程根（独立 git 仓库，基线 commit `dc5544e`） |
-| `src\`、`Cargo.toml` | Rust 引擎 |
-| `desktop\` | Electron 外壳**副本**（从原仓库复制而来，之后只在这里改） |
-| `desktop\dist\` | 打包产物（已 gitignore） |
+| `D:\IDE\llm-gateway-rust\` | 工程根（独立 git 仓库） |
+| `src\`、`Cargo.toml` | Rust 引擎（2.17 MB，v1.1.2-rust） |
+| `shell\` | **Tauri 2 桌面外壳**（当前使用） |
+| `desktop\` | 旧 Electron 外壳副本（保留作参考，不再打包） |
 | `runtest\` | mock 上游与测试配置（含真实 key 的配置已 gitignore） |
+| `D:\LLM-Gateway-Rust-1.1.2\` | **交付目录**（签名后的三个 exe + README） |
 
 ## 当前进度
 
 | 阶段 | 状态 |
 | --- | --- |
 | Rust 引擎（config/models/router/headers/translate/sse/state/usage/log/quirks/accounts） | ✅ |
-| freebuff 完整适配 | ✅ |
+| freebuff / workbuddy 凭据适配 | ✅ |
 | HTTP 服务（/health、/v1/models、/v1/messages、/v1/chat/completions、/reset-cooldowns） | ✅ |
 | SSE 双向翻译 + 非流式聚合 | ✅ |
 | 用量记账（与 GUI「使用记录」同格式同路径） | ✅ |
-| 单元测试 | ✅ **76 passed / 0 failed** |
-| 与 mock 上游端到端（流式 + 非流式，OpenAI / Anthropic 两条路径） | ✅ |
-| Electron 外壳接入 Rust 引擎（含 Node 回落） | ✅ |
-| 版本号与品牌区分（1.1.1-rust / Rust 橙 logo） | ✅ |
-| 关闭窗口 → 隐藏到托盘 | ✅（默认开启，见下） |
-| NSIS 安装包 + 便携版 + zip | ✅ 已产出并实测 |
-| 安装/便携/解压版实测 | ✅ 见「验证记录」 |
-| 内存与 Node 版对比 | ✅ 引擎 WS 94.2 → 7.2 MB |
-| 本地代码签名（解除 SmartScreen） | ✅ 自签证书 + `sign-local.ps1` |
+| 逐 host 代理失败切直连（规则 1） | ✅ |
+| 引擎单元测试 | ✅ **76 passed / 0 failed** |
+| **Tauri 2 外壳：24 个 IPC 动作全部移植** | ✅ |
+| 外壳单元测试 | ✅ **64 passed / 0 failed** |
+| 8 页逐页截图回归（0 JS 异常） | ✅ |
+| 一键写入（claude-code / codex / opencode / envscript） | ✅ 预览+写入+恢复均实跑 |
+| 连通性测试 / 目录抓取 / 模型列表 / 测速 | ✅ 用本地 mock 验证 |
+| 版本号与品牌区分（1.1.2-rust / Rust 橙 logo） | ✅ |
+| 关闭窗口 → 隐藏到托盘 | ✅（默认开启） |
+| NSIS 安装包（2.2 MB）+ 本地签名 | ✅ 已产出并实测 |
+| 进程身份校验（不误杀 Electron 版引擎） | ✅ |
+
+## 本次（2026-12-07）：外壳从 Electron 换成 Tauri 2
+
+### 1. 24 个 IPC 动作全部移植
+
+`shell\src\` 新增/重写：`main.rs`（组装）、`ipc.rs`（22 个 `#[tauri::command]` + 2 个事件订阅）、
+`gateway.rs`（引擎生命周期）、`validate.rs`（配置校验）、`usage.rs`（使用记录聚合）、
+`probe.rs`（连通性测试/目录/测速）、`model_meta.rs`（模型元数据）、`writers/`（一键写入）、
+`settings.rs`、`logger.rs`、`datadir.rs`、`paths.rs`。
+
+渲染层只改三处：新增 `renderer\js\tauri-bridge.js`（`window.lgw` 垫片）、`index.html` 里 CSP 放开
+`connect-src 'self' ipc: http://ipc.localhost`、脚本列表最前面插入垫片。
+
+### 2. 修复：断线的真正原因 —— 外壳杀掉了 Electron 版的引擎
+
+`shell\src\gateway.rs` 的旧 `reclaim_port` 判据是「端口占用者的映像名是 `llm-gateway-rust` /
+`model-gateway` / `node.exe` 就 taskkill」。两版配置的 `port` 都是 3091，于是 Tauri 版启动时
+把 Electron 版正在服务的 node 引擎当"上一代残留"杀掉 —— 用户侧表现为无征兆断线
+（`connect-refused 127.0.0.1:3091`）。
+
+改为：只有占用者 PID 等于自己写入的 `<data>/engine.pid`、**且**命令行含本实例的 `--config` 路径，
+才允许回收；否则记日志（会指出"这是 Electron 版"）并拒绝启动。
+
+验证：两版同时运行时 Electron 的 5 个进程全部存活，Tauri 版在另一个端口独立工作。
+
+### 3. 代理：端口通但链路坏时不再全量判死
+
+`probe.rs` 的连通性测试与 `server.rs` 的请求路径都遵守「代理没开 → 直连照常发请求」，
+不把"没配代理"当失败。用 `blackhole-proxy.cjs`（只 accept 不转发）验证：配置里指向它的
+供应商仍返回 200。
+
+### 4. 版本号
+
+引擎 `Cargo.toml` 与外壳 `tauri.conf.json` 都改为 `1.1.2-rust`；`/health` 实测返回
+`{"engine":"rust","version":"1.1.2-rust",...}`。
+
+## 验证记录（2026-12-07）
+
+- `cargo test`（引擎）→ **76 passed**；`cargo test`（shell）→ **64 passed**。
+- 安装包静默安装到 `D:\IDE\lgw-install-test2` → 三个 exe 签名状态全部 `Valid`。
+- 装好的程序用**真实 28 家供应商配置**启动（端口改 3092 避开 Electron 版）：
+  `/health` → `engine=rust version=1.1.2-rust providers=15 accounts=22`。
+- `smoke.mjs` → 8 页 `active:true` / `brandVer:"v1.1.2-rust"` / `bridge:"tauri"` / `errorCount:0`。
+- `gwTestProviders`（mock）→ mock 家 `ok:true`、`可达，目录 4 个模型（HTTP 200）`；
+  限流家 `ok:null` + `被限流（TPM/RPM）`（**不是**判死）。
+- `gwFetchCatalog` → `_src` 逐字段标「上游」/「已知表」；无参数模型给 `note` 而不是编数字。
+- 一键写入（`LLM_GATEWAY_WRITE_HOME` 沙箱）→ codex 保留原注释与 `[other]` 表、顶层键写在表头前；
+  claude 7 个键字母序 + `keepMe` 保留；恢复能找回 `.bak-llmgateway`。
+
 
 ## 本轮（2026-12-06 第四轮）：Anthropic 流式丢正文 + 出口状态谎报
 

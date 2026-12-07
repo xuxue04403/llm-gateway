@@ -24,6 +24,7 @@
     "shortDescription": "LLM Gateway（Rust 引擎 + Tauri 外壳）",
     "longDescription": "把多家大模型供应商聚合成一个本地 OpenAI / Anthropic 兼容端点。本版引擎与桌面外壳均由 Rust 实现，安装包体积与内存占用远小于 Electron 版。",
     "windows": {
+      "signCommand": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/sign-one.ps1 -File %1",
       "nsis": {
         "installMode": "currentUser",
         "languages": ["SimpChinese", "English"]

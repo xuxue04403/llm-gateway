@@ -1,0 +1,32 @@
+probe-mock listening on http://127.0.0.1:3411
+GET /v1/models auth= ua=Mozilla/5.0 (Windows NT 
+GET /v1/models auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=
+GET /v1/models auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=
+GET /v1/models auth=Bearer sk-mockte ua=
+GET /v1/models auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=
+GET /v1/models auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=
+GET /v1/models auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=
+GET /v1/models auth=Bearer sk-mockte ua=
+GET /v1/models auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=Mozilla/5.0 (Windows NT 
+POST /v1/chat/completions auth=Bearer sk-mockte ua=Mozilla/5.0 (Windows NT 
+POST /v1/chat/completions auth=Bearer sk-mockte ua=Mozilla/5.0 (Windows NT 
+POST /v1/chat/completions auth=Bearer sk-mockte ua=Mozilla/5.0 (Windows NT 
+POST /v1/chat/completions auth=Bearer sk-mockte ua=Mozilla/5.0 (Windows NT 
+GET /v1/models auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=
+GET /v1/models auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=
+GET /v1/models auth=Bearer sk-mockte ua=
+GET /v1/models auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=
+POST /v1/chat/completions auth=Bearer sk-mockte ua=Mozilla/5.0 (Windows NT 
