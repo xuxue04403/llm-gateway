@@ -33,3 +33,8 @@ runtest/audit/
 runtest/wbud*/
 runtest/wbtest.config.jsonprobe-mock.*.log
 probe-mock*.log
+
+# 交付物（二进制，可重建；用 scripts/build-release.ps1 生成）
+/deliver/*.exe
+/deliver/**/*.exe
+/deliver/**/*.zip
