@@ -132,6 +132,18 @@
 `运行中 · 端口 3092（3091 被占用）` → 8 页 smoke `errorCount:0` →
 截图 `dashboard.png` 像素统计深色占 94.4%（界面正常）。
 
+安装/卸载实测（**必须在工程树之外**）：
+
+- 安装到 `D:\IDE\llm-gateway-rust\target\install-check` → 静默安装 exit=0，目录里只有
+  `llm-gateway-shell.exe`（6,961,960 B）+ `uninstall.exe`（98,376 B）；启动后
+  `engine\` 自动释放出引擎、`.engine.json`、示例配置；`/health` →
+  `ok=true engine=rust version=1.1.2-rust providers=15`。
+- 卸装器在 `target\` 下运行会弹 `NSIS Error: Error writing temporary file. Make sure your
+  temp folder is valid.`（`%TEMP%` 正常、磁盘有 289 GB 空闲）—— 但**同一份安装包装到
+  `D:\lgw-uninst-test` 后卸载完全正常**（目录与注册表项都清干净）。这是本机
+  `D:\IDE\llm-gateway-rust` 这棵树的老问题（见「环境坑」），不是产物缺陷。
+  验证安装/卸载一律用 `D:\` 下的独立目录。
+
 ## 本次（2026-12-07）：外壳从 Electron 换成 Tauri 2
 
 ### -1. 新增：同一供应商多接入点自动切换（`baseURLs`）
