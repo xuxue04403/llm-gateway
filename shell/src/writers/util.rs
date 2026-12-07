@@ -348,6 +348,11 @@ pub fn mask_value(v: &str) -> String {
     format!("{head}…<masked:{n}>")
 }
 
+/// 预览用：把一整段文本里的密钥打码（**只用于显示，绝不用于落盘**）。
+pub fn redact_text(text: &str) -> String {
+    crate::logger::mask_secrets_full(text)
+}
+
 /* ---------------- EOL / JSON 序列化 ---------------- */
 
 /// 还原原文的行尾风格。判据用"哪种行尾更多"而不是"有没有 CR"：混排文件按主要风格走。

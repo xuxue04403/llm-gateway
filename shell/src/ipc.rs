@@ -966,9 +966,11 @@ fn write_ctx(s: &Shared, options: &Value) -> writers::Ctx {
     // `LLM_GATEWAY_WRITE_HOME` 是给测试用的：没有它，验证"写入/恢复"就只能
     // 拿真实用户的 ~/.claude 去冒险。设了就写到那个目录，且与生产代码走
     // 完全相同的分支（不是 mock 出来的假路径）。
-    let home = std::env::var("LLM_GATEWAY_WRITE_HOME")
+    let explicit_home = std::env::var("LLM_GATEWAY_WRITE_HOME")
         .ok()
-        .filter(|v| !v.trim().is_empty())
+        .filter(|v| !v.trim().is_empty());
+    let home_explicit = explicit_home.is_some();
+    let home = explicit_home
         .or_else(|| std::env::var("USERPROFILE").ok())
         .map(PathBuf::from)
         .unwrap_or_else(|| s.data_dir.clone());
@@ -991,6 +993,7 @@ fn write_ctx(s: &Shared, options: &Value) -> writers::Ctx {
         wire_api: opt_str("wireApi").unwrap_or_else(|| "responses".into()),
         auth_mode: opt_str("authMode").unwrap_or_else(|| "authJson".into()),
         small_model: opt_str("smallModel"),
+        home_explicit,
     }
 }
 

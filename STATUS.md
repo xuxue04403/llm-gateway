@@ -3,7 +3,7 @@
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
 > 产出可运行的 **1.1.2-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-07 10:30
+> 最后更新：2026-12-07 10:55
 
 ## 目录
 
@@ -28,9 +28,9 @@
 | 逐 host 代理失败切直连（规则 1） | ✅ |
 | 引擎单元测试 | ✅ **76 passed / 0 failed** |
 | **Tauri 2 外壳：24 个 IPC 动作全部移植** | ✅ |
-| 外壳单元测试 | ✅ **64 passed / 0 failed** |
+| 外壳单元测试 | ✅ **70 passed / 0 failed** |
 | 8 页逐页截图回归（0 JS 异常） | ✅ |
-| 一键写入（claude-code / codex / opencode / envscript） | ✅ 预览+写入+恢复均实跑 |
+| 一键写入（dsh / claude-code / codex / opencode / envscript） | ✅ 五目标全部实跑，预览给整份文件 |
 | 连通性测试 / 目录抓取 / 模型列表 / 测速 | ✅ 用本地 mock 验证 |
 | 版本号与品牌区分（1.1.2-rust / Rust 橙 logo） | ✅ |
 | 关闭窗口 → 隐藏到托盘 | ✅（默认开启） |
@@ -72,9 +72,45 @@
 引擎 `Cargo.toml` 与外壳 `tauri.conf.json` 都改为 `1.1.2-rust`；`/health` 实测返回
 `{"engine":"rust","version":"1.1.2-rust",...}`。
 
+### 5. dsh 一端也进了一键写入（最后补齐的那一端）
+
+原状：`writers\targets.rs` 的 `dsh` 分支只会返回「需要引擎的 `--write-dsh`，Rust 引擎未实现」。
+Electron 版是靠 spawn 引擎子命令 `--write-dsh` 干这件事的，Rust 引擎没这条子命令。
+
+改为**在写作者层直接用 Rust 实现**（`upsert_gateway_in_settings` / `upsert_gateway_in_patch` /
+`upsert_key_in_yaml`），逐条对齐 `desktop\src\gateway\model-gateway.mjs:17286 upsertGatewayInSettings`
+与 `:17438 upsertGatewayInPatch`：
+
+- 写三份文件：`~\.dsh\settings.yaml`（`llm-pi-ai.providers.gateway` 段，逐层按缩进定位）、
+  `~\.dsh\profiles\<profile>\cordis.patch.yml`（YAML **数组**项，`- id: llm-pi-ai` → `config:` →
+  `providers:`(4) → `gateway:`(6)）、`~\.dsh\.credentials.yaml`（**只**改 `refs.DSH_GATEWAY_API_KEY`）。
+- 协议：`clientProfile === 'claude'` → `anthropic-messages` + baseURL **不带 `/v1`**（SDK 自拼
+  `/v1/messages`）；否则 `openai-completions` + 带 `/v1`。
+- patch 里没有 `llm-pi-ai` 项时必须追加**完整数组项**——只写 providers 块会让整份文件从
+  数组变 mapping，dsh 直接加载不了。
+- 幂等：内容不变就不写盘；重复写不会写出第二个 `gateway:`。
+- patch 写失败视为整体失败（settings/credentials 已写，但 dsh 0.1.7+ 看不到网关）。
+
+同时修好预览：原来只把「那一个块」当 after 给界面，看不到它落在哪一层、也看不出别的供应商
+还在不在。现在 `dsh_preview` 用**同一份 upsert 实现**算出写完后的**整份文件**，并对 `before`/
+`after` 都过 `util::redact_text`（`logger::mask_secrets_full`）——预览里只有打码后的 Key。
+
+新增 `Ctx.home_explicit`：显式给了 home（测试钩子 `LLM_GATEWAY_WRITE_HOME`）时，dsh 目标必须
+**忽略** `DSH_HOME` / `DSH_SETTINGS` / `DSH_CREDENTIALS` / `DSH_PROFILE_DIR`。Electron 版没有这条
+规矩，单测曾把夹具模型写进用户真实的 dsh profile。
+
+验证（`LLM_GATEWAY_WRITE_HOME=D:\IDE\lgw-home-dsh`，预置 `theme: dark` / `kingrouter` / `other` /
+`DEEPSEEK_KEY`）：预览 before=87 字符、after=8413 字符且 `kingrouter` 原样保留；写入 3 文件 3 备份，
+settings.yaml 里 `gateway:` 正确落在 `llm-pi-ai.providers` 下、credentials 里 `DEEPSEEK_KEY` 未动、
+patch 里 `other-plugin` 与 `- id: llm-pi-ai` 并存；恢复后三份文件逐字节回到原文。
+
+> 注意：`cargo test` 只编译测试目标，**不会重新链接 `target\debug\llm-gateway-shell.exe`**。
+> 改动 `shell\src` 后要验证行为必须先 `cargo build`，否则跑的是旧二进制（本轮踩了一次：
+> 预览还是旧形态，排查了半天才发现 exe 时间戳没动）。
+
 ## 验证记录（2026-12-07）
 
-- `cargo test`（引擎）→ **76 passed**；`cargo test`（shell）→ **64 passed**。
+- `cargo test`（引擎）→ **76 passed**；`cargo test`（shell）→ **70 passed**。
 - 安装包静默安装到 `D:\IDE\lgw-install-test2` → 三个 exe 签名状态全部 `Valid`。
 - 装好的程序用**真实 28 家供应商配置**启动（端口改 3092 避开 Electron 版）：
   `/health` → `engine=rust version=1.1.2-rust providers=15 accounts=22`。

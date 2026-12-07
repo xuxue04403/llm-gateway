@@ -8,4 +8,4 @@ pub mod models;
 pub mod targets;
 pub mod util;
 
-pub use targets::{apply, detect, preview, restore, ApplyResult, Ctx, Preview, RestoreOut, TARGETS};
+pub use targets::{apply, detect, dsh_paths, dsh_preview, preview, restore, ApplyResult, Ctx, Preview, RestoreOut};
