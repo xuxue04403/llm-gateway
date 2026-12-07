@@ -30,10 +30,14 @@
 
 - 引擎 88 个单元测试、外壳 70 个单元测试全绿。
 - 装好的安装包用真实 28 家供应商配置启动：`/health` → `engine=rust version=1.1.2-rust providers=15 accounts=22`。
+- **三种协议对真实上游全部 200**：`/v1/chat/completions`（2.2s）、`/v1/messages` 非流式（2.2s，`stop_reason=end_turn`）、
+  `/v1/messages` 流式（12 帧含 `message_stop`）、`/v1/responses`（10.2s，`status=completed`）。
 - 8 个页面（概览/供应商/模型/客户端接入/设置/使用记录/日志/帮助）逐页截图，0 个 JS 异常。
 - 一键写入：**dsh / claude-code / codex / opencode / envscript 五个目标**的预览、写入、恢复都实跑过
   （含「用户指定的模型已不存在」的拦截路径）。预览显示的是**写完后的整份文件**（Key 已打码），
   能看清 gateway 段落在哪一层、其它供应商有没有被动到。
+  恢复经验证**逐字节等于原文**，用户已有的其它配置（如 `kingrouter` 供应商、`KEEP_ME` 环境变量、
+  TOML 注释与 `[other]` 表）全部原样保留。
 - 连通性测试 / 目录抓取 / 模型列表 / 测速：用本地 mock 上游验证（不打真实供应商）。
 - 三项防护（概览页「防护计数」）全部真实生效，用本地 mock 逐项触发过：
   - **循环守卫**：上游连吐 300 段相同的「正在思考。」→ 第 259 帧处切断并补 `loop_guard` 错误帧；
