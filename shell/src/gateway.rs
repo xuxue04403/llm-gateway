@@ -583,9 +583,63 @@ impl Gateway {
             .unwrap_or(3091)
     }
 
+    /// **实际在用的**端口：运行时是引擎真正绑定的那个，没运行就是配置里写的。
+    ///
+    /// 为什么需要：配置端口被别的程序（最常见的是常驻的 Electron 版）占着时，
+    /// 启动会让路到 3092/3093…，此时界面、客户端接入脚本、/health 探测都必须
+    /// 跟着让路后的端口走 —— 否则用户照着界面把客户端指到 3091，连上的是
+    /// **另一个版本的网关**，症状是"客户端能用但配置怎么改都不生效"。
+    pub fn active_port(&self) -> u16 {
+        self.inner
+            .state
+            .lock()
+            .ok()
+            .filter(|st| st.running && st.port != 0)
+            .map(|st| st.port)
+            .unwrap_or_else(|| self.config_port())
+    }
+
+    /// 让路记录：本次运行实际端口 != 配置端口时返回 (配置端口, 实际端口)。
+    ///
+    /// 只在内存里，重启归零 —— 它是"这一次为什么不是 3091"的解释，不是持久状态。
+    fn port_fallback(&self) -> Option<(u16, u16)> {
+        let active = self.active_port();
+        let cfg = self.config_port();
+        (active != cfg).then_some((cfg, active))
+    }
+
+    /// 在一个空闲端口上试听：避开固定端口列表 + 配置端口 + 正在用的端口。
+    ///
+    /// 用 127.0.0.1 探测而不是 `TcpListener::bind` 后立刻 drop：后者存在
+    /// TIME_WAIT 与"探测完到真绑定之间被抢"的窗口，而引擎自己 bind 失败会退出，
+    /// 白让用户等一轮健康探测超时（16s）。这里只做**排除**，真正绑定仍交给引擎。
+    fn find_free_port(&self, configured: u16) -> Option<u16> {
+        const CANDIDATES: [u16; 12] = [3092, 3093, 3094, 3095, 3191, 3192, 4091, 5091, 8091, 9091, 13091, 23091];
+        for p in CANDIDATES {
+            if p != configured && !self.port_busy(p) {
+                return Some(p);
+            }
+        }
+        // 固定候选全占：让系统挑一个（配置端口之后扫 200 个）
+        let start = configured.saturating_add(1).max(1024);
+        for p in start..=start.saturating_add(200).min(u16::MAX) {
+            if p != configured && !self.port_busy(p) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
     /// 示例配置三级回退：<data>/gateway/gateway.config.example.json →
     /// <app_root>/desktop/src/gateway/… → <app_root>/shell/engine/…
     pub fn example_text(&self) -> String {
+        // release 构建把示例配置嵌进了 exe：这才是"单文件分发"该有的行为，
+        // 否则用户删掉安装目录里的 engine\ 就会失去示例。
+        if let Some(t) = crate::engine_pack::embedded_example() {
+            if !t.trim().is_empty() {
+                return t.to_string();
+            }
+        }
         let mut cands: Vec<PathBuf> = vec![self.inner.runtime_dir.join("gateway.config.example.json")];
         let root = crate::paths::app_root();
         cands.push(root.join("desktop").join("src").join("gateway").join("gateway.config.example.json"));
@@ -805,12 +859,21 @@ impl Gateway {
             };
             (st.running, st.ready, st.port)
         };
-        // 未运行时用磁盘配置的端口（界面的端口输入框依赖它）
-        let port = if running { port_inner } else { self.config_port() };
+        // 未运行时用磁盘配置的端口（界面的端口输入框依赖它）；运行中用**实际**端口，
+        // 否则端口被占让路之后，界面上的 Base URL / 客户端接入脚本会指向别人。
+        let port = if running && port_inner != 0 { port_inner } else { self.config_port() };
+        let configured = self.config_port();
         json!({
             "running": running,
             "ready": running && ready,
             "port": port,
+            // 配置端口与实际端口不同时非空：界面据此提示「本次让路到 3092」
+            "configuredPort": configured,
+            "portFallback": (running && port != configured).then(|| json!({
+                "from": configured,
+                "to": port,
+                "reason": "配置端口被其他程序占用",
+            })),
             "configPath": self.inner.config_path.to_string_lossy(),
             "baseUrl": format!("http://127.0.0.1:{port}/v1"),
             "dataDir": self.inner.data_dir.to_string_lossy(),
@@ -1061,7 +1124,7 @@ impl Gateway {
                     ""
                 };
                 self.say(&format!(
-                    "端口 {port} 已被其他程序占用（PID {pid} / {name}）{other}——不会动它，稍后会报错"
+                    "端口 {port} 已被其他程序占用（PID {pid} / {name}）{other}——不会动它，改为换端口启动"
                 ));
             }
         }
@@ -1159,13 +1222,41 @@ impl Gateway {
     }
 
     fn do_start(&self) -> Value {
-        let port = self.config_port();
+        let configured = self.config_port();
         let (kind, exe, args, extra_env) = match self.engine_entry() {
             Some(v) => v,
             None => {
                 let msg = "找不到引擎：既没有 llm-gateway-rust.exe，也没有 model-gateway.mjs".to_string();
                 self.say(&msg);
                 return json!({"ok": false, "error": msg});
+            }
+        };
+        let port = if self.reclaim_port(configured) {
+            configured
+        } else {
+            // 端口被别的程序占着（最常见：常驻的 Electron 版共用 3091 配置）。
+            // 早先的做法是直接报错不启动 —— 用户看到的是"网关起不来"，
+            // 而真正的原因是另一个版本在跑。现在让路：换一个空闲端口照常启动，
+            // 并在日志 / 界面 / 状态里把「实际端口」讲清楚。
+            match self.find_free_port(configured) {
+                Some(p) => {
+                    self.say(&format!(
+                        "端口 {configured} 被占用，本次改用 {p} 启动（配置未改动；客户端请临时指向 {p}）"
+                    ));
+                    p
+                }
+                None => {
+                    let msg = format!(
+                        "端口 {configured} 已被其他程序占用，且找不到可用的备用端口，无法启动网关。请改端口或结束该程序后重试。"
+                    );
+                    self.say(&msg);
+                    if let Ok(mut st) = self.inner.state.lock() {
+                        st.running = false;
+                        st.ready = false;
+                        st.failed = true;
+                    }
+                    return json!({"ok": false, "error": msg});
+                }
             }
         };
         if let Ok(mut st) = self.inner.state.lock() {
@@ -1175,20 +1266,6 @@ impl Gateway {
         self.say(&format!("网关：启动（端口 {port}，引擎 {}）…", if kind == "rust" { "Rust" } else { "Node" }));
 
         self.kill_stale();
-        // 端口不是空的就别启动：起来也是绑定失败立刻退出，还容易被健康探测
-        // 打到旧进程上造成"已就绪"的假象。
-        if !self.reclaim_port(port) {
-            let msg = format!(
-                "端口 {port} 已被其他程序占用，无法启动网关。请改端口或结束该程序后重试。"
-            );
-            self.say(&msg);
-            if let Ok(mut st) = self.inner.state.lock() {
-                st.running = false;
-                st.ready = false;
-                st.failed = true;
-            }
-            return json!({"ok": false, "error": msg});
-        }
 
         let proxy = self.resolve_proxy();
 
@@ -1490,7 +1567,9 @@ impl Gateway {
 
     pub fn restart(&self) -> Value {
         self.stop();
-        let port = self.config_port();
+        // 等的是**刚才那个**实际端口，不是配置端口：让路跑在 3092 时，
+        // 等 3091 等到的是别人的端口，白等 4s 还可能立刻又被判占用。
+        let port = self.active_port();
         self.wait_port_free(port, 4000);
         let r = self.start();
         if r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -1575,5 +1654,56 @@ mod tests {
     fn chunked_decoder() {
         assert_eq!(decode_chunked("5\r\nhello\r\n0\r\n\r\n"), "hello");
         assert_eq!(decode_chunked("3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n"), "abcdef");
+    }
+
+    #[test]
+    fn free_port_skips_taken_and_configured() {
+        // 端口探测依赖真实监听：这里只验证"摇出来的不是被排除的那个"和范围合理。
+        let gw = fake_gateway_for_port_tests();
+        for cfg in [3091u16, 3092, 4091, 65535 - 1] {
+            match gw.find_free_port(cfg) {
+                Some(p) => {
+                    assert_ne!(p, cfg, "让路后的端口不能等于配置端口");
+                    assert!(p >= 1024, "不应摇到特权端口：{p}");
+                }
+                None => { /* 全占满的极端环境：可以接受返回 None */ }
+            }
+        }
+    }
+
+    #[test]
+    fn active_port_falls_back_to_config_when_stopped() {
+        let gw = fake_gateway_for_port_tests();
+        // 未运行时 active_port 必须是配置端口（界面的端口输入框依赖它）
+        assert_eq!(gw.active_port(), gw.config_port());
+        assert_eq!(gw.port_fallback(), None);
+    }
+
+    #[test]
+    fn port_fallback_reports_only_while_running() {
+        let gw = fake_gateway_for_port_tests();
+        let want = gw.config_port().saturating_add(1).max(1024);
+        if let Ok(mut st) = gw.inner.state.lock() {
+            st.running = true;
+            st.port = want;
+        }
+        assert_eq!(gw.active_port(), want);
+        assert_eq!(gw.port_fallback(), Some((gw.config_port(), want)));
+        // 停下之后又回到配置端口，让路记录不该残留
+        if let Ok(mut st) = gw.inner.state.lock() {
+            st.running = false;
+        }
+        assert_eq!(gw.port_fallback(), None);
+    }
+
+    /// 构造一个只带配置文件的 Gateway（不启动、不联网），供端口相关测试使用。
+    fn fake_gateway_for_port_tests() -> Gateway {
+        let dir = std::env::temp_dir().join(format!("lgw-port-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(
+            dir.join("gateway.config.json"),
+            r#"{"port":3091,"providers":[]}"#,
+        );
+        Gateway::new(dir, Arc::new(|_: &str| {}))
     }
 }

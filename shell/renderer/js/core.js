@@ -287,13 +287,25 @@ function renderTopbar() {
   // `ready` = 端口真的在监听。只有 running 时界面说"运行中"会在"子进程活着但没 listen"
   // 的那段时间骗人（每个客户端请求都会失败）。三态：运行中 / 启动中 / 已停止。
   const ready = running && !!st.gateway.ready;
+  // 端口让路：配置端口被别的程序（最常见是常驻的 Electron 版）占着时，外壳会换端口
+  // 启动。此时界面必须显示**实际端口**，否则用户照着这里把客户端指向配置端口，
+  // 连上的是另一个版本的网关 —— 症状是"客户端能用，但改配置怎么都不生效"。
+  const hop = st.gateway.portFallback;
   const pill = $('#statusPill');
   pill.querySelector('.dot').className = 'dot ' + (ready ? 'on' : (running ? 'warn' : 'off'));
-  $('#statusText').textContent = ready ? ('运行中 · 端口 ' + st.gateway.port)
+  $('#statusText').textContent = ready
+    ? ('运行中 · 端口 ' + st.gateway.port + (hop ? '（' + hop.from + ' 被占用）' : ''))
     : (running ? '启动中…（端口尚未就绪）' : '已停止');
   $('#endpointText').textContent = running
     ? ('OpenAI ' + baseUrlOf(st.gateway.port, true) + '   ·   Anthropic ' + baseUrlOf(st.gateway.port, false))
     : (st.gateway.configPath || '');
+  if (hop) {
+    $('#endpointText').title = '配置端口 ' + hop.from + ' 被占用，本次实际使用 ' + hop.to + '；配置本身没有被改动。';
+    pill.title = hop.reason || ('配置端口 ' + hop.from + ' 被占用');
+  } else {
+    $('#endpointText').title = '';
+    pill.title = '';
+  }
   $('#btnStart').disabled = ready;   // 启动中仍允许再点（幂等），但已就绪就不必了
   $('#btnStop').disabled = !running;
   $('#btnRestart').disabled = !running;

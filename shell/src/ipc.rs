@@ -71,6 +71,8 @@ impl AppState {
                 "running": gw.get("running").cloned().unwrap_or(Value::Bool(false)),
                 "ready": gw.get("ready").cloned().unwrap_or(Value::Bool(false)),
                 "port": gw.get("port").cloned().unwrap_or(json!(3091)),
+                // 端口被占自动让路时非 null：界面据此提示「配置端口 X 被占用，本次用 Y」
+                "portFallback": gw.get("portFallback").cloned().unwrap_or(Value::Null),
                 "configPath": gw.get("configPath").cloned().unwrap_or(Value::Null),
                 "baseUrl": gw.get("baseUrl").cloned().unwrap_or(Value::Null),
                 "dataDir": gw.get("dataDir").cloned().unwrap_or(Value::Null),
@@ -388,16 +390,19 @@ pub fn gw_action(app: AppHandle, action: String) -> Value {
         Err(e) => return e,
     };
     let gw = &s.gw;
-    let port = gw.config_port();
     let out = match action.as_str() {
         "start" => {
             let r = gw.start();
             let running = gw.is_running();
             let ready = gw.ready();
+            // 端口在 start 之后取：配置端口被占时会自动让路，这里要报**让路后**的端口
+            let port = gw.active_port();
+            let cfg_port = gw.config_port();
+            let hop = (port != cfg_port).then(|| format!("（配置端口 {cfg_port} 被占用，已改用 {port}）"));
             if running && ready {
-                json!({ "ok": true })
+                json!({ "ok": true, "port": port, "notice": hop })
             } else if running {
-                json!({ "ok": true, "starting": true,
+                json!({ "ok": true, "starting": true, "port": port,
                     "error": format!("网关进程已启动，端口 {port} 尚未就绪 —— 通常是启动慢于预期（引擎一般 1-3 秒就绪）。若持续如此请查看「日志」页。") })
             } else {
                 json!({ "ok": false, "error": format!("网关未能启动（端口 {port}）——常见原因：端口被其他程序占用、配置有误、运行时缺失。详见「日志」页。"), "detail": r })
@@ -415,10 +420,13 @@ pub fn gw_action(app: AppHandle, action: String) -> Value {
             let _ = gw.restart();
             let running = gw.is_running();
             let ready = gw.ready();
+            let port = gw.active_port();
+            let cfg_port = gw.config_port();
+            let hop = (port != cfg_port).then(|| format!("（配置端口 {cfg_port} 被占用，已改用 {port}）"));
             if running && ready {
-                json!({ "ok": true })
+                json!({ "ok": true, "port": port, "notice": hop })
             } else if running {
-                json!({ "ok": true, "starting": true,
+                json!({ "ok": true, "starting": true, "port": port,
                     "error": format!("网关进程已重启，端口 {port} 尚未就绪（正在启动中）。") })
             } else {
                 json!({ "ok": false, "error": format!("网关重启后未处于运行状态（端口 {port}）。详见「日志」页。") })
@@ -434,7 +442,7 @@ pub fn gw_action(app: AppHandle, action: String) -> Value {
             if !gw.is_running() {
                 json!({ "ok": false, "error": "网关未运行（冷却状态在网关进程内存里，进程没了就是干净的，无需恢复）" })
             } else {
-                let r = gw.reset_cooldowns(gw.config_port(), 6000);
+                let r = gw.reset_cooldowns(gw.active_port(), 6000);
                 r
             }
         }
@@ -451,7 +459,7 @@ pub fn gw_save_config(app: AppHandle, text: String) -> Value {
         Err(e) => return e,
     };
     let was_running = s.gw.is_running();
-    let port = s.gw.config_port();
+    let port = s.gw.active_port();
     let mut r = s.gw.save_config(&text, false);
     if r.get("ok").and_then(Value::as_bool) == Some(true) {
         register_gateway_secret(&s);
@@ -484,7 +492,7 @@ pub fn gw_health(app: AppHandle) -> Value {
     if !s.gw.is_running() {
         return json!({ "ok": false, "error": "网关未运行" });
     }
-    let port = s.gw.config_port();
+    let port = s.gw.active_port();
     let mut h = s.gw.health_snapshot(port, 4000);
     if h.get("ok").and_then(Value::as_bool) == Some(true) {
         // 引擎活着且在服务 —— 补置 ready，否则界面永远停在「启动中…」
@@ -982,8 +990,10 @@ fn write_ctx(s: &Shared, options: &Value) -> writers::Ctx {
             .filter(|v| !v.trim().is_empty())
     };
     writers::Ctx {
-        // 端口用磁盘配置值：网关没起来时也得能生成一份正确的脚本。
-        port: s.gw.config_port(),
+        // 端口：运行中用**实际**端口（配置端口被占时会自动让路，这时把 3091 写进
+        // 客户端配置等于让用户连到另一个版本的网关上）；没起来时用磁盘配置值，
+        // 因为那时还没有真实端口，且脚本要能先生成出来。
+        port: s.gw.active_port(),
         api_key: s.gw.api_key(),
         config: cfg,
         config_path: s.gw.config_path().to_path_buf(),

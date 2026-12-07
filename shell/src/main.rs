@@ -18,6 +18,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod datadir;
+mod engine_pack;
 mod gateway;
 mod ipc;
 mod logger;
@@ -90,6 +91,12 @@ fn main() {
             ));
             log.info(format!("数据目录：{}", data_dir.display()));
 
+            // ── 引擎释放 ──
+            // 放在 create_dir_all 之后、Gateway::new 之前：paths::engine_candidates() 会把
+            // 释放出来的路径排到候选首位，而 Gateway 构造时就会用到它。
+            // debug 构建没有嵌入引擎，这里只是走一遍 resolve_engine()（源码树的 target/release）。
+            let engine_path = engine_pack::ensure_engine(&data_dir, &|m: &str| log.info(m));
+
             // ── 设置 ──
             let lw = log.clone();
             let settings = Arc::new(settings::Settings::new(&data_dir, &move |m: &str| lw.warn(m)));
@@ -109,6 +116,12 @@ fn main() {
                 ));
             }
             gw.ensure_config();
+            if engine_path.is_none() {
+                log.warn(
+                    "没有可用引擎：既没有嵌入的引擎，也没在源码树里找到 target/release/llm-gateway-rust.exe。\
+                     启动网关会失败。",
+                );
+            }
 
             let state: Shared = Arc::new(AppState {
                 data_dir: data_dir.clone(),

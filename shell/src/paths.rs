@@ -48,6 +48,11 @@ pub fn engine_candidates() -> Vec<PathBuf> {
             out.push(PathBuf::from(p));
         }
     }
+    // 本次运行已释放（或上次运行释放过）的引擎：单文件分发时唯一的存在形态，
+    // 必须排在资源目录之前 —— 否则用户升级后旧 resources/engine 里那份会先被选中。
+    if let Some(p) = crate::engine_pack::released_engine() {
+        out.push(p.to_path_buf());
+    }
     let exe = exe_dir();
     // Tauri 打包：<install>\resources\engine\llm-gateway-rust.exe
     out.push(exe.join("resources").join("engine").join("llm-gateway-rust.exe"));

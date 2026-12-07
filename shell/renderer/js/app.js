@@ -57,7 +57,7 @@ function wireTopbar() {
     // 弹红色"启动失败"会和状态点的"启动中…"自相矛盾（旧的 running 口径就是这么骗人的）。
     if (r && r.starting) toast('网关正在启动…（端口尚未就绪，稍后自动刷新）', 'warn');
     else if (!r.ok) toast('启动失败：' + r.error, 'err');
-    else { toast('网关已启动', 'ok'); refreshHealth(); }
+    else { toast('网关已启动' + (r.notice ? r.notice : ''), 'ok', r.notice ? 8000 : 0); refreshHealth(); }
   });
   $('#btnStop').addEventListener('click', async () => {
     const r = await window.lgw.gwAction('stop');
@@ -69,7 +69,7 @@ function wireTopbar() {
     const r = await window.lgw.gwAction('restart');
     if (r && r.starting) toast('网关正在重启…（端口尚未就绪，稍后自动刷新）', 'warn');
     else if (!r.ok) toast('重启失败：' + r.error, 'err');
-    else { toast('网关已重启', 'ok'); refreshHealth(); }
+    else { toast('网关已重启' + (r.notice ? r.notice : ''), 'ok', r.notice ? 8000 : 0); refreshHealth(); }
   });
 }
 
@@ -182,7 +182,14 @@ async function boot() {
     if (LG.activeView === 'settings') LG.renders.settings();
     if (!wasRunning && snap.gateway.running) refreshHealth();
     if (portChanged) {
-      toast('网关端口已变为 ' + snap.gateway.port, 'warn', 5000);
+      // 让路不是"用户自己改了端口"，措辞要说清楚是谁占了、这次用了哪个，
+      // 否则用户会以为自己没保存过却"端口自己变了"。
+      const hop = snap.gateway.portFallback;
+      if (hop) {
+        toast('配置端口 ' + hop.from + ' 被占用，本次使用 ' + hop.to + '（配置未改动）', 'warn', 8000);
+      } else {
+        toast('网关端口已变为 ' + snap.gateway.port, 'warn', 5000);
+      }
       refreshHealth();
     }
   });

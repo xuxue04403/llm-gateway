@@ -38,3 +38,11 @@ probe-mock*.log
 /deliver/*.exe
 /deliver/**/*.exe
 /deliver/**/*.zip
+
+# 交付目录里的运行时数据（日志/配置），不入库
+/deliver/**/data/
+
+
+# smoke.mjs 的截图输出目录（node smoke.mjs <outDir> <port> 写错了就会落到这里）
+/shell/scripts/[0-9]*/
+

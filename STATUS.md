@@ -3,7 +3,7 @@
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
 > 产出可运行的 **1.1.2-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-07 10:55
+> 最后更新：2026-12-07 16:45
 
 ## 目录
 
@@ -14,7 +14,7 @@
 | `shell\` | **Tauri 2 桌面外壳**（当前使用） |
 | `desktop\` | 旧 Electron 外壳副本（保留作参考，不再打包） |
 | `runtest\` | mock 上游与测试配置（含真实 key 的配置已 gitignore） |
-| `deliver\1.1.2-rust\` | **交付目录**（签名后的三个 exe + README；二进制不入库） |
+| `deliver\1.1.2-rust\` | **交付目录**（签名后的**两个** exe + README；二进制不入库） |
 
 > 约定：**所有代码、测试与交付物都在 `D:\IDE\llm-gateway-rust\` 之内**。
 > 不要再往 `D:\` 根、`D:\IDE\` 直属或 `%TEMP%` 下建测试目录 —— 2026-12-07 曾散落
@@ -35,7 +35,7 @@
 | **同一供应商多接入点自动切换（`baseURLs`，新增功能）** | ✅ 引擎 + 校验 + 界面，mock 四条路径实测 |
 | 引擎单元测试 | ✅ **96 passed / 0 failed** |
 | **Tauri 2 外壳：24 个 IPC 动作全部移植** | ✅ |
-| 外壳单元测试 | ✅ **72 passed / 0 failed** |
+| 外壳单元测试 | ✅ **78 passed / 0 failed** |
 | 8 页逐页截图回归（0 JS 异常） | ✅ |
 | 一键写入（dsh / claude-code / codex / opencode / envscript） | ✅ 五目标全部实跑，预览给整份文件 |
 | 连通性测试 / 目录抓取 / 模型列表 / 测速 | ✅ 用本地 mock 验证 |
@@ -43,6 +43,94 @@
 | 关闭窗口 → 隐藏到托盘 | ✅（默认开启） |
 | NSIS 安装包（2.2 MB）+ 本地签名 | ✅ 已产出并实测 |
 | 进程身份校验（不误杀 Electron 版引擎） | ✅ |
+| **引擎嵌入主程序、首次运行释放（单文件分发）** | ✅ 实测：单 exe 起，引擎自动释放到 `<data>\engine\` |
+| **端口被占自动让路（3091→3092…）** | ✅ 实测：日志 + 界面 + `/health` 均报实际端口 |
+
+## 本次（2026-12-07 下午）：单文件分发 + 端口让路
+
+### 1. 引擎嵌入主程序（用户选了「B」）
+
+用户问「前端壳和引擎怎么是分开的两个 exe 呢？」，给出三方案后选了 **B：引擎嵌入主程序，
+首次运行释放（单文件分发，两进程运行）**。
+
+- 新增 `shell\src\engine_pack.rs`：release 构建用 `include_bytes!(env!("LLM_GATEWAY_ENGINE_PACK"))`
+  把 `target\release\llm-gateway-rust.exe`（2,333,480 B）嵌进外壳；`ensure_engine()` 在启动时
+  释放到 `<data>\engine\llm-gateway-rust.exe`，写 `.engine.json` 记 `{sha256,size,releasedAt}`，
+  已是最新就不重写；先写 `.tmp` 再 `rename`（rename 失败先删再试）。
+  debug 构建没有嵌入，`has_embedded_engine()` 返回 false，行为与从前一致。
+- `shell\build.rs` 在 release 时注入 `LLM_GATEWAY_ENGINE_PACK`（引擎 exe）与
+  `LLM_GATEWAY_EXAMPLE_PACK`（示例配置），并校验引擎 exe 存在，否则 panic 提示
+  `先 cargo build --release`。
+- `shell\src\paths.rs::engine_candidates()` 把 `released_engine()` 排在资源目录**之前** ——
+  否则升级后旧的 `<install>\resources\engine\` 会先被选中。
+- `shell\tauri.conf.json` 的 `bundle.resources` 置 `[]`：引擎不再作为外置资源。
+- 结果：外壳 exe 从 4,582,400 B 变成 **6,961,960 B**（+2.3 MB = 引擎大小），
+  交付目录从三个 exe 变成**两个**（主程序 + 安装包），安装后目录只有
+  `llm-gateway-shell.exe` + `uninstall.exe`。
+
+### 2. 端口被占 → 自动让路（**行为变更**）
+
+原行为：3091 被占（本机常年被 Electron 版占着）→ 记日志后**拒绝启动**，用户看到的是
+"网关起不来"。
+
+现行为：自动改用 3092（候选 `3092/3093/3094/3095/3191/3192/4091/5091/8091/9091/13091/23091`，
+全占则在配置端口之后扫 200 个），**改写的是本次运行的实际端口，配置里的 `port` 不动**。
+
+- `shell\src\gateway.rs`：新增 `active_port()`（运行中=真实绑定端口，否则=配置端口）、
+  `port_fallback()`、`find_free_port()`；`do_start()` 在 `reclaim_port()` 失败时让路而非报错；
+  `get_state()` 新增 `configuredPort` 与 `portFallback:{from,to,reason}`。
+- `shell\src\ipc.rs`：`state_snapshot()` 带出 `portFallback`；`gw_action` 的 start/restart
+  返回 `notice` 说明让路；`/health` 探测、`reset-cooldowns`、写目标 `Ctx.port` 全部改用
+  `active_port()`（**这很关键**：把 3091 写进客户端配置等于让用户连到另一版网关）。
+- `shell\renderer\js\core.js`：状态栏显示 `运行中 · 端口 3092（3091 被占用）`，
+  端点行 title 说明「配置端口 3091 被占用，本次实际使用 3092；配置本身没有被改动」。
+- `shell\renderer\js\app.js`：端口变化且是让路时 toast 明确措辞；启动/重启成功 toast 带 `notice`。
+
+实测（`target\hop-test`，3091 确实被 Electron 版 PID 8944 占着）：
+
+```
+[INFO] 端口 3091 已被其他程序占用（PID 8944 / ）——不会动它，改为换端口启动
+[INFO] 端口 3091 被占用，本次改用 3092 启动（配置未改动；客户端请临时指向 3092）
+[INFO] 网关已就绪：http://127.0.0.1:3092/v1
+```
+
+界面（CDP 取值）：`{"status":"运行中 · 端口 3092（3091 被占用）",
+"endpointTitle":"配置端口 3091 被占用，本次实际使用 3092；配置本身没有被改动。",
+"port":3092,"fallback":{"from":3091,"to":3092,...}}`；`GET /health` →
+`ok=true engine=rust version=1.1.2-rust providers=15`。
+
+### 3. 白屏：查到最后也没有复现
+
+用户报「白板了」（截图 1773x1217，96.5% 纯白，只有标题栏有内容）。排查结论：
+
+- 用 `EnumWindows` 抓当时活着的实例：窗口 `Class="Tauri Window" Title="LLM Gateway Rust"`
+  **可见但 W=158 H=26 @ (-21333,-21333)、IsIconic=True** —— 窗口是最小化的；
+  `WRY_WEBVIEW` / `Chrome_WidgetWin_1` / `Chrome_RenderWidgetHostHWND` 三个子窗口尺寸都是
+  1180x780，说明 webview 本身正常。
+- `ShowWindow(SW_RESTORE)` 后 `PrintWindow` 截图：深色主题像素占 84%，**界面渲染完整**。
+- 另一次不设环境变量直接启动会 panic：
+  `Failed to setup app: … WebView2 error: WindowsError(Error { code: HRESULT(0x800700AA), message: "请求的资源在使用中。" })`
+  —— WebView2 user data folder 被并发实例争抢；设 `WEBVIEW2_USER_DATA_FOLDER` 后正常。
+  正常双击启动（单实例）不触发。
+- 复现不了，按用户指示（「白屏可能是偶发事件…可以先跳过，先完成其他开发工作」）**暂停**，
+  已留工具：`shell\scripts\cap-window.ps1`（按 PID 精确截主窗口）、`read-topbar.js`（CDP 读界面状态）。
+
+### 4. 交付目录更新
+
+`deliver\1.1.2-rust\` 现在是：
+
+| 文件 | 大小 | 签名 |
+| --- | --- | --- |
+| `LLM-Gateway-Rust.exe` | 6,961,960 B | Valid |
+| `LLMGateway-Setup-1.1.2-rust-x64.exe` | 2,389,032 B | Valid |
+| `README.md` | — | — |
+
+外置的 `llm-gateway-rust-engine.exe` 已删除（引擎在主程序里）。
+`deliver\**\data\` 已加进 `.gitignore`（那是运行时日志/配置，不该入库）。
+
+实测（`target\final-verify`，单文件复制过去直接跑）：引擎释放 →
+`运行中 · 端口 3092（3091 被占用）` → 8 页 smoke `errorCount:0` →
+截图 `dashboard.png` 像素统计深色占 94.4%（界面正常）。
 
 ## 本次（2026-12-07）：外壳从 Electron 换成 Tauri 2
 
