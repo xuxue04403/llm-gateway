@@ -52,7 +52,7 @@ out\LLM-Gateway\
    Copy-Item "D:\IDE\llm-gateway-rust\shell\target\release\bundle\nsis\LLM Gateway Rust_1.1.3_x64-setup.exe" `
              D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLMGateway-Setup-1.1.3-rust-x64.exe -Force
    ```
-   若 `deliver\1.1.3-rust\data\gateway.config.json` 还是最新的真实配置，也一并拷进来
+   若 `deliver\1.1.2-rust\data\gateway.config.json`（上一版留下的真实配置）还是最新的，也一并拷进来
    （`data\` 已被 gitignore，不会入库）。
 
 5. **在这里验**
