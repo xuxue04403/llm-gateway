@@ -3,7 +3,7 @@
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
 > 产出可运行的 **1.1.2-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-07 20:05
+> 最后更新：2026-12-08 10:20
 
 ## 目录
 
@@ -36,7 +36,7 @@
 | **同一供应商多接入点自动切换（`baseURLs`，新增功能）** | ✅ 引擎 + 校验 + 界面，mock 四条路径实测 |
 | 引擎单元测试 | ✅ **97 passed / 0 failed** |
 | **Tauri 2 外壳：24 个 IPC 动作全部移植** | ✅ |
-| 外壳单元测试 | ✅ **81 passed / 0 failed** |
+| 外壳单元测试 | ✅ **85 passed / 0 failed** |
 | 8 页逐页截图回归（0 JS 异常） | ✅ |
 | 一键写入（dsh / claude-code / codex / opencode / envscript） | ✅ 五目标全部实跑，预览给整份文件 |
 | 连通性测试 / 目录抓取 / 模型列表 / 测速 | ✅ 用本地 mock 验证 |
@@ -49,8 +49,82 @@
 | **日志可分析（`[req]`/`[route]`/`[call]`/`[usage]` + 请求编号）** | ✅ 引擎 + 日志页分色，mock 实测 |
 | **托盘图标随状态变色（运行原色 / 停止灰色）** | ✅ 实测：tooltip 与图标同步 |
 | **`out\LLM-Gateway\` 打包前验证目录** | ✅ 已建立并跑通（见下节） |
+| **「一键获取全部模型」+「仅拉取 ID」双按钮按原版契约分流** | ✅ 16 家真上游实测 14 家 ok，界面 36 行回填 |
 
-## 本次（2026-12-07 20:00）：日志页只剩一行 + `/health` 端口为空
+## 本次（2026-12-08 10:20）：「一键获取全部模型」对所有供应商都失败
+
+### 现象
+用户报：供应商编辑器里点「⚡ 一键获取全部模型」，**每一家**都报错，toast 看不清。
+
+### 根因（两个命令的返回体装反了）
+Electron 原版两个 handler 的返回形状**刻意不同**，我们移植时对调了：
+
+- `gw:fetch-catalog`（`desktop\src\main.js:954-982`）→ `models` 是**纯字符串 id 数组**，
+  给「仅拉取 ID 列表」按钮用（`#edFetchCatalog` 直接 `modelRow({up:id})`）。
+- `gw:fetch-models`（`main.js:991-1035`）→ `models` 是 `modelMeta.enrichAll(...)` 的**富化对象数组**
+  （`{id,as,contextWindow,maxTokens,vision,_src,_matchedBy}` + `unknown` + `upstreamRich` +
+  `internalFields`），给「一键获取全部模型」打开的 `openModelPicker()` 用。
+
+而 `shell\renderer\js\providers.js:653` 的 `openModelPicker` 只收 `typeof m === 'object'`。
+我们当时把富化对象给了 fetch-catalog、把字符串数组给了 fetch-models →
+「一键获取」拿到字符串 → 过滤后 0 行 → `toast('上游目录里没有可用的模型条目')` → 表现为「全部失败」。
+
+还有第二个真实缺陷叠加：`probe::Endpoint::resolve` 只按 id 去已保存配置里找供应商，
+而渲染层传的是编辑器表单拼出的**临时对象**（id 可能是 `__probe__` 或刚改未保存的新 id），
+配置里当然没有 → 直接 Err。原版根本不查配置，直接拿传入的 baseURL/apiKey 建请求。
+
+### 修法
+- `shell\src\probe.rs`：
+  - `provider_ref` 找不到时**回退到传入的对象本身**（只要它带非空 `baseURL`）；
+  - `Endpoint::resolve` 增加 http(s) 绝对地址校验（否则 `upstream_base("api.x.com")` 会拼成
+    `api.x.com/models`，reqwest 报 `builder error`，用户只看到「HTTP 0」）；
+  - 新增 `pub fn catalog_ids(&[Value]) -> Vec<String>`（去重 + 字典序），把 id 提取抽出来便于测。
+- `shell\src\ipc.rs`：
+  - `gw_fetch_catalog` → 返回 `{ok, models:[String], count, via, ms}`；
+  - `gw_fetch_models` → 返回富化对象（`probe::catalog_entries` + `unknown` + `upstreamRich` +
+    `internalFields`），`keepVendor` 从 `options.keepVendor` 取（**不是** `cfg.keepVendorPrefix`），
+    并对 4MB 截断给明确报错。
+- 新增两个回归测试：`catalog_ids_are_plain_strings_but_entries_are_objects`、
+  `resolve_accepts_editor_temp_provider_not_in_config` / `resolve_prefers_saved_config_over_temp_copy` /
+  `resolve_rejects_non_absolute_base_url`。
+
+### 验证
+- `cargo test`：引擎 **97 passed**、外壳 **85 passed**（+4）。
+- 16 家有 `baseURL` 的供应商逐家真上游拉取：**14 家 ok**
+  （opencode 36 / amd 16 / llm.pm 13 / sensenova 6 / h-e.top 12 / lizhiapi 9 / agentrouter 2 /
+  x666 52 / windhub 11 / agnes 12 / aihubmix 628 / ling 13 / gemini 67 / nvidia 32，
+  全部 `objRows == count`）。2 家失败属上游本身问题，不是回归：
+  `workbuddy` = `HTTP 404`（`https://copilot.tencent.com/v2` 没有 `/models`）、
+  `freebuff` = 「上游返回的不是 JSON」（`https://www.codebuff.com` 返回 HTML）。
+- 界面端到端（debug 外壳 + CDP）：点「一键获取全部模型」→ 弹窗「从上游目录拿到 **36** 个模型」、
+  `modalRows:36`；点「应用到模型表」→ toast「已写入 36 个模型（替换了原列表），别忘了点『应用』」，
+  模型表 36 行，`contextWindow/maxTokens/vision` 正确回填（`withCtx:9`、`withVision:6`，
+  其余 27 个上游没给参数的一律留空，**不编数字**）。
+- 「仅拉取 ID」按钮同样正常：toast「从上游目录拉取到 36 个模型，新增 31 条」，`up` 是真实 id。
+- 截图：`shell\target\e2e-models\shot-picker.png`（1770x1170，36 行表格、全选、参数列已填）。
+
+### 交付
+| 文件 | 大小 | 签名 |
+| --- | --- | --- |
+| `LLM-Gateway-Rust.exe` | 6,959,616 B | Valid |
+| `LLMGateway-Setup-1.1.2-rust-x64.exe` | 2,394,128 B | Valid |
+
+`npx @tauri-apps/cli@2 build` 的日志里虽然打了 `Signing …llm-gateway-shell.exe`，但产物实测是
+`NotSigned`（Tauri 只对 bundle 输出与 NSIS 插件签名）。**交付目录里的主程序必须用
+`shell\scripts\sign-one.ps1` 手工补签**，签完再 `Get-AuthenticodeSignature` 确认 `Valid`。
+
+release 单文件实测（`%TEMP%\lgw-rel-check`，端口 3461）：`/health` 200 且 `engine=rust`；
+首次启动释放 `data\engine\llm-gateway-rust.exe`（2,329,600 B，sha256 `6b1ae0ee957a…`）；
+界面概览正常渲染（`15 / 24`、`运行中 · 端口 3461`）。
+
+### 新增工具
+- `shell\scripts\shot.mjs`：CDP `Page.captureScreenshot` 截图（`node shot.mjs <cdpPort> <out.png>`）。
+  **窗口最小化/被遮挡时 `cap-window.ps1` 会截到 15x15 或别的窗口**，这时用 shot.mjs。
+- `shell\scripts\print-window.ps1`：`PrintWindow(PW_RENDERFULLCONTENT)` 抓**窗口自身**内容，
+  不受其它窗口遮挡 —— release 版没有 CDP 时用它。
+  ⚠ `cap-window.ps1` 与它的参数都是 `-TargetPid`（不能叫 `-Pid`，`$PID` 是只读自动变量）。
+
+## 上一轮（2026-12-07 20:00）：日志页只剩一行 + `/health` 端口为空
 
 ### 1. 日志页只显示最新一条（用户 m12294）
 

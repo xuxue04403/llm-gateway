@@ -916,37 +916,30 @@ pub fn gw_fetch_catalog(app: AppHandle, provider: Value) -> Value {
         Ok(m) => m,
         Err(e) => return json!({ "ok": false, "error": e }),
     };
-    let keep_vendor = cfg
-        .get("keepVendorPrefix")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let (models, unknown) = probe::catalog_entries(&raw, keep_vendor);
-    let upstream_rich = models.iter().any(|m| {
-        m.get("contextWindow").is_some() || m.get("maxTokens").is_some() || m.get("vision").is_some()
-    });
+    // ⚠ 契约必须与 Electron 原版一致：`gw:fetch-catalog` 的 `models` 是
+    // **纯字符串 id 数组**（渲染层 `#edFetchCatalog` 直接把它当 id 塞进
+    // `modelRow({up:id})`）。富化对象是 `gw:fetch-models` 的责任。
+    // 这两个曾经装反：catalog 返回对象、models 返回字符串，于是
+    // 「⚡ 一键获取全部模型」拿到字符串数组、`openModelPicker` 过滤掉非对象行 →
+    // 0 行 → 报「上游目录里没有可用的模型条目」，用户看到的是"全部供应商都失败"。
+    let models = probe::catalog_ids(&raw);
     s.log.info(format!(
-        "拉取目录：{} 个模型（{} 个参数未知），HTTP {}，{}ms",
+        "拉取目录：{} 个模型，HTTP {}，{}ms",
         models.len(),
-        unknown.len(),
         r.status,
         r.ms
     ));
     json!({
         "ok": true,
         "models": models,
-        "unknown": unknown,
         "count": models.len(),
         "via": r.via,
         "ms": r.ms,
-        // `_src`/`_matchedBy` 刻意保留：界面要靠它显示"这个数是从哪来的"。
-        // 落盘时由渲染层只挑已知字段，不会写进配置。
-        "internalFields": ["_src", "_matchedBy", "_keep", "_tmo"],
-        "upstreamRich": upstream_rich,
     })
 }
 
 #[tauri::command]
-pub fn gw_fetch_models(app: AppHandle, provider: Value, _options: Value) -> Value {
+pub fn gw_fetch_models(app: AppHandle, provider: Value, options: Value) -> Value {
     let s = match st(&app) {
         Ok(s) => s,
         Err(e) => return e,
@@ -967,35 +960,43 @@ pub fn gw_fetch_models(app: AppHandle, provider: Value, _options: Value) -> Valu
     if r.status < 200 || r.status >= 300 {
         return json!({ "ok": false, "error": format!("HTTP {}（{}ms）", r.status, r.ms) });
     }
+    if r.truncated {
+        return json!({ "ok": false, "error": "上游目录超过 4MB 已被截断，无法解析。请手工填写模型列表。" });
+    }
     let raw = match probe::models_from_body(&r.body) {
         Ok(m) => m,
         Err(e) => return json!({ "ok": false, "error": e }),
     };
-    // 这里返回**上游 id**：渲染层拿它去填 `up` 字段，别名由编辑器按需生成。
-    let mut ids: Vec<String> = Vec::new();
-    for m in &raw {
-        let id = match m {
-            Value::String(x) => x.trim().to_string(),
-            _ => m
-                .get("id")
-                .or_else(|| m.get("model"))
-                .or_else(|| m.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string(),
-        };
-        if !id.is_empty() && !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    ids.sort_by(|a, b| crate::writers::models::natural_cmp(a, b));
+    // ⚠ 这里必须返回**富化后的对象数组**（`{id, as, contextWindow, maxTokens,
+    // vision, _src, _matchedBy}`），不是 id 字符串：`openModelPicker()` 只收
+    // `typeof m === 'object'` 的行，拿到字符串会全部过滤掉、报
+    // 「上游目录里没有可用的模型条目」。与 `gw_fetch_catalog` 的契约刻意不同。
+    let keep_vendor = options
+        .get("keepVendor")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (models, unknown) = probe::catalog_entries(&raw, keep_vendor);
+    let upstream_rich = models.iter().any(|m| {
+        m.get("contextWindow").is_some() || m.get("maxTokens").is_some() || m.get("vision").is_some()
+    });
+    s.log.info(format!(
+        "拉取模型（富化）：{} 个模型（{} 个参数未知），HTTP {}，{}ms",
+        models.len(),
+        unknown.len(),
+        r.status,
+        r.ms
+    ));
     json!({
         "ok": true,
-        "models": ids,
-        "count": ids.len(),
+        "models": models,
+        "unknown": unknown,
+        "count": models.len(),
         "via": r.via,
         "ms": r.ms,
+        // `_src`/`_matchedBy` 刻意保留：界面要靠它显示"这个数是从哪来的"。
+        // 落盘时由渲染层只挑已知字段，不会写进配置。
+        "internalFields": ["_src", "_matchedBy", "_keep", "_tmo"],
+        "upstreamRich": upstream_rich,
     })
 }
 

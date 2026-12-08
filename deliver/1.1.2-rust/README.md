@@ -35,7 +35,7 @@
 
 ## 已验证
 
-- 引擎 **97** 个单元测试、外壳 **81** 个单元测试全绿。
+- 引擎 **97** 个单元测试、外壳 **85** 个单元测试全绿。
 - 装好的安装包用真实 28 家供应商配置启动：`/health` → `engine=rust version=1.1.2-rust providers=15 accounts=22`。
 - **三种协议对真实上游全部 200**：`/v1/chat/completions`（2.2s）、`/v1/messages` 非流式（2.2s，`stop_reason=end_turn`）、
   `/v1/messages` 流式（12 帧含 `message_stop`）、`/v1/responses`（10.2s，`status=completed`）。
@@ -46,6 +46,11 @@
   恢复经验证**逐字节等于原文**，用户已有的其它配置（如 `kingrouter` 供应商、`KEEP_ME` 环境变量、
   TOML 注释与 `[other]` 表）全部原样保留。
 - 连通性测试 / 目录抓取 / 模型列表 / 测速：用本地 mock 上游验证（不打真实供应商）。
+- **「一键获取全部模型」对真实上游实测可用**：16 家配了 `baseURL` 的供应商逐家拉取，
+  14 家成功（最大 628 个模型），模型参数（上下文 / 最大输出 / 图片支持）自动回填 ——
+  已知表里没有的**留空**，不会替你编一个数字。剩下 2 家是上游自己不提供服务：
+  `workbuddy`（`copilot.tencent.com/v2` 没有 `/models`，404）、
+  `freebuff`（`www.codebuff.com` 返回 HTML 而非 JSON）。
 - **日志可分析**：一次请求在日志里留下四行同一请求号 ——
   ```
   [req]   r000001 POST /chat/completions mock-alpha stream=0 msgs=1 tools=1 ~11tok max_tokens=60

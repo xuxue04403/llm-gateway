@@ -1073,13 +1073,41 @@ pub fn probe_one_key_gen(
 
 // ── 目录 / 模型列表 / 测速 ──
 
-fn provider_ref<'a>(cfg: &'a Value, needle: &Value) -> Option<&'a Value> {
-    let list = cfg.get("providers")?.as_array()?;
+/// 从配置里挑出「这次要用的那个供应商对象」。
+///
+/// ⚠ 回退到 `needle` 本身是**必须的**，不是宽容：渲染层的「一键获取全部模型」/
+/// 「仅拉取 ID 列表」传的是编辑器表单拼出来的**临时对象**（`id` 可能是 `__probe__`，
+/// 或者用户刚改完还没保存的新 id），配置里当然找不到。若在这里报错返回，
+/// 就变成「所有供应商点一下全部失败」——这是 JS 原版没有的缺陷，因为原版
+/// 根本不查配置，直接拿传入的 baseURL/apiKey 建请求。
+fn provider_ref<'a>(cfg: &'a Value, needle: &'a Value) -> Option<&'a Value> {
+    let by_id = |id: &str| -> Option<&'a Value> {
+        cfg.get("providers")?
+            .as_array()?
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_str) == Some(id))
+    };
     if let Some(id) = needle.as_str() {
-        return list.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(id));
+        return by_id(id).or_else(|| {
+            // 纯 id 字符串且配置里没有：没法当对象用，只能认失败。
+            None
+        });
     }
     if let Some(id) = needle.get("id").and_then(Value::as_str) {
-        return list.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(id));
+        if let Some(p) = by_id(id) {
+            return Some(p);
+        }
+    }
+    // 配置里没这个人（新加/改名/临时探测）→ 就用传进来的对象本身。
+    // 只要它带 baseURL 就能正常发请求；其余字段（protocol/proxy/apiKey）
+    // 缺失时各自有合理默认值。
+    if needle
+        .get("baseURL")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return Some(needle);
     }
     None
 }
@@ -1094,16 +1122,29 @@ pub struct Endpoint<'a> {
 }
 
 impl<'a> Endpoint<'a> {
-    pub fn resolve(cfg: &'a Value, needle: &Value, proxy: Option<String>, no_proxy: Vec<String>) -> Result<Self, String> {
+    pub fn resolve(cfg: &'a Value, needle: &'a Value, proxy: Option<String>, no_proxy: Vec<String>) -> Result<Self, String> {
         let p = provider_ref(cfg, needle).ok_or_else(|| {
             format!(
-                "配置里找不到这个供应商（{}）",
-                needle.as_str().unwrap_or("id 缺失")
+                "既没有可用的 baseURL，配置里也找不到这个供应商（{}）",
+                needle.get("id").and_then(Value::as_str)
+                    .or_else(|| needle.as_str())
+                    .unwrap_or("id 缺失")
             )
         })?;
         let base_raw = p.get("baseURL").and_then(Value::as_str).unwrap_or("");
         if base_raw.trim().is_empty() {
             return Err("该供应商没有 baseURL".into());
+        }
+        // 与渲染层/Electron 原版同一判据：必须是 http(s) 绝对地址。
+        // 否则 `upstream_base("api.x.com")` 会拼出 `api.x.com/models`，
+        // reqwest 报 `builder error`，用户只看到一句「HTTP 0」。
+        if !base_raw.trim().to_ascii_lowercase().starts_with("http://")
+            && !base_raw.trim().to_ascii_lowercase().starts_with("https://")
+        {
+            return Err(format!(
+                "Base URL 必须是 http(s) 绝对地址（当前是「{}」）",
+                base_raw.trim()
+            ));
         }
         let direct_only = p.get("proxy").and_then(Value::as_bool) == Some(false)
             || p.get("noProxy").and_then(Value::as_bool) == Some(true);
@@ -1272,6 +1313,32 @@ pub fn measure_models(
 }
 
 /// 把上游目录变成可写进配置的模型条目（带 `_src` 来源标注，落盘前由渲染层剔除）。
+/// `gw_fetch_catalog` 的返回体：**纯字符串 id**，去重后按字典序。
+///
+/// 与 `catalog_entries`（富化对象，给 `gw_fetch_models` 用）是两套契约，刻意分开：
+/// 渲染层的「拉取目录」按钮直接把这些 id 当成 `up` 填进模型行，而「一键获取全部模型」
+/// 的弹窗只认对象行。两个命令曾经把返回值装反，结果就是"所有供应商一键获取都失败"。
+pub fn catalog_ids(list: &[Value]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for m in list {
+        let id = match m {
+            Value::String(x) => x.trim().to_string(),
+            _ => m
+                .get("id")
+                .or_else(|| m.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+        };
+        if !id.is_empty() && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids.sort();
+    ids
+}
+
 pub fn catalog_entries(list: &[Value], keep_vendor: bool) -> (Vec<Value>, Vec<String>) {
     model_meta::enrich_all(list, keep_vendor)
 }
@@ -1279,6 +1346,30 @@ pub fn catalog_entries(list: &[Value], keep_vendor: bool) -> (Vec<Value>, Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_ids_are_plain_strings_but_entries_are_objects() {
+        // 回归：两个探测命令的返回体曾经装反 —— catalog 回对象、models 回字符串，
+        // 于是「⚡ 一键获取全部模型」拿到字符串数组被 openModelPicker 全部过滤掉，
+        // 界面报「上游目录里没有可用的模型条目」，看起来像"所有供应商都失败"。
+        let raw = vec![
+            json!({"id": "deepseek-ai/deepseek-v4.1-flash", "context_length": 1048576}),
+            json!({"name": "zen/model-b"}),
+            json!({"id": "deepseek-ai/deepseek-v4.1-flash"}),
+            json!({"id": ""}),
+            json!("plain-id"),
+        ];
+        let ids = catalog_ids(&raw);
+        assert_eq!(ids, vec!["deepseek-ai/deepseek-v4.1-flash", "plain-id", "zen/model-b"]);
+        assert!(ids.iter().all(|v| !v.is_empty()));
+
+        let (models, _unknown) = catalog_entries(&raw, false);
+        assert!(!models.is_empty());
+        assert!(
+            models.iter().all(Value::is_object),
+            "gw_fetch_models 必须回对象，否则弹窗过滤后 0 行"
+        );
+    }
 
     #[test]
     fn upstream_base_rules() {
@@ -1371,6 +1462,44 @@ mod tests {
         assert_eq!(effective_profile(&cfg, &p2), "claude");
         let cfg3 = json!({"clientProfile":"codex"});
         assert_eq!(effective_profile(&cfg3, &json!({"baseURL":"https://x.com"})), "codex");
+    }
+
+    #[test]
+    fn resolve_accepts_editor_temp_provider_not_in_config() {
+        // 回归：渲染层「一键获取全部模型」传的是编辑器表单拼的临时对象，
+        // id 常常是 `__probe__` 或用户刚改还没保存的新 id。旧实现只按 id 查
+        // 已保存配置，查不到就报「配置里找不到这个供应商」→ 所有供应商都失败。
+        let cfg = json!({"providers":[{"id":"saved","baseURL":"https://saved.example/v1","apiKey":"k-saved"}]});
+        let temp = json!({"id":"__probe__","baseURL":"https://draft.example/v1/","apiKey":"k-draft"});
+        let ep = Endpoint::resolve(&cfg, &temp, None, vec![]).expect("临时对象必须能解析");
+        assert_eq!(ep.base, "https://draft.example/v1");
+        assert_eq!(ep.key, "k-draft");
+        assert_eq!(ep.provider.get("id").and_then(Value::as_str), Some("__probe__"));
+    }
+
+    #[test]
+    fn resolve_prefers_saved_config_over_temp_copy() {
+        // 已保存的 id 命中时，仍然以配置为准（探测结果必须反映真实转发行为）。
+        let cfg = json!({"providers":[{"id":"p1","baseURL":"https://cfg.example/v1","apiKey":"k-cfg"}]});
+        let temp = json!({"id":"p1","baseURL":"https://form.example/v1","apiKey":"k-form"});
+        let ep = Endpoint::resolve(&cfg, &temp, None, vec![]).unwrap();
+        assert_eq!(ep.base, "https://cfg.example/v1");
+        assert_eq!(ep.key, "k-cfg");
+    }
+
+    #[test]
+    fn resolve_rejects_non_absolute_base_url() {
+        let cfg = json!({});
+        let e = match Endpoint::resolve(&cfg, &json!({"id":"x","baseURL":"api.example.com"}), None, vec![]) {
+            Ok(_) => panic!("裸域名不该被接受"),
+            Err(e) => e,
+        };
+        assert!(e.contains("http(s)"), "实际报错：{e}");
+        let e2 = match Endpoint::resolve(&cfg, &json!({"id":"x"}), None, vec![]) {
+            Ok(_) => panic!("没有 baseURL 不该被接受"),
+            Err(e) => e,
+        };
+        assert!(e2.contains("baseURL"), "实际报错：{e2}");
     }
 
     #[test]
