@@ -26,6 +26,8 @@ mod model_meta;
 mod paths;
 mod probe;
 mod settings;
+#[cfg(test)]
+mod testtmp;
 mod usage;
 mod validate;
 mod writers;

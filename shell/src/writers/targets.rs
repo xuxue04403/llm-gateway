@@ -1777,7 +1777,7 @@ mod tests {
     use super::*;
 
     fn ctx() -> Ctx {
-        let home = std::env::temp_dir().join("lgw-targets-home");
+        let home = crate::testtmp::dir("targets-home");
         Ctx {
             port: 3091,
             api_key: "lgw-0123456789abcdef0123456789abcdef".into(),
@@ -1874,7 +1874,7 @@ mod tests {
 
     /// 一个隔离的 dsh home（不碰真实 ~/.dsh）。
     fn dsh_ctx(root: &str) -> (Ctx, PathBuf) {
-        let home = std::env::temp_dir().join(root);
+        let home = crate::testtmp::dir(root);
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let mut c = ctx();

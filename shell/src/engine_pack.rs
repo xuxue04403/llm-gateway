@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn marker_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("lgw-pack-test-{}", std::process::id()));
+        let dir = crate::testtmp::dir("pack");
         let _ = std::fs::create_dir_all(&dir);
         let p = dir.join(".engine.json");
         std::fs::write(&p, r#"{"sha256":"deadbeef","size":42}"#).unwrap();
@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn missing_marker_is_none() {
-        let p = std::env::temp_dir().join("lgw-pack-does-not-exist.json");
+        let p = crate::testtmp::dir("no-marker").join("absent.json");
         assert_eq!(read_marker(&p), None);
     }
 }

@@ -408,11 +408,7 @@ mod tests {
     use std::io::Write;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "lgw-usage-{tag}-{}-{}",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
+        let d = crate::testtmp::dir(&format!("usage-{tag}"));
         std::fs::create_dir_all(d.join("usage")).unwrap();
         d
     }

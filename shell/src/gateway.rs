@@ -1748,7 +1748,7 @@ mod tests {
 
     /// 构造一个只带配置文件的 Gateway（不启动、不联网），供端口相关测试使用。
     fn fake_gateway_for_port_tests() -> Gateway {
-        let dir = std::env::temp_dir().join(format!("lgw-port-{}", std::process::id()));
+        let dir = crate::testtmp::dir("port");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::write(
             dir.join("gateway.config.json"),

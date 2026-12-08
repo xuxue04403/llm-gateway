@@ -1087,7 +1087,7 @@ mod tests {
 
     #[test]
     fn write_atomic_makes_backup_and_restores() {
-        let dir = std::env::temp_dir().join(format!("lgw-util-test-{}", random_tag()));
+        let dir = crate::testtmp::dir(&format!("util-{}", random_tag()));
         fs::create_dir_all(&dir).unwrap();
         let f = dir.join("x.json");
         fs::write(&f, "{\"a\":1}\n").unwrap();

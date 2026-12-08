@@ -173,13 +173,7 @@ mod tests {
     use super::*;
 
     fn tmp_dir() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("lgw-settings-{}", rand_suffix()));
-        std::fs::create_dir_all(&p).unwrap();
-        p
-    }
-    fn rand_suffix() -> u64 {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
+        crate::testtmp::dir("settings")
     }
 
     #[test]
