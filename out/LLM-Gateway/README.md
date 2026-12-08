@@ -38,20 +38,24 @@ out\LLM-Gateway\
         -File D:\IDE\llm-gateway-rust\target\release\llm-gateway-rust.exe
    ```
 
-4. **构建外壳 + 出安装包**（`build.rs` 会因引擎变化自动重编并重新嵌入）
+4. **构建外壳 + 出安装包**
    ```powershell
    cd D:\IDE\llm-gateway-rust\shell
    npx --yes @tauri-apps/cli@2 build
    ```
-   产物：`shell\target\release\bundle\nsis\LLM Gateway Rust_1.1.6_x64-setup.exe`。
-   Tauri 会用 `bundle.windows.signCommand` 自动签安装包与它自己的资源，
-   但 `shell\target\release\LLM-Gateway-Rust.exe` 仍要补签：
-   ```powershell
-   pwsh -NoProfile -File D:\IDE\llm-gateway-rust\shell\scripts\sign-one.ps1 -File <exe 绝对路径>
-   ```
    ⚠ `npx` 找不到 cargo 时先 `$env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH`。
 
-5. **覆盖到本目录**
+5. **用已签名的主程序重出安装包**（关键，别跳过）
+   ```powershell
+   pwsh -NoProfile -ExecutionPolicy Bypass -File D:\IDE\llm-gateway-rust\shell\scripts\bundle-signed.ps1
+   ```
+   为什么必须有这一步：`tauri build` 会**自己重编主程序**（带 `custom-protocol` 特性）、
+   往 PE 资源里写 bundle 信息、再 makensis 打包 —— 它产出的主程序是**未签名的**，安装包里嵌的
+   就是这份未签名副本。之后单独去签 `LLM-Gateway-Rust.exe`，安装包里的副本不会跟着变。
+   `bundle-signed.ps1` 做的正是正确顺序：签主程序 → 拿生成的 `installer.nsi` 重新 makensis →
+   签安装包 → 换成 Tauri 的正式文件名。跑完两个文件都是 `Valid`。
+
+6. **覆盖到本目录**
    ```powershell
    Copy-Item D:\IDE\llm-gateway-rust\shell\target\release\LLM-Gateway-Rust.exe `
              D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLM-Gateway-Rust.exe -Force
@@ -60,7 +64,7 @@ out\LLM-Gateway\
    ```
    旧版本的安装包从这个目录删掉，别攒着。
 
-6. **在这里验**
+7. **在这里验**
    - 启动 `LLM-Gateway-Rust.exe`，确认日志出现
      `==== LLM Gateway Rust 1.1.6-rust 启动`、
      `引擎已就绪：…\data\engine\llm-gateway-rust.exe（2.2 MB，sha256 …）`、
@@ -69,8 +73,10 @@ out\LLM-Gateway\
      `/v1/models` 带上 `gateway.config.json` 顶层的 `apiKey` 能列出全部模型。
    - 打一次真实请求，到「日志」页确认能看到
      `[req]` / `[route]` / `[call]` / `[usage]` 四行同一请求号，且 `dur` 与 `in/out` 有值。
-   - 打开一个 workbuddy / codebuddy 供应商 → 凭据方式切「账号池」→ 表格有行、
-     「扫码登录」能出二维码和登录链接、「刷新状态」不报错。
+   - 打开一个 workbuddy / codebuddy 供应商 → 「鉴权方式」选 workbuddy → 凭据方式切「账号池」→
+     卡片列表有行（开关 / 账号 ID / 来源 / 整行凭据值 / 状态 / ▲▼✕），「刷新状态」不报错；
+     点「🔑 扫码登录」会打开**官方登录页**（页面上自带二维码和短信验证，本工具不伪造登录接口），
+     登录完成后凭据自动落到 `data\workbuddy-auth\<供应商>-<账号>.json` 并填进账户池。
    - 8 页 smoke（只在 **debug** 外壳上有 CDP）：
      ```powershell
      node D:\IDE\llm-gateway-rust\shell\scripts\smoke.mjs "D:\IDE\llm-gateway-rust\target\smoke-out" 9371
@@ -78,7 +84,7 @@ out\LLM-Gateway\
      （两个位置参数都要给；只给端口会把端口当输出目录、连默认 9333 然后超时。
      真跑之前要先 `cargo build` 出 debug 外壳并带 `DSH_GATEWAY_SMOKE_CDP=<端口>` 启动它。）
 
-7. **验证通过才发 `deliver\`**
+8. **验证通过才发 `deliver\`**
    ```powershell
    New-Item -ItemType Directory -Force D:\IDE\llm-gateway-rust\deliver\1.1.6-rust | Out-Null
    Copy-Item D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLM-Gateway-Rust.exe `

@@ -40,16 +40,17 @@ Windows 上 `Instant` 的零点就是开机时刻，**开机不足 1 小时的�
 
 | 文件 | 说明 |
 |---|---|
-| `LLMGateway-Setup-1.1.6-rust-x64.exe` | NSIS 安装包，2.31 MB。当前用户安装（不需要管理员） |
-| `LLM-Gateway-Rust.exe` | 主程序**单文件**，6.88 MB（免安装直接跑；安装包里也是同一个文件，装好后同名） |
+| `LLMGateway-Setup-1.1.6-rust-x64.exe` | NSIS 安装包，2.31 MB（2,421,072 字节）。当前用户安装（不需要管理员） |
+| `LLM-Gateway-Rust.exe` | 主程序**单文件**，6.88 MB（7,214,888 字节；免安装直接跑；安装包里也是同一个文件，装好后同名） |
 
 **只有一个 exe。** 网关引擎（`llm-gateway-rust.exe`，2.2 MB）已经嵌进主程序，
 首次启动时释放到数据目录的 `engine\` 子目录，之后用 sha256 判断是否已是最新，不再重写。
 安装包里没有单独的引擎文件。
 
-两个 exe（主程序与内嵌的引擎）均已用本机自签证书签名
-（`CN=LLM Gateway Rust (Local Build)`）。**仅在本机有效** —— 别的机器没有这张根证书，
-SmartScreen 仍会提示未知发布者。安装包由 Tauri 构建时自动用同一张证书签名。
+主程序（连同嵌进去的引擎字节）与安装包**两个文件都验过 `Get-AuthenticodeSignature` = `Valid`**，
+用的是本机自签证书（`CN=LLM Gateway Rust (Local Build)`）。**仅在本机有效** —— 别的机器没有
+这张根证书，SmartScreen 仍会提示未知发布者。
+安装包是用 `shell\scripts\bundle-signed.ps1` 以**已签名的主程序**重新打的，不是 `tauri build` 的原始产物。
 
 ## 验证记录（1.1.6 实测）
 

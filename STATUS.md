@@ -3,7 +3,7 @@
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
 > 产出可运行的 **1.1.3-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-08 22:41
+> 最后更新：2026-12-08 23:01
 
 ## ✅ 1.1.6 交付（2026-12-08 22:40）
 
@@ -18,8 +18,8 @@
 | 4 个 IPC（`wb_login_start/poll/account/finish`）+ `open_url` | `shell\src\ipc.rs`、`shell\src\main.rs` 注册 | ✅ |
 | bridge 方法（`wbLoginStart/Poll/Account/Finish`、`openUrl`） | `shell\renderer\js\tauri-bridge.js` | ✅ |
 | 凭据方式分段开关（Key / 账号池） | `shell\renderer\js\providers.js` | ✅ |
-| 账号池表格（启用/ID/来源/值/状态/上移下移删除） | 同上，`renderAccountRows` | ✅ |
-| 扫码登录弹窗（二维码 + 打开登录页 + 1s 轮询） | 同上，`startScanLogin` | ✅ |
+| 账号池卡片列表（启用/ID/来源/整行凭据值/状态/上移下移删除） | 同上，`renderAccountRows` | ✅ |
+| 扫码登录弹窗（打开官方登录页 + 1s 轮询 → 自动落盘填行） | 同上，`startScanLogin` | ✅ 真机拿到二维码与登录链接 |
 | 刷新状态（读引擎 `/health` 显示真实冷却） | 同上，`refreshAcctStatus` | ✅ |
 | 修 `测速` 崩溃（`Instant - Duration` 在开机<1h 时 panic） | `shell\src\probe.rs:1229` | ✅ 有单测 |
 
@@ -31,14 +31,23 @@
 - 引擎 `cargo test --release` → **105 passed**；外壳 `cargo test` → **92 passed**
 - 8 页 smoke（debug 外壳 + CDP）→ 8 个视图全 `active`，`errorCount = 0`
 - 账号池界面实机截图 3 张（`.tmp\acct-shots\`）：1 行 → 手动添加第 2 行 → 来源下拉切换
-- 扫码登录真机：`https://copilot.tencent.com/login?platform=ide&state=…`，二维码正常渲染
+- 扫码登录真机：`https://copilot.tencent.com/login?platform=ide&state=…`，官方登录页渲染正常
+  （页面自带二维码与短信验证；**不伪造登录接口**，只等它登录成功后取 token）
 - 免安装版：`1.1.6-rust` 启动 → 引擎就绪（sha256 `c7089450f6e4…`）→ 端口 3091 →
   `/v1/models` **26 个**、`/health.version = 1.1.6-rust`、账号快照 26 条
 
 ### 交付物
 
-`deliver\1.1.6-rust\`：`LLMGateway-Setup-1.1.6-rust-x64.exe`（2,420,928 B）+ `LLM-Gateway-Rust.exe`
-（7,214,888 B）+ `README.md`。主程序与内嵌引擎签名均 `Valid`。
+`deliver\1.1.6-rust\`：`LLMGateway-Setup-1.1.6-rust-x64.exe`（2,421,072 B）+ `LLM-Gateway-Rust.exe`
+（7,214,888 B）+ `README.md`。两个文件 `Get-AuthenticodeSignature` 均 `Valid`。
+
+### 打包流程踩到的坑（重要）
+
+`npx @tauri-apps/cli@2 build` 会**自己重编主程序**（加 `custom-protocol` 特性）、把 bundle 类型写进
+PE 资源、再 makensis 打包 —— 它产出的主程序**没签名**，安装包里嵌的也是这份未签名副本。
+事后单独签 `LLM-Gateway-Rust.exe`，安装包里的副本不会变（这版第一轮就是这样，白签了两次）。
+正确做法已经固化成 `shell\scripts\bundle-signed.ps1`：签主程序 → 用生成的 `installer.nsi`
+重新 makensis → 签安装包 → 换成正式文件名。`out\LLM-Gateway\README.md` 第 5 步写的就是它。
 
 ### 版本号要改两处（这轮踩过）
 

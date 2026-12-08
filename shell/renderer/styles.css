@@ -335,8 +335,8 @@ select.input { cursor: pointer; }
 .acct-card.off { opacity: .55; }
 .acct-card .acct-line1 { display: flex; align-items: center; gap: 8px; }
 .acct-card .acct-line2 { margin-top: 6px; }
-.acct-card .acct-id { width: 120px; }
-.acct-card .acct-src { width: 104px; }
+.acct-card .acct-id { width: 130px; }
+.acct-card .acct-src { width: 118px; }
 .acct-card .acct-val { width: 100%; }
 .acct-card .acct-st { font-size: 11.5px; white-space: nowrap; }
 .acct-card .acct-val-ro { font-size: 11.5px; line-height: 1.5; }
