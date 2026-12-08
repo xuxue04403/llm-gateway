@@ -311,6 +311,37 @@ select.input { cursor: pointer; }
 .tag.info { border-color: #a83220; color: #ffb4a3; background: #2a1512; }
 .tag.purple { border-color: #5b3a91; color: #d5b3ff; background: #21163a; }
 .tag.sm { font-size: 10px; padding: 0 6px; }
+
+/* 分段开关（凭据模式：API Key / 账号池）。
+   用按钮而不是 <select>：两个选项、要一眼看出当前选了哪个，
+   而且切换要能立刻联动下面的区块显隐。 */
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+.seg > button {
+  background: transparent; border: 0; color: var(--text-dim);
+  padding: 5px 13px; font-size: 12px; cursor: pointer; font-family: inherit;
+  border-right: 1px solid var(--border);
+}
+.seg > button:last-child { border-right: 0; }
+.seg > button:hover:not(:disabled):not(.on) { background: var(--panel-2); color: var(--text); }
+.seg > button.on { background: var(--accent-dim); color: #fff; }
+.seg > button:disabled { opacity: .38; cursor: not-allowed; }
+
+/* 账号池：**卡片**而不是表格。
+   抽屉宽度是 clamp(560px, 46vw, 1040px)，最窄 560 —— 六列表格会把「凭据值」
+   挤成一条缝（实测 authFile 路径只剩 "C:/Users/xuexu/Appl"）。改成两行卡片后
+   任意宽度都能读清：第一行是身份与操作，第二行整行放凭据。 */
+.acct-list { display: flex; flex-direction: column; gap: 8px; max-height: 300px; overflow-y: auto; }
+.acct-card { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: var(--panel-2); }
+.acct-card.off { opacity: .55; }
+.acct-card .acct-line1 { display: flex; align-items: center; gap: 8px; }
+.acct-card .acct-line2 { margin-top: 6px; }
+.acct-card .acct-id { width: 120px; }
+.acct-card .acct-src { width: 104px; }
+.acct-card .acct-val { width: 100%; }
+.acct-card .acct-st { font-size: 11.5px; white-space: nowrap; }
+.acct-card .acct-val-ro { font-size: 11.5px; line-height: 1.5; }
+.acct-card .acct-path { display: block; font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); word-break: break-all; }
+
 /* 「模型总览」里排在最前、且**该优先级层只有它一家**的提供方 —— 也就是一定会被先试的那个。
    刻意只用左边框加一道竖线（而不是整块高亮）：这一列的用处是快速扫读顺序，
    整块高亮会把"顺序"这个主要信息淹掉。同级多家时不加（层内轮转，谁先试不确定）。 */

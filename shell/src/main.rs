@@ -30,6 +30,7 @@ mod settings;
 mod testtmp;
 mod usage;
 mod validate;
+mod wblogin;
 mod writers;
 
 use ipc::{AppState, Shared, APP_NAME, VERSION};
@@ -293,6 +294,11 @@ fn main() {
             ipc::cfg_import_file,
             ipc::cfg_export,
             ipc::cfg_generate_key,
+            ipc::open_url,
+            ipc::wb_login_start,
+            ipc::wb_login_poll,
+            ipc::wb_login_account,
+            ipc::wb_login_finish,
         ])
         .run(tauri::generate_context!())
         .expect("Tauri 应用启动失败");

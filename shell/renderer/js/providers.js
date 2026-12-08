@@ -12,6 +12,18 @@ let pendingNewIndex = -1;
 // 否则会把上一轮的结果写进新弹窗的表格里（实测：A 弹窗的 11111/22222 显示在了 B 弹窗里）。
 let livePickerToken = null;
 
+// 编辑抽屉里的「凭据模式」与账号池工作副本。
+//   credMode = 'key'      → 用上面的 API Key 文本框（可多行 = 多把 Key 轮换）
+//   credMode = 'accounts' → 用账号池表格（目前只对 workbuddy 开放）
+// 两者互斥：切换模式不销毁另一边的数据，只是保存时按模式二选一写回，
+// 这样用户来回切不会丢已经填好的 Key 或账号。
+let credMode = 'key';
+let editorAccounts = [];
+// 账号池状态快照（/health.accounts），按 "provider#account" 索引
+let acctStatusMap = {};
+// 扫码登录会话（同一时刻只允许一个）
+let wbLoginSession = null;
+
 /* ==================== 列表 ==================== */
 
 function filteredProviders() {
@@ -357,8 +369,29 @@ function openEditor(i) {
         <span class="hint">同一家供应商的其它地址（镜像站/另一区域）。失败会自动切换，连续失败 2 次或遇到 429 会冷却 1–2 分钟后再回到首选。</span>
       </div>
 
-      <label>API Key</label>
+      <label>鉴权方式</label>
       <div class="field" style="align-items:flex-start;">
+        <select class="input" id="edAuth">
+          <option value="">普通 API Key</option>
+          <option value="workbuddy">workbuddy（WorkBuddy / CodeBuddy 账号，可扫码登录）</option>
+          <option value="codex">codex（用 Codex 桌面版/CLI 的订阅凭据，自动刷新）</option>
+          <option value="freebuff">freebuff（用 Codebuff CLI 的免费登录态，自动开会话）</option>
+        </select>
+        <span class="hint">选 <b>workbuddy</b> 后可以切到「账号池」扫码登录多个账号；
+          选 <b>codex</b> / <b>freebuff</b> 时凭据从本机已登录的程序里自动读取，Key 栏留空即可。</span>
+      </div>
+
+      <label>凭据方式</label>
+      <div class="field" style="align-items:flex-start;">
+        <div class="seg" id="edCredMode">
+          <button type="button" data-mode="key">API Key</button>
+          <button type="button" data-mode="accounts">账号池</button>
+        </div>
+        <span class="hint" id="edCredModeHint"></span>
+      </div>
+
+      <label id="edKeyLabel">API Key</label>
+      <div class="field" id="edKeyRow" style="align-items:flex-start;">
         <textarea class="code" id="edKeys" rows="3" placeholder="每行一把；第 1 行为主 Key，填 ≥2 把自动轮换（额度耗尽/失效/限流换下一把）">${esc(keys)}</textarea>
       </div>
 
@@ -370,6 +403,24 @@ function openEditor(i) {
 
       <label>启用</label>
       <div class="field"><label class="switch"><input type="checkbox" id="edEnabled" ${p.enabled === false ? '' : 'checked'} /><span></span></label></div>
+    </div>
+
+    <div id="edAcctSection" class="hidden">
+      <h4 class="section-title"><span style="white-space:nowrap">账号池</span>
+        <span class="hint">多个账号自动轮换；额度耗尽 / 失效 / 限流换下一个，全部冷却时跳过这家</span>
+      </h4>
+      <div class="row-inline" style="margin-bottom:8px;">
+        <button class="btn btn-sm btn-primary" id="edAcctScan">🔑 扫码登录</button>
+        <button class="btn btn-sm" id="edAcctAdd">＋ 手动添加</button>
+        <button class="btn btn-sm btn-ghost" id="edAcctRefresh">🔄 刷新状态</button>
+        <span class="hint" id="edAcctCount"></span>
+      </div>
+      <div id="edAcctLoginBox" class="hidden" style="margin-bottom:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg-2);">
+        <span class="hint" id="edAcctLoginHint"></span>
+      </div>
+      <div class="acct-list" id="edAcctList"></div>
+      <p class="hint" style="margin-top:6px;">扫码登录会把凭据存到
+        <code>data\\workbuddy-auth\\&lt;供应商&gt;-&lt;账号&gt;.json</code>，与桌面 App 自己的登录态互不影响。</p>
     </div>
 
     <h4 class="section-title">模型映射
@@ -442,29 +493,6 @@ function openEditor(i) {
         <div class="field" style="align-items:flex-start;">
           <textarea class="code" id="edHeaders" rows="3" placeholder="${attr(HEADER_PLACEHOLDER)}">${esc(headersText)}</textarea>
         </div>
-
-        <label>鉴权方式</label>
-        <div class="field">
-          <select class="input" id="edAuth">
-            <option value="">普通 API Key</option>
-            <option value="workbuddy">workbuddy（用桌面客户端凭据，自动刷新）</option>
-            <option value="codex">codex（用 Codex 桌面版/CLI 的订阅凭据，自动刷新）</option>
-            <option value="freebuff">freebuff（用 Codebuff CLI 的免费登录态，自动开会话）</option>
-          </select>
-          <span class="hint">选 workbuddy 后 Key 栏可留空，凭据按平台默认位置自动发现</span>
-          <span class="hint">选 <b>codex</b> 后 Key 栏留空即可 —— 凭据从 <code>$CODEX_HOME/auth.json</code>（或 <code>~/.codex/auth.json</code>）读取，
-            适用于 ChatGPT Plus/Pro 订阅的 Codex 后端。此时 baseURL 填 <code>https://chatgpt.com/backend-api/codex</code>、
-            协议选 <code>openai-responses</code>（这两项网关会按 codex 自动兜底，但填上更直观）</span>
-          <span class="hint">选 <b>freebuff</b> 后 Key 栏留空即可 —— 凭据从 <code>~/.config/manicode/credentials.json</code>
-            （Codebuff CLI 登录时写入）读取，也可直接用 <code>FREEBUFF_TOKEN</code> 环境变量覆盖。
-            baseURL 填 <code>https://www.codebuff.com</code>（填 <code>…/api/v1</code> 也认），协议保持 <code>openai-chat</code>。
-            <b>注意</b>：免费车道一个账号同时只能开一个会话，别和别的 Freebuff 客户端同时用；每日额度按 freebucks 计。</span>
-        </div>
-
-        <label>账户池</label>
-        <div class="field" style="align-items:flex-start;">
-          <textarea class="code" id="edAccounts" rows="4" placeholder='[ { "id": "acct1", "apiKey": "sk-..." }, { "id": "acct2", "authFile": "C:\\...\\workbuddy-desktop.info" } ]'>${esc(accountsText)}</textarea>
-        </div>
       </div>
       <p class="hint">可用兼容开关：${QT_KNOWN.map((q) => `<code>${q}</code>`).join(' ')}</p>
     </details>
@@ -504,20 +532,389 @@ function openEditor(i) {
   });
   // ⚠ 用了"凭据不在配置里"的鉴权方式时，**自动展开**高级字段。
   //
-  // 「鉴权方式」下拉在折叠的 <details> 里（它平时是高级设置）。但 codex / workbuddy
-  // 这类供应商**整个凭据来源都由这个下拉决定** —— 折起来的话，用户看到一条
-  // 空着 API Key 的配置，却找不到该在哪里选鉴权方式（实测反馈：
-  // 截图里只有 ID/Base URL/API Key/优先级，然后就被校验拦住说"请至少填一把 API Key"）。
+  // 「鉴权方式」已经挪到主表单（不再是折叠区），这里保留展开逻辑只是为了让
+  // 协议/超时这类字段也一起露出来 —— 选了这些鉴权方式的人一般都要顺手调它们。
   if (p.auth === 'codex' || p.auth === 'workbuddy' || p.auth === 'freebuff') {
     const adv = $('#editorDrawer').querySelector('details.adv');
     if (adv) adv.open = true;
   }
 
+  // ── 凭据模式与账号池 ──
+  // 已有 accounts[] → 账号池模式；否则 Key 模式。用户显式保存过的模式就是配置里的样子，
+  // 不额外存一个"模式"字段（引擎侧也不认这种字段）。
+  editorAccounts = Array.isArray(p.accounts) ? JSON.parse(JSON.stringify(p.accounts)) : [];
+  credMode = editorAccounts.length ? 'accounts' : 'key';
+  syncCredModeUi();
+
   renderEditorModels(models);
   wireEditor();
+  wireCredMode();
+  renderAccountRows();
   $('#editorMask').classList.remove('hidden');
   $('#editorDrawer').classList.remove('hidden');
 }
+
+/* ==================== 凭据模式 / 账号池 ==================== */
+
+// 账号池对**所有**供应商可用：引擎的 credentials_of 对 accounts[] 是通用的，
+// 每家都能配多个账号轮换。只有「扫码登录」是 workbuddy 专属（它的凭据来自
+// 桌面客户端的登录态，其它家没有这种协议）。
+function accountsAllowed() {
+  return true;
+}
+
+// 扫码登录只认 workbuddy：codex / freebuff 的凭据来自本机已登录的程序，
+// 没有扫码接口；普通供应商只有 API Key。
+function scanAllowed() {
+  return ($('#edAuth') || {}).value === 'workbuddy';
+}
+
+function syncCredModeUi() {
+  const seg = $('#edCredMode');
+  if (!seg) return;
+  seg.querySelectorAll('button[data-mode]').forEach((b) => {
+    b.classList.toggle('on', b.dataset.mode === credMode);
+    b.disabled = false;
+  });
+  const hint = $('#edCredModeHint');
+  if (hint) {
+    hint.textContent = scanAllowed()
+      ? '按账号数量选：单账号用 Key 模式；多账号（尤其要扫码登录）用账号池模式'
+      : '按账号数量选：单账号用 Key 模式；多账号用账号池模式（手动添加，扫码登录只支持 workbuddy）';
+  }
+  // 账号池模式 → 隐藏 Key 行；Key 模式 → 隐藏账号池区块
+  const isAcct = credMode === 'accounts';
+  ['#edKeyLabel', '#edKeyRow'].forEach((sel) => {
+    const el = $(sel);
+    if (el) el.classList.toggle('hidden', isAcct);
+  });
+  const sec = $('#edAcctSection');
+  if (sec) sec.classList.toggle('hidden', !isAcct);
+  const scan = $('#edAcctScan');
+  if (scan) scan.classList.toggle('hidden', !scanAllowed());
+}
+
+function wireCredMode() {
+  const seg = $('#edCredMode');
+  if (!seg) return;
+  seg.querySelectorAll('button[data-mode]').forEach((b) => {
+    b.addEventListener('click', () => {
+      if (b.disabled) return;
+      credMode = b.dataset.mode;
+      syncCredModeUi();
+    });
+  });
+  // 切换鉴权方式时重新评估账号池可用性
+  const auth = $('#edAuth');
+  if (auth) auth.addEventListener('change', () => syncCredModeUi());
+  const add = $('#edAcctAdd');
+  if (add) add.addEventListener('click', () => {
+    editorAccounts.push({ id: nextAcctId(), source: scanAllowed() ? 'scan' : 'apiKey', enabled: true });
+    renderAccountRows();
+  });
+  const scan = $('#edAcctScan');
+  if (scan) scan.addEventListener('click', () => startScanLogin());
+  const refresh = $('#edAcctRefresh');
+  if (refresh) refresh.addEventListener('click', () => refreshAcctStatus(true));
+  refreshAcctStatus(false);
+}
+
+function nextAcctId() {
+  const used = new Set(editorAccounts.map((a) => String(a.id || '')));
+  let i = editorAccounts.length + 1;
+  while (used.has('acct' + i)) i++;
+  return 'acct' + i;
+}
+
+// 一条 accounts[] 条目 → {source, value}。source 决定卡片里「凭据」那一行显示什么。
+function acctSourceOf(a) {
+  if (a.source === 'apiKey' || a.source === 'authFile' || a.source === 'scan') return a.source;
+  if (a.apiKey) return 'apiKey';
+  if (a.authFile && String(a.authFile).indexOf('workbuddy-auth') >= 0) return 'scan';
+  if (a.authFile) return 'authFile';
+  return scanAllowed() ? 'scan' : 'apiKey'; // 空条目：workbuddy 当"待扫码"，其它当"待填 Key"
+}
+
+function cooldownTextOf(row) {
+  if (!row) return '';
+  if (row.state === 'ok' || !row.state) return '';
+  const kind = {
+    credit: '额度耗尽', auth: '鉴权失败', rate: '限流', network: '网络异常', restricted: '账号受限',
+  }[row.state] || row.state;
+  const ms = Number(row.remainMs || 0);
+  if (ms <= 0) return kind;
+  const min = Math.ceil(ms / 60000);
+  return kind + ' · 剩 ' + (min >= 60 ? Math.round(min / 60) + ' 小时' : min + ' 分钟');
+}
+
+function renderAccountRows() {
+  const box = $('#edAcctList');
+  if (!box) return;
+  if (!editorAccounts.length) {
+    box.innerHTML = '<div class="hint" style="padding:16px 10px;text-align:center;border:1px dashed var(--border);border-radius:8px;">'
+      + (scanAllowed()
+        ? '还没有账号。点「🔑 扫码登录」用手机扫码 / 短信添加第一个账号。'
+        : '还没有账号。点「＋ 手动添加」把每把 Key 配成一个账号。')
+      + '</div>';
+  } else {
+    box.innerHTML = editorAccounts.map((a, i) => {
+      const src = acctSourceOf(a);
+      const pid = ($('#edId') || {}).value || '';
+      const st = acctStatusMap[pid + '#' + String(a.id || '')] || null;
+      const cool = cooldownTextOf(st);
+      const tag = a.enabled === false
+        ? '<span class="tag">已停用</span>'
+        : (cool ? '<span class="tag warn">冷却</span> <span class="hint">' + esc(cool) + '</span>'
+          : '<span class="tag ok">可用</span>');
+      // 账号池是**卡片**不是表格：抽屉最窄只有 560px，六列表格会把凭据值挤成看不清的一条
+      //（实测截图里 authFile 路径只剩 "C:/Users/xuexu/Appl"）。
+      let line2;
+      if (src === 'scan') {
+        const when = a.expiresAt ? new Date(Number(a.expiresAt)).toLocaleString() : '';
+        line2 = '<div class="acct-val-ro">'
+          + (a.nickname ? '已登录 · ' + esc(a.nickname) : '已登录')
+          + (when ? ' · 到期 ' + esc(when) : '')
+          + '<span class="acct-path">' + esc(a.authFile || '') + '</span></div>';
+      } else {
+        line2 = '<input class="input acct-val" data-i="' + i + '" value="' + attr(a.apiKey || a.authFile || '') + '" '
+          + 'placeholder="' + (src === 'apiKey' ? 'sk-…（多把 Key 也可以在 Key 模式里每行一把批量填）' : 'C:\\…\\workbuddy-desktop.info') + '" />';
+      }
+      return '<div class="acct-card' + (a.enabled === false ? ' off' : '') + '" data-i="' + i + '">'
+        + '<div class="acct-line1">'
+        + '<label class="switch" title="取消勾选后该账号不参与调度，但配置保留"><input type="checkbox" data-act="en" data-i="' + i + '" '
+        + (a.enabled === false ? '' : 'checked') + ' /><span></span></label>'
+        + '<input class="input acct-id" data-act="id" data-i="' + i + '" value="' + attr(a.id || '') + '" title="账号 ID（同一家供应商内唯一）" />'
+        + '<select class="input acct-src" data-act="src" data-i="' + i + '">'
+        + (scanAllowed() ? '<option value="scan"' + (src === 'scan' ? ' selected' : '') + '>扫码登录</option>' : '')
+        + '<option value="authFile"' + (src === 'authFile' ? ' selected' : '') + '>本地文件</option>'
+        + '<option value="apiKey"' + (src === 'apiKey' ? ' selected' : '') + '>API Key</option>'
+        + '</select>'
+        + '<span class="acct-st">' + tag + '</span>'
+        + '<span class="spacer"></span>'
+        + (src === 'scan' ? '<button class="btn btn-sm btn-ghost" data-act="scan" data-i="' + i + '" title="重新扫码登录">🔑</button>' : '')
+        + '<button class="btn btn-sm btn-ghost" data-act="up" data-i="' + i + '" title="上移（越靠前越先被调度）">▲</button>'
+        + '<button class="btn btn-sm btn-ghost" data-act="down" data-i="' + i + '" title="下移">▼</button>'
+        + '<button class="btn btn-sm btn-ghost" data-act="del" data-i="' + i + '" title="删除">✕</button>'
+        + '</div>'
+        + '<div class="acct-line2">' + line2 + '</div>'
+        + '</div>';
+    }).join('');
+  }
+  const cnt = $('#edAcctCount');
+  if (cnt) cnt.textContent = editorAccounts.length ? '共 ' + editorAccounts.length + ' 个账号' : '';
+  wireAccountRows();
+}
+
+function wireAccountRows() {
+  const body = $('#edAcctList');
+  if (!body) return;
+  body.querySelectorAll('input[data-act="id"]').forEach((el) => {
+    el.addEventListener('input', () => {
+      const i = Number(el.dataset.i);
+      if (!editorAccounts[i]) return;
+      editorAccounts[i].id = el.value.trim();
+      // ID 改了要重算状态标签（冷却状态是按 ID 缓存的）—— 轻量处理，失焦时再刷
+    });
+  });
+  body.querySelectorAll('input.acct-val').forEach((el) => {
+    el.addEventListener('input', () => {
+      const i = Number(el.dataset.i);
+      if (!editorAccounts[i]) return;
+      const a = editorAccounts[i];
+      if (acctSourceOf(a) === 'apiKey') a.apiKey = el.value.trim();
+      else a.authFile = el.value.trim();
+    });
+  });
+  body.querySelectorAll('input[data-act="en"]').forEach((el) => {
+    el.addEventListener('change', () => {
+      const i = Number(el.dataset.i);
+      if (!editorAccounts[i]) return;
+      editorAccounts[i].enabled = el.checked;
+      renderAccountRows();
+    });
+  });
+  body.querySelectorAll('select[data-act="src"]').forEach((el) => {
+    el.addEventListener('change', () => {
+      const i = Number(el.dataset.i);
+      const a = editorAccounts[i];
+      if (!a) return;
+      const src = el.value;
+      a.source = src;
+      // 换来源时清掉另一边的值，避免"看着是 API Key、其实还带着 authFile"
+      if (src === 'apiKey') { delete a.authFile; if (!a.apiKey) a.apiKey = ''; }
+      else if (src === 'authFile') { delete a.apiKey; if (!a.authFile) a.authFile = ''; }
+      else { delete a.apiKey; }
+      renderAccountRows();
+    });
+  });
+  body.querySelectorAll('button[data-act]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const i = Number(btn.dataset.i);
+      const act = btn.dataset.act;
+      if (!editorAccounts[i]) return;
+      if (act === 'del') editorAccounts.splice(i, 1);
+      else if (act === 'up' && i > 0) {
+        const t = editorAccounts[i - 1];
+        editorAccounts[i - 1] = editorAccounts[i];
+        editorAccounts[i] = t;
+      } else if (act === 'down' && i < editorAccounts.length - 1) {
+        const t = editorAccounts[i + 1];
+        editorAccounts[i + 1] = editorAccounts[i];
+        editorAccounts[i] = t;
+      } else if (act === 'scan') {
+        startScanLogin(i);
+        return;
+      }
+      renderAccountRows();
+    });
+  });
+}
+
+// 拉一次 /health 把账号冷却状态填进表格。silent=true 时失败不弹提示。
+async function refreshAcctStatus(silent) {
+  let rows = [];
+  try {
+    const h = await window.lgw.gwHealth();
+    if (h && h.ok && Array.isArray(h.accounts)) rows = h.accounts;
+  } catch (_) { /* 引擎没起来就没有状态，表格显示"可用"即可 */ }
+  acctStatusMap = {};
+  for (const r of rows) {
+    if (r && r.provider && r.id) acctStatusMap[r.provider + '#' + r.id] = r;
+  }
+  if ($('#edAcctList')) renderAccountRows();
+  if (!silent && !rows.length) return;
+}
+
+/* ==================== 扫码登录 ==================== */
+
+const WB_LOGIN_STAGES = { login: '等待扫码 / 短信验证', account: '正在获取账号信息' };
+
+function stopWbLogin() {
+  if (wbLoginSession && wbLoginSession.timer) clearInterval(wbLoginSession.timer);
+  wbLoginSession = null;
+}
+
+function setWbLoginHint(text, kind) {
+  const el = $('#edAcctLoginHint');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'hint' + (kind === 'err' ? ' guard' : '');
+  if (kind === 'err') el.style.color = '#ff9a9a';
+  else el.style.color = '';
+}
+
+async function startScanLogin(editIndex) {
+  const provider = ($('#edId') || {}).value || '';
+  if (!provider) {
+    toast('先填供应商 ID 再扫码登录', 'warn', 4000);
+    return;
+  }
+  if (($('#edAuth') || {}).value !== 'workbuddy') {
+    toast('扫码登录只对 workbuddy 鉴权有效，请先在「鉴权方式」里选 workbuddy', 'warn', 5000);
+    return;
+  }
+  stopWbLogin();
+  const box = $('#edAcctLoginBox');
+  if (box) box.classList.remove('hidden');
+  setWbLoginHint('正在申请登录地址…');
+  const r = await window.lgw.wbLoginStart(provider);
+  if (!r || !r.ok) {
+    setWbLoginHint((r && r.error) || '申请登录地址失败', 'err');
+    toast((r && r.error) || '申请登录地址失败', 'err', 6000);
+    return;
+  }
+  // 直接打开系统浏览器：上游登录页自带二维码，用户扫码 / 短信验证即可
+  const opened = await window.lgw.openUrl(r.authUrl);
+  if (!opened || !opened.ok) {
+    setWbLoginHint('打开浏览器失败，请手动复制这个地址：' + r.authUrl, 'err');
+    return;
+  }
+  setWbLoginHint('已在浏览器打开登录页，请扫码或短信验证…（最多等 5 分钟）');
+  const deadline = Date.now() + Number(r.timeoutMs || 300000);
+  wbLoginSession = {
+    provider: provider,
+    state: r.state,
+    stage: 'login',
+    token: null,
+    editIndex: Number.isInteger(editIndex) ? editIndex : -1,
+    startedAt: Date.now(),
+    deadline: deadline,
+  };
+  wbLoginSession.timer = setInterval(wbLoginTick, 1000);
+}
+
+async function wbLoginTick() {
+  const s = wbLoginSession;
+  if (!s) return;
+  if (Date.now() > s.deadline) {
+    stopWbLogin();
+    setWbLoginHint('登录超时（5 分钟）。可以点「🔑 扫码登录」重试。', 'err');
+    return;
+  }
+  try {
+    if (s.stage === 'login') {
+      const r = await window.lgw.wbLoginPoll(s.provider, s.state);
+      if (!r || !r.ok) {
+        stopWbLogin();
+        setWbLoginHint((r && r.error) || '轮询失败', 'err');
+        return;
+      }
+      if (!r.done) return;
+      s.token = r.token;
+      s.stage = 'account';
+      setWbLoginHint(WB_LOGIN_STAGES.account);
+      return;
+    }
+    // stage === 'account'
+    const r = await window.lgw.wbLoginAccount(s.provider, s.state, s.token.accessToken, s.token.domain || '');
+    if (!r || !r.ok) {
+      stopWbLogin();
+      setWbLoginHint((r && r.error) || '获取账号信息失败', 'err');
+      return;
+    }
+    if (!r.done) return;
+    await finishWbLogin(s, r.account);
+  } catch (e) {
+    stopWbLogin();
+    setWbLoginHint('登录过程出错：' + ((e && e.message) || e), 'err');
+  }
+}
+
+async function finishWbLogin(s, account) {
+  stopWbLogin();
+  const nickname = (account && account.nickname) || '';
+  // 账号 ID：优先用昵称（可读），重名加序号
+  let id = String(nickname || (account && account.uid) || '').trim() || nextAcctId();
+  const used = new Set(editorAccounts.map((a) => String(a.id || '')));
+  if (used.has(id)) {
+    let n = 2;
+    while (used.has(id + n)) n++;
+    id = id + n;
+  }
+  const r = await window.lgw.wbLoginFinish(s.provider, id, s.token, account || {});
+  if (!r || !r.ok) {
+    setWbLoginHint((r && r.error) || '保存凭据失败', 'err');
+    return;
+  }
+  const entry = {
+    id: id,
+    source: 'scan',
+    authFile: r.path,
+    enabled: true,
+    nickname: nickname || '',
+    uid: (account && account.uid) || '',
+    expiresAt: (r.account && r.account.expiresAt) || s.token.expiresAt || 0,
+  };
+  if (s.editIndex >= 0 && editorAccounts[s.editIndex]) {
+    editorAccounts[s.editIndex] = Object.assign({}, editorAccounts[s.editIndex], entry);
+  } else {
+    editorAccounts.push(entry);
+  }
+  renderAccountRows();
+  setWbLoginHint('已添加账号「' + id + '」' + (nickname ? '（' + nickname + '）' : '') + '，记得点「应用」保存供应商配置');
+  toast('扫码登录成功：' + id, 'ok', 4000);
+}
+
 
 function closeEditor() {
   // 「取消」时把"刚添加、还没应用过"的那条回滚掉（见 pendingNewIndex 的说明）。
@@ -1154,11 +1551,9 @@ function applyEditor() {
   //（实测 2026-10-09：面板报「请至少填一把 API Key」）。
   // 判据必须是个集合：加新鉴权方式时同步加进来。
   const CREDENTIAL_FREE_AUTH = ['workbuddy', 'codex', 'freebuff'];
-  if (keys.length === 0 && !CREDENTIAL_FREE_AUTH.includes(auth)) {
-    const accountsRaw = $('#edAccounts').value.trim();
-    if (!accountsRaw) {
-      return fail('请至少填一把 API Key（或选择 workbuddy / codex / freebuff 鉴权，或填账户池）');
-    }
+  // 账号池模式下凭据在 accounts[] 里，不在 Key 框里 —— 不能再按 keys.length 拦。
+  if (keys.length === 0 && !CREDENTIAL_FREE_AUTH.includes(auth) && credMode !== 'accounts') {
+    return fail('请至少填一把 API Key（或选择 workbuddy / codex / freebuff 鉴权，或切到账号池模式）');
   }
 
   // 高级字段解析
@@ -1181,15 +1576,42 @@ function applyEditor() {
     }
   }
 
+  // 凭据模式：账号池模式**只用**账号池；Key 模式只用 Key。两者互斥写入，
+  // 免得配置里同时留着一把 key 和一堆账号、谁生效说不清。
+  // 账号池对所有供应商都可用（引擎的 accounts[] 是通用机制）；只有扫码登录限 workbuddy。
+  const isAcctMode = credMode === 'accounts';
   let accounts;
-  const acctText = $('#edAccounts').value.trim();
-  if (acctText) {
-    try {
-      accounts = JSON.parse(acctText);
-      if (!Array.isArray(accounts)) return fail('账户池必须是 JSON 数组');
-    } catch (e) {
-      return fail('账户池 JSON 解析失败：' + (e && e.message ? e.message : e));
+  if (isAcctMode) {
+    accounts = [];
+    const seen = new Set();
+    for (let i = 0; i < editorAccounts.length; i++) {
+      const a = editorAccounts[i];
+      const aid = String(a.id || '').trim();
+      if (!aid) return fail('账号池第 ' + (i + 1) + ' 行没有填账号 ID');
+      if (seen.has(aid)) return fail('账号池里账号 ID 重复：' + aid);
+      seen.add(aid);
+      const src = acctSourceOf(a);
+      const out = { id: aid };
+      if (src === 'apiKey') {
+        const v = String(a.apiKey || '').trim();
+        if (!v) return fail('账号「' + aid + '」的凭据来源是 API Key，但值是空的');
+        out.apiKey = v;
+      } else {
+        // authFile / scan 都落到 authFile：引擎侧 workbuddy 只认文件路径
+        const v = String(a.authFile || '').trim();
+        if (!v) return fail('账号「' + aid + '」还没有凭据 —— 点「🔑 扫码登录」，或把来源改成「本地文件」填路径');
+        out.authFile = v;
+      }
+      if (a.enabled === false) out.enabled = false;
+      // 扫码带回的可读信息：引擎不认这几个字段，但留着方便用户在配置里认出是哪个账号
+      if (src === 'scan') {
+        if (a.nickname) out.nickname = a.nickname;
+        if (a.uid) out.uid = a.uid;
+        if (a.expiresAt) out.expiresAt = a.expiresAt;
+      }
+      accounts.push(out);
     }
+    if (!accounts.length) return fail('账号池模式下至少要有一个账号');
   }
 
   const timeoutRaw = $('#edTimeout').value.trim();
@@ -1221,7 +1643,12 @@ function applyEditor() {
   next.enabled = $('#edEnabled').checked;
 
   // Key：1 把写 apiKey（兼容旧路径），≥2 把写 apiKeys（账户池轮换）
-  if (keys.length === 1) {
+  if (isAcctMode) {
+    // 账号池模式下 Key 不参与调度（引擎侧 accounts 非空就只用 accounts）。
+    // 留着只会让人以为还在用 Key —— 清掉，配置更诚实。
+    delete next.apiKey;
+    delete next.apiKeys;
+  } else if (keys.length === 1) {
     next.apiKey = keys[0];
     delete next.apiKeys;
   } else if (keys.length > 1) {
@@ -1240,7 +1667,7 @@ function applyEditor() {
   next.models = readEditorModels();
   if (quirks.length) next.quirks = quirks; else delete next.quirks;
   if (headers) next.headers = headers; else delete next.headers;
-  if (accounts) next.accounts = accounts; else delete next.accounts;
+  if (isAcctMode) next.accounts = accounts; else delete next.accounts;
   if (timeoutRaw) next.timeoutMs = timeoutMs; else delete next.timeoutMs;
   const proto = $('#edProtocol').value;
   if (proto) next.protocol = proto; else delete next.protocol;

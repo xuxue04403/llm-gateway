@@ -1226,7 +1226,11 @@ pub fn measure_models(
     log: &dyn Fn(&str),
 ) -> (Vec<Value>, usize) {
     let started = Instant::now();
-    let mut last_req = started - Duration::from_secs(3600);
+    // 哨兵「一小时前」。不能写 `started - Duration`：Instant 的零点在 Windows 上是开机时刻，
+    // 开机不足一小时的机器上这个减法会直接 panic（真机实测过，测速点一下整个 App 崩）。
+    let mut last_req = started
+        .checked_sub(Duration::from_secs(3600))
+        .unwrap_or(started);
     let mut results: Vec<Value> = Vec::new();
     let mut skipped = 0usize;
 

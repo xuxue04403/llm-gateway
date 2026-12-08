@@ -103,6 +103,32 @@
       return call('cfg_export', { suggested: suggested == null ? '' : String(suggested) });
     },
     cfgGenerateKey: function () { return call('cfg_generate_key'); },
+
+    // ── 扫码登录（WorkBuddy / CodeBuddy）──
+    // 拆成四步是因为后端每条命令只发一个请求；轮询节奏由渲染层的 setInterval 控制。
+    openUrl: function (url) { return call('open_url', { url: String(url || '') }); },
+    wbLoginStart: function (provider) {
+      return call('wb_login_start', { provider: String(provider || '') });
+    },
+    wbLoginPoll: function (provider, state) {
+      return call('wb_login_poll', { provider: String(provider || ''), state: String(state || '') });
+    },
+    wbLoginAccount: function (provider, state, accessToken, domain) {
+      return call('wb_login_account', {
+        provider: String(provider || ''),
+        state: String(state || ''),
+        accessToken: String(accessToken || ''),
+        domain: String(domain || ''),
+      });
+    },
+    wbLoginFinish: function (provider, accountId, token, account) {
+      return call('wb_login_finish', {
+        provider: String(provider || ''),
+        accountId: String(accountId || ''),
+        token: token || {},
+        account: account || {},
+      });
+    },
   };
 
   window.lgw = lgw;

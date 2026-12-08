@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const APP_NAME: &str = "LLM Gateway Rust";
-pub const VERSION: &str = "1.1.5-rust";
+pub const VERSION: &str = "1.1.6-rust";
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -1310,6 +1310,128 @@ pub fn cfg_generate_key() -> Value {
     rand::thread_rng().fill_bytes(&mut b);
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     json!({ "ok": true, "key": format!("lgw-{hex}") })
+}
+
+// ── WorkBuddy / CodeBuddy 扫码登录 ──
+//
+// 为什么拆成「每步一个 IPC」而不是在 Rust 里 while 循环 5 分钟：
+// ipc 命令跑在主线程，长阻塞会把整个 WebView 冻住。渲染层用 setInterval 驱动轮询，
+// 每条命令只发 1 个请求（≤20 秒超时）。
+
+/// 取供应商的 baseURL 与网关解析到的代理，供扫码登录用。
+fn login_ctx(app: &AppHandle, provider: &str) -> Result<(String, Option<String>), Value> {
+    let s = st(app)?;
+    let cfg = s.gw.config_object().unwrap_or_else(|| json!({}));
+    let empty = Vec::new();
+    let list = cfg.get("providers").and_then(Value::as_array).unwrap_or(&empty);
+    let p = list
+        .iter()
+        .find(|p| p.get("id").and_then(Value::as_str) == Some(provider))
+        .ok_or_else(|| json!({ "ok": false, "error": format!("找不到供应商 {provider}") }))?;
+    let base = p
+        .get("baseURL")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if base.trim().is_empty() {
+        return Err(json!({
+            "ok": false,
+            "error": "该供应商还没填 Base URL —— 扫码登录要靠它判断是 CodeBuddy（copilot.tencent.com）还是 WorkBuddy（www.workbuddy.ai）"
+        }));
+    }
+    Ok((base, s.gw.resolve_proxy()))
+}
+
+/// ① 申请 state + 登录地址（用户随后在浏览器里扫码 / 短信登录）
+#[tauri::command]
+pub async fn wb_login_start(app: AppHandle, provider: String) -> Value {
+    let (base, proxy) = match login_ctx(&app, &provider) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match crate::wblogin::start(proxy, &base).await {
+        Ok(v) => v,
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// ② 轮询 token（渲染层每秒一次；未扫码时返回 done=false）
+#[tauri::command]
+pub async fn wb_login_poll(app: AppHandle, provider: String, state: String) -> Value {
+    let (base, proxy) = match login_ctx(&app, &provider) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match crate::wblogin::poll_token(proxy, &base, &state).await {
+        Ok(v) => v,
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// ③ 用 token 换账号信息（uid / 昵称 / 企业）
+#[tauri::command]
+pub async fn wb_login_account(
+    app: AppHandle,
+    provider: String,
+    state: String,
+    access_token: String,
+    domain: Option<String>,
+) -> Value {
+    let (base, proxy) = match login_ctx(&app, &provider) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match crate::wblogin::account(
+        proxy,
+        &base,
+        &state,
+        &access_token,
+        domain.as_deref().unwrap_or(""),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// ④ 凭据落盘 → `<data_dir>\workbuddy-auth\<provider>-<acct>.json`（引擎 own_path 认这个位置）
+#[tauri::command]
+pub fn wb_login_finish(
+    app: AppHandle,
+    provider: String,
+    account_id: String,
+    token: Value,
+    account: Value,
+) -> Value {
+    let s = match st(&app) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    match crate::wblogin::save_credential(&s.data_dir, &provider, &account_id, &token, &account) {
+        Ok(v) => {
+            s.log.info(format!(
+                "扫码登录成功：{provider}/{account_id} → {}",
+                v.get("path").and_then(Value::as_str).unwrap_or("")
+            ));
+            v
+        }
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// 用系统浏览器打开登录页（只允许 http(s)，防止渲染层被注入后拿它当命令执行器）
+#[tauri::command]
+pub fn open_url(app: AppHandle, url: String) -> Value {
+    use tauri_plugin_opener::OpenerExt;
+    let u = url.trim();
+    if !(u.starts_with("https://") || u.starts_with("http://")) {
+        return json!({ "ok": false, "error": "只允许打开 http(s) 地址" });
+    }
+    match app.opener().open_url(u.to_string(), None::<&str>) {
+        Ok(_) => json!({ "ok": true }),
+        Err(e) => json!({ "ok": false, "error": format!("打开浏览器失败：{e}") }),
+    }
 }
 
 fn rand_suffix() -> String {

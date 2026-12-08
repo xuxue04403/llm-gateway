@@ -3,9 +3,49 @@
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
 > 产出可运行的 **1.1.3-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-08 17:53
+> 最后更新：2026-12-08 22:41
 
-## ⏸ 2026-12-08 18:00 下班暂停点
+## ✅ 1.1.6 交付（2026-12-08 22:40）
+
+**用户要求**（22:04）：「首先所有这些功能我需要可视化配置，而不是写json！另外 workbuddy 账号登录支持扫码，
+支持手机短信，就是不支持用户名密码登录」→ 账号池必须做成可视化界面，且要能扫码登录。
+
+### 做了什么
+
+| 项 | 位置 | 状态 |
+| --- | --- | --- |
+| 扫码登录协议（state → token 轮询 → account → 落盘） | `shell\src\wblogin.rs`（502 行，7 个单测） | ✅ 真机拿到二维码与登录链接 |
+| 4 个 IPC（`wb_login_start/poll/account/finish`）+ `open_url` | `shell\src\ipc.rs`、`shell\src\main.rs` 注册 | ✅ |
+| bridge 方法（`wbLoginStart/Poll/Account/Finish`、`openUrl`） | `shell\renderer\js\tauri-bridge.js` | ✅ |
+| 凭据方式分段开关（Key / 账号池） | `shell\renderer\js\providers.js` | ✅ |
+| 账号池表格（启用/ID/来源/值/状态/上移下移删除） | 同上，`renderAccountRows` | ✅ |
+| 扫码登录弹窗（二维码 + 打开登录页 + 1s 轮询） | 同上，`startScanLogin` | ✅ |
+| 刷新状态（读引擎 `/health` 显示真实冷却） | 同上，`refreshAcctStatus` | ✅ |
+| 修 `测速` 崩溃（`Instant - Duration` 在开机<1h 时 panic） | `shell\src\probe.rs:1229` | ✅ 有单测 |
+
+引擎侧**零改动**：账号池能力（`accounts.rs` 的 `credential → accounts[]/apiKeys[]/apiKey` 三级回退、
+5 类冷却、每请求换号上限 8、`/health` 快照）1.1.5 就有了，这版只是把它接上界面。
+
+### 验证（全绿）
+
+- 引擎 `cargo test --release` → **105 passed**；外壳 `cargo test` → **92 passed**
+- 8 页 smoke（debug 外壳 + CDP）→ 8 个视图全 `active`，`errorCount = 0`
+- 账号池界面实机截图 3 张（`.tmp\acct-shots\`）：1 行 → 手动添加第 2 行 → 来源下拉切换
+- 扫码登录真机：`https://copilot.tencent.com/login?platform=ide&state=…`，二维码正常渲染
+- 免安装版：`1.1.6-rust` 启动 → 引擎就绪（sha256 `c7089450f6e4…`）→ 端口 3091 →
+  `/v1/models` **26 个**、`/health.version = 1.1.6-rust`、账号快照 26 条
+
+### 交付物
+
+`deliver\1.1.6-rust\`：`LLMGateway-Setup-1.1.6-rust-x64.exe`（2,420,928 B）+ `LLM-Gateway-Rust.exe`
+（7,214,888 B）+ `README.md`。主程序与内嵌引擎签名均 `Valid`。
+
+### 版本号要改两处（这轮踩过）
+
+`Cargo.toml`（引擎 `/health`）与 `shell\Cargo.toml` + `shell\src\ipc.rs:VERSION`（界面品牌位）。
+只改后者会出现「界面 v1.1.6、引擎 /health 说 1.1.5」的错位。
+
+## ⏸（历史）2026-12-08 18:00 下班暂停点 —— 已在本轮续完
 
 **用户要求**：「18点下班，如果当前任务无法完成，请在18点将任务暂停并记录当前进度，以便后续接着开发」。
 
@@ -16,14 +56,17 @@
 | 供应商拖拽排序 | ✅ **代码写完 + 实机验证通过**（`drag-events` 到达 DOM，数组顺序 `[p-alpha,p-beta,p-gamma,p-delta]` → `[p-beta,p-gamma,p-alpha,p-delta]`，DOM 同步） |
 | dsh-xdpool 优点梳理与集成建议 | ✅ `docs\xdpool-集成分析.md`（147 行） |
 | WorkBuddy 扫码登录协议逆向 | ✅ **完全弄清**，可直接照抄（见下） |
-| 账号池可视化编辑（禁裸 JSON） | ⬜ 未开始，方案已成文 |
+| 账号池可视化编辑（禁裸 JSON） | ✅ **已完成并实机验证**（见上 1.1.6 段） |
 | 引擎侧小改 | `accounts.rs` 加 `MAX_ACCOUNT_SWITCHES=8`；新增 `src\affinity.rs`（sticky 会话亲和 263 行）；`main.rs` 启动打 `HEALTH {json}` |
 | 外壳侧小改 | `main.rs` 关 drag-drop handler + 升级前配置备份；`settings.rs` 持久化写锁；`paths.rs` 根判据修正；`ipc.rs` VERSION→1.1.5-rust；`core.js` 空表保护 |
 | 删除 | 整个 `desktop\`（旧 Electron 外壳，42148 行）、`README-1.1.2.md`、`deliver\1.1.2-rust\README.md`、`shell\dist\index.html`、`docs\外壳Rust化评估.md` |
 
 测试基线（本轮实测全绿）：引擎 **105 passed**、外壳 **85 passed**。
 
-### 下一轮第一件事
+### 下一轮第一件事（已被 1.1.6 覆盖）
+
+下文是暂停时的判断，实际执行时按「可视化配置 + 扫码登录」做的，方案文档见
+`docs\账号池可视化与扫码登录-实现方案.md`。原先记在下面：
 
 直接从 **账号池可视化编辑**（需求 2）开始 —— 拖拽（需求 1）已验收通过，扫码登录（需求 3）方案与真机证据都已备齐。
 
@@ -49,12 +92,12 @@
 | 路径 | 说明 |
 | --- | --- |
 | `D:\IDE\llm-gateway-rust\` | 工程根（独立 git 仓库） |
-| `src\`、`Cargo.toml` | Rust 引擎（2.33 MB，v1.1.3-rust） |
+| `src\`、`Cargo.toml` | Rust 引擎（2.34 MB，v1.1.6-rust） |
 | `shell\` | **Tauri 2 桌面外壳**（当前使用） |
 | ~~`desktop\`~~ | **已于 2026-12-08 删除**（旧 Electron 外壳 42148 行，git 历史里仍可找回） |
 | `runtest\` | mock 上游与测试配置（含真实 key 的配置已 gitignore） |
 | `out\LLM-Gateway\` | **打包前验证目录**：最新免安装程序 + 真实数据；验完才发 `deliver\` |
-| `deliver\1.1.3-rust\` | **交付目录（发布位）**（签名后的**两个** exe + README；二进制不入库） |
+| `deliver\1.1.6-rust\` | **交付目录（发布位，当前版）**：安装包 + 主程序 + README（二进制不入库） |
 
 > 约定：**所有代码、测试与交付物都在 `D:\IDE\llm-gateway-rust\` 之内**。
 > 不要再往 `D:\` 根、`D:\IDE\` 直属或 `%TEMP%` 下建测试目录 —— 2026-12-07 曾散落
