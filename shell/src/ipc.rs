@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const APP_NAME: &str = "LLM Gateway Rust";
-pub const VERSION: &str = "1.1.3-rust";
+pub const VERSION: &str = "1.1.5-rust";
 
 pub struct AppState {
     pub data_dir: PathBuf,

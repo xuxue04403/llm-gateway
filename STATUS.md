@@ -3,7 +3,40 @@
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
 > 产出可运行的 **1.1.3-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-08 10:46
+> 最后更新：2026-12-08 17:53
+
+## ⏸ 2026-12-08 18:00 下班暂停点
+
+**用户要求**：「18点下班，如果当前任务无法完成，请在18点将任务暂停并记录当前进度，以便后续接着开发」。
+
+### 本轮做了什么（未提交，全在工作树里）
+
+| 项 | 状态 |
+| --- | --- |
+| 供应商拖拽排序 | ✅ **代码写完 + 实机验证通过**（`drag-events` 到达 DOM，数组顺序 `[p-alpha,p-beta,p-gamma,p-delta]` → `[p-beta,p-gamma,p-alpha,p-delta]`，DOM 同步） |
+| dsh-xdpool 优点梳理与集成建议 | ✅ `docs\xdpool-集成分析.md`（147 行） |
+| WorkBuddy 扫码登录协议逆向 | ✅ **完全弄清**，可直接照抄（见下） |
+| 账号池可视化编辑（禁裸 JSON） | ⬜ 未开始，方案已成文 |
+| 引擎侧小改 | `accounts.rs` 加 `MAX_ACCOUNT_SWITCHES=8`；新增 `src\affinity.rs`（sticky 会话亲和 263 行）；`main.rs` 启动打 `HEALTH {json}` |
+| 外壳侧小改 | `main.rs` 关 drag-drop handler + 升级前配置备份；`settings.rs` 持久化写锁；`paths.rs` 根判据修正；`ipc.rs` VERSION→1.1.5-rust；`core.js` 空表保护 |
+| 删除 | 整个 `desktop\`（旧 Electron 外壳，42148 行）、`README-1.1.2.md`、`deliver\1.1.2-rust\README.md`、`shell\dist\index.html`、`docs\外壳Rust化评估.md` |
+
+测试基线（本轮实测全绿）：引擎 **105 passed**、外壳 **85 passed**。
+
+### 下一轮第一件事
+
+直接从 **账号池可视化编辑**（需求 2）开始 —— 拖拽（需求 1）已验收通过，扫码登录（需求 3）方案与真机证据都已备齐。
+
+看 `docs\账号池可视化与扫码登录-实现方案.md` —— 里面写清了：
+- **扫码登录的三步协议 + 全部请求头和常量**（`auth/state` → `auth/token` → `login/account`，
+  轮询码 11217/12151，超时 5 分钟，间隔 1 秒），以及「用 CODEBUDDY 档案还是 WORKBUDDY 档案」的判据；
+- 3 条 IPC 的函数签名与「为什么拆成单次轮询」（`ipc.rs` 全是同步 fn，不能 block 5 分钟）；
+- 凭据落盘路径 `data\workbuddy-auth\<provider>-<acct>.json`（复用 `src\workbuddy.rs:372 own_path`）。
+
+### 没有提交的原因
+
+已删除整个 `desktop\` 目录（42k 行），与功能改动混在同一批。下一轮提交时拆成两个 commit：
+①「删除旧 Electron 外壳」；②「拖拽排序 + 引擎/外壳加固」。扫码与账号池可视化做完后再单独一个 commit。
 
 ## 目录
 
@@ -12,7 +45,7 @@
 | `D:\IDE\llm-gateway-rust\` | 工程根（独立 git 仓库） |
 | `src\`、`Cargo.toml` | Rust 引擎（2.33 MB，v1.1.3-rust） |
 | `shell\` | **Tauri 2 桌面外壳**（当前使用） |
-| `desktop\` | 旧 Electron 外壳副本（保留作参考，不再打包） |
+| ~~`desktop\`~~ | **已于 2026-12-08 删除**（旧 Electron 外壳 42148 行，git 历史里仍可找回） |
 | `runtest\` | mock 上游与测试配置（含真实 key 的配置已 gitignore） |
 | `out\LLM-Gateway\` | **打包前验证目录**：最新免安装程序 + 真实数据；验完才发 `deliver\` |
 | `deliver\1.1.3-rust\` | **交付目录（发布位）**（签名后的**两个** exe + README；二进制不入库） |

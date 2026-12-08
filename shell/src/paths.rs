@@ -27,9 +27,11 @@ pub fn app_root() -> PathBuf {
         return exe;
     }
     // 开发形态：<root>/shell/target/debug/xxx.exe 或 <root>/target/release/xxx.exe
+    // 判据是「根 Cargo.toml + shell/Cargo.toml 同时存在」：旧 Electron 目录 desktop/ 已于
+    // 2026-12-08 删除（只保留 1.1.3 的 Tauri 形态），不能再用它当项目根的标志。
     let mut cur = exe.clone();
     for _ in 0..6 {
-        if cur.join("desktop").is_dir() && cur.join("Cargo.toml").is_file() {
+        if cur.join("Cargo.toml").is_file() && cur.join("shell").join("Cargo.toml").is_file() {
             return cur;
         }
         match cur.parent() {
@@ -75,7 +77,7 @@ pub fn resolve_engine() -> Option<PathBuf> {
 /// 渲染层目录（index.html 所在的目录）
 pub fn renderer_dir() -> PathBuf {
     let root = app_root();
-    let d = root.join("desktop").join("renderer");
+    let d = root.join("shell").join("renderer");
     if d.is_dir() {
         return d;
     }

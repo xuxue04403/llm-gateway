@@ -11,7 +11,7 @@ $storeDir = Join-Path $env:LOCALAPPDATA 'llm-gateway-rust-signing'
 $pfx = Join-Path $storeDir 'local-code-signing.pfx'
 $passFile = Join-Path $storeDir 'local-code-signing.pass'
 
-if (-not (Test-Path $pfx)) { throw "找不到签名证书：$pfx（先跑 desktop\scripts\sign-local.ps1 生成一次）" }
+if (-not (Test-Path $pfx)) { throw "找不到签名证书：$pfx（先跑 shell\scripts\sign-local.ps1 生成一次）" }
 if (-not (Test-Path $passFile)) { throw "找不到证书口令：$passFile" }
 $pwdPlain = (Get-Content $passFile -Raw).Trim()
 

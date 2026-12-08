@@ -648,8 +648,8 @@ impl Gateway {
         None
     }
 
-    /// 示例配置三级回退：<data>/gateway/gateway.config.example.json →
-    /// <app_root>/desktop/src/gateway/… → <app_root>/shell/engine/…
+    /// 示例配置回退顺序：<data>/gateway/gateway.config.example.json →
+    /// <app_root>/shell/engine/… → <exe>/resources/…（release 另有内嵌那一份，最先命中）
     pub fn example_text(&self) -> String {
         // release 构建把示例配置嵌进了 exe：这才是"单文件分发"该有的行为，
         // 否则用户删掉安装目录里的 engine\ 就会失去示例。
@@ -660,7 +660,6 @@ impl Gateway {
         }
         let mut cands: Vec<PathBuf> = vec![self.inner.runtime_dir.join("gateway.config.example.json")];
         let root = crate::paths::app_root();
-        cands.push(root.join("desktop").join("src").join("gateway").join("gateway.config.example.json"));
         cands.push(root.join("shell").join("engine").join("gateway.config.example.json"));
         cands.push(crate::paths::exe_dir().join("resources").join("gateway.config.example.json"));
         for c in cands {
@@ -691,28 +690,35 @@ impl Gateway {
         }
     }
 
-    fn backup_config(&self) {
-        let src = &self.inner.config_path;
+    pub fn backup_config(&self) {
+        Self::backup_config_at(&self.inner.data_dir, &self.inner.config_path, "", &|m| self.say(m));
+    }
+
+    /// 配置备份（静态版，供启动时的升级保护复用）：
+    /// copy 到 `<data>/config-backups/gateway.config-{stamp}{tag}.json`，只留最近 5 份。
+    /// tag 形如 "-v1.1.5"（版本戳），调用方传 "" 表示普通备份。
+    pub fn backup_config_at(data_dir: &Path, config_path: &Path, tag: &str, say: &dyn Fn(&str)) {
+        let src = config_path;
         if !src.is_file() {
             return;
         }
-        let dir = self.inner.data_dir.join("config-backups");
+        let dir = data_dir.join("config-backups");
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.say(&format!("备份配置失败（建目录）：{e}"));
+            say(&format!("备份配置失败（建目录）：{e}"));
             return;
         }
         let stamp = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string();
-        let mut target = dir.join(format!("gateway.config-{stamp}.json"));
+        let mut target = dir.join(format!("gateway.config-{stamp}{tag}.json"));
         let mut n = 0;
         while target.exists() && n < 8 {
-            target = dir.join(format!("gateway.config-{stamp}-{n}.json"));
+            target = dir.join(format!("gateway.config-{stamp}{tag}-{n}.json"));
             n += 1;
         }
         if let Err(e) = std::fs::copy(src, &target) {
-            self.say(&format!("备份配置失败：{e}"));
+            say(&format!("备份配置失败：{e}"));
             return;
         }
-        self.say(&format!("已备份配置：{}", target.display()));
+        say(&format!("已备份配置：{}", target.display()));
         // 只留最近 5 份（每份都是明文密钥副本）
         if let Ok(rd) = std::fs::read_dir(&dir) {
             let mut files: Vec<PathBuf> = rd
@@ -984,9 +990,7 @@ impl Gateway {
             return Some(("rust".into(), p, Vec::new(), Vec::new()));
         }
         // 回落 Node：需要 model-gateway.mjs
-        let root = crate::paths::app_root();
         let mjs_cands = [
-            root.join("desktop").join("src").join("gateway").join("model-gateway.mjs"),
             crate::paths::exe_dir().join("resources").join("gateway").join("model-gateway.mjs"),
             self.inner.runtime_dir.join("model-gateway.mjs"),
         ];

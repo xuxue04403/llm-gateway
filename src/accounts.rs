@@ -10,6 +10,10 @@ const ACCOUNT_COOLDOWN: Duration = Duration::from_secs(3600);
 /// 限流冷却：Node 对 429 只做短冷却（上游限流通常是分钟级），用 3600s 会把
 /// "刚恢复的账户"关一小时，反而逼着流量全压到剩余账户上。这里取 120s。
 const RATE_COOLDOWN: Duration = Duration::from_secs(120);
+/// 一次请求内最多换几个账户（借鉴 dsh-xdpool shim 的每请求换号上限 8 次）：
+/// 超过就说明这家整体有问题，再换只是把一次用户请求拖成一次全账户扫描，
+/// 时延不可接受 —— 剩下的账户留给下一个请求（冷却/重试机制会接管）。
+pub const MAX_ACCOUNT_SWITCHES: usize = 8;
 
 #[derive(Debug, Clone)]
 struct Cooldown {

@@ -109,6 +109,23 @@ fn main() {
             let gw = gateway::Gateway::new(data_dir.clone(), log_fn);
 
             // ── 首次运行：导入既有配置（与 Electron 版同源逻辑）──
+            // 升级保护（借鉴 dsh-xdpool）：新版本第一次启动前，把用户现有 gateway.config.json
+            // 备份到 config-backups/（带版本戳），升级覆盖配置出问题时能一键回滚。
+            // 只在配置真实存在时备份（首次安装没有可备份的东西）。
+            {
+                let cfg_path = data_dir.join("gateway.config.json");
+                if cfg_path.is_file() {
+                    let stamp_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+                    let lf2 = log.clone();
+                    let backup_log = move |m: &str| lf2.info(m);
+                    gateway::Gateway::backup_config_at(
+                        &data_dir,
+                        &cfg_path,
+                        &stamp_ver,
+                        &backup_log,
+                    );
+                }
+            }
             let imp = datadir::import_gateway_config(&data_dir);
             if imp.action == "imported" || imp.action == "upgraded" {
                 log.info(format!(
@@ -139,12 +156,20 @@ fn main() {
             // ── 主窗口 ──
             // 尺寸 / 最小尺寸与 Electron 版一致。show:false + 建好就显示：
             // 背景色由渲染层自己的 CSS 决定（styles.css 的 #0f1319），不额外设窗口色。
+            // disable_drag_drop_handler() 是必须的：Tauri 2 默认会注册 wry 的
+            // drag-drop handler（WebView2 里调 RegisterDragDrop），把 HTML5 拖拽事件
+            // 在到达 DOM 之前全部截走 —— 供应商列表的 dragstart/dragover/drop
+            // 因此永远收不到，拖拽排序成了摆设。
+            // 本应用没有任何「从资源管理器拖文件进来」的交互，关掉没有任何损失。
+            // （注意：不是 tauri.conf.json 的 dragDropEnabled —— 那个配置只对
+            //   conf 里声明的窗口生效，本窗口是纯代码创建，只能在这里关。）
             let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title(APP_NAME)
                 .inner_size(1180.0, 780.0)
                 .min_inner_size(940.0, 620.0)
                 .visible(false)
                 .center()
+                .disable_drag_drop_handler()
                 .build()?;
             let _ = win.show();
             let _ = win.set_focus();

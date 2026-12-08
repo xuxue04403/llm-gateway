@@ -53,3 +53,11 @@ probe-mock*.log
 /out/**/*.zip
 /out/**/data/
 
+
+# 本地运行时数据：data/ 是 debug 版启动时自动生成的（含**明文 apiKey** 的 gateway.config.json）
+# 以及引擎 pid / 日志 / 升级前备份。绝不可入库。
+/data/
+
+# 工具产物（代码地图 / 记忆索引），按需保留在本地
+/.dshwolf/
+/.memsearch/

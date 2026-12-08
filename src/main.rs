@@ -6,6 +6,7 @@
 //! 配置路径优先级：--config > DSH_GATEWAY_CONFIG > %APPDATA%\DSHDesktop\gateway.config.json
 
 mod accounts;
+mod affinity;
 mod config;
 mod freebuff;
 mod freebuff_client;
@@ -138,6 +139,10 @@ fn main() {
             std::process::exit(3);
         });
 
+    // 统一 Key 是否已真实配置（≥16 字符且非模板占位）——健康信号用。
+    let key_raw = cfg.api_key.as_deref().unwrap_or("").trim().to_string();
+    let cfg_has_real_key = key_raw.len() >= 16 && key_raw != "dsh-gateway-change-me";
+
     let provider_count = cfg.providers_for_model().len();
     let shared = server::build(cfg);
     let app = server::router(shared);
@@ -155,6 +160,19 @@ fn main() {
         crate::log::log(&format!(
             "监听 http://{addr} ｜GET /health ｜POST /v1/chat/completions ｜POST /v1/messages ｜{provider_count} 个供应商"
         ));
+        // 启动健康信号：一行结构化 JSON，GUI / 故障排查据此判断引擎是否就绪。
+        // ready=true 表示端口已绑定、可以接请求；之后 /health 是持续健康检查。
+        let key_configured = cfg_has_real_key;
+        let healthy_signal = serde_json::json!({
+            "event": "startup_health",
+            "ready": true,
+            "pid": std::process::id(),
+            "addr": addr,
+            "providers": provider_count,
+            "apiKeyConfigured": key_configured,
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        crate::log::log(&format!("HEALTH {healthy_signal}"));
         if let Err(e) = axum::serve(listener, app).await {
             crate::log::log(&format!("服务异常退出：{e}"));
             eprintln!("服务异常退出：{e}");

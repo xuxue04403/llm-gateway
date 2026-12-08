@@ -33,6 +33,8 @@ pub struct App {
     pub cfg: Config,
     pub state: State,
     pub accounts: AccountPool,
+    /// sticky 会话亲和：conversationKey → 上次成功供应商（见 affinity.rs）。
+    pub affinity: crate::affinity::Affinity,
     pub http: reqwest::Client,
     /// 不走代理的客户端。规则 1（单家切直连）靠它原地重试。
     pub http_direct: reqwest::Client,
@@ -208,6 +210,7 @@ pub fn build(cfg: Config) -> Shared {
         cfg,
         state: State::new(),
         accounts: AccountPool::new(),
+        affinity: crate::affinity::Affinity::new(),
         http,
         http_direct,
         proxy_on,
@@ -1039,6 +1042,23 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
             );
         }
     }
+    // ④ sticky 亲和：同一对话尽量固定走上次成功的供应商（软亲和：绑定的家不在
+    //    候选里/熔断中时照常走正常路由，亲和只在"能走"时生效）。
+    //    ⚠ 必须在 roomy **之后**：roomy 是"装不下的靠后"，亲和是"装得下的里挑上次那家"。
+    let conv_key = crate::affinity::conversation_key("anthropic-messages", &body);
+    if !conv_key.is_empty() {
+        if let Some(sticky) = app.affinity.lookup(&conv_key) {
+            if let Some(pos) = candidates.iter().position(|c| c.provider_id == sticky) {
+                if pos > 0 {
+                    candidates.rotate_left(pos);
+                    gwlog!("[route] {req_id} {model}: 会话亲和 → {}（本次优先）", sticky);
+                }
+            } else {
+                // 绑定的供应商已不在候选（配置变了）：解除绑定，走正常路由
+                app.affinity.unbind(&conv_key, &sticky);
+            }
+        }
+    }
     // ② toolLoop：Anthropic 协议进来了同样的死循环也要拦。
     //   这里用 "anthropic-messages" 口径 —— 调用/结果藏在 content 的 tool_use/tool_result 块里。
     if app.cfg.guard_enabled(crate::config::GuardKind::ToolLoop) {
@@ -1108,6 +1128,17 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
             .unwrap_or("openai-chat")
             .eq_ignore_ascii_case("openai-chat");
 
+        // 每请求换号上限：账户再多，一次请求最多试前 8 个（MAX_ACCOUNT_SWITCHES）。
+        if creds.len() > crate::accounts::MAX_ACCOUNT_SWITCHES {
+            gwlog!(
+                "[call] {req_id} {model} {} 账户 {} 个，本请求只试前 {} 个（换号上限）",
+                provider.id,
+                creds.len(),
+                crate::accounts::MAX_ACCOUNT_SWITCHES
+            );
+            creds.truncate(crate::accounts::MAX_ACCOUNT_SWITCHES);
+        }
+
         let mut resp_opt: Option<axum::response::Response> = None;
         let mut account_err: Option<(StatusCode, String)> = None;
         for cred in &creds {
@@ -1140,6 +1171,10 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
             match result {
                 Ok(resp) => {
                     app.state.record_success(&provider.id, &model);
+                    // sticky：这次成功 → 记住这家；失败路径在下面解绑
+                    if !conv_key.is_empty() {
+                        app.affinity.bind(&conv_key, &provider.id);
+                    }
                     gwlog!(
                         "[call] {req_id} {model} {} status=ok stream={} dur={}ms cred={}",
                         provider.id,
@@ -1185,6 +1220,10 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
         }
         if let Some(resp) = resp_opt {
             return resp;
+        }
+        // 这家整体失败（含所有账户冷却）：若亲和绑的是它，解绑 —— 下次回退正常路由
+        if !conv_key.is_empty() {
+            app.affinity.unbind(&conv_key, &provider.id);
         }
         if let Some(e) = account_err {
             gwlog!(
@@ -1905,6 +1944,29 @@ async fn forward_openai(
         }
     }
 
+    // ④ sticky 亲和（在 roomy 与 round-robin 之后 —— 都是"排前排后"的重排，亲和放最后，
+    //   它的优先级最高：同一对话就是要回同一家，除非那家真走不通）。
+    //   round-robin 模式下亲和生效会让轮询失效 —— 这正是预期：round-robin 轮的是
+    //   "没有会话概念的单发请求"，有会话键的请求回同一家。
+    let wire4 = if upstream_path.contains("responses") {
+        "openai-responses"
+    } else {
+        "openai-chat"
+    };
+    let conv_key = crate::affinity::conversation_key(wire4, &body);
+    if !conv_key.is_empty() {
+        if let Some(sticky) = app.affinity.lookup(&conv_key) {
+            if let Some(pos) = candidates.iter().position(|c| c.provider_id == sticky) {
+                if pos > 0 {
+                    candidates.rotate_left(pos);
+                    gwlog!("[route] {req_id} {model}: 会话亲和 → {}（本次优先）", sticky);
+                }
+            } else {
+                app.affinity.unbind(&conv_key, &sticky);
+            }
+        }
+    }
+
     // ② toolLoop：同一批工具调用连着重复 N 轮、结果也一样 → 本地作答，不发给任何上游。
     //   必须在候选循环之前判 —— 目的就是"一次都不发给上游"。
     if app.cfg.guard_enabled(crate::config::GuardKind::ToolLoop) {
@@ -1989,6 +2051,16 @@ async fn forward_openai(
 
         // 账户池轮换：跳过冷却中的账户；整家都冷却则换下一家。
         let mut creds = app.accounts.usable_creds(provider);
+        // 每请求换号上限（MAX_ACCOUNT_SWITCHES=8）：超过就放弃这家，把剩余账户留给下个请求。
+        if creds.len() > crate::accounts::MAX_ACCOUNT_SWITCHES {
+            gwlog!(
+                "[call] {req_id} {model} {} 账户 {} 个，本请求只试前 {} 个（换号上限）",
+                provider.id,
+                creds.len(),
+                crate::accounts::MAX_ACCOUNT_SWITCHES
+            );
+            creds.truncate(crate::accounts::MAX_ACCOUNT_SWITCHES);
+        }
         if creds.is_empty() && !lane {
             gwlog!("provider {} 凭据不可用（全部冷却或未配置）", provider.id);
             continue;
@@ -2206,10 +2278,18 @@ async fn forward_openai(
                 );
                 last = Some(e);
             }
+            // 这家整体失败：若亲和绑的是它，解绑 —— 下次回退正常路由
+            if !conv_key.is_empty() {
+                app.affinity.unbind(&conv_key, &provider.id);
+            }
             continue;
         };
 
         app.state.record_success(&provider.id, &model);
+        // sticky：这次成功 → 记住这家
+        if !conv_key.is_empty() {
+            app.affinity.bind(&conv_key, &provider.id);
+        }
         app.state.requests_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         gwlog!(
             "[call] {req_id} {} {} status=ok stream={} dur={}ms url={} from={}",
@@ -2605,6 +2685,7 @@ mod tests {
             cfg: Config::default(),
             state: State::new(),
             accounts: AccountPool::new(),
+            affinity: crate::affinity::Affinity::new(),
             http: client_builder().build().unwrap(),
             http_direct: client_builder().build().unwrap(),
             proxy_on,

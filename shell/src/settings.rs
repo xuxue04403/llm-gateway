@@ -37,6 +37,10 @@ fn same_type(def: &Value, val: &Value) -> bool {
 pub struct Settings {
     path: PathBuf,
     data: Mutex<Map<String, Value>>,
+    /// 每路径写锁（借鉴 dsh-xdpool withStoreLock）：保证"读快照 → 写 tmp → rename"
+    /// 整个落盘序列串行，两个并发 save 不会交错出半旧半新的文件。
+    /// （Mutex 本身只保护内存 Map，persist 的文件操作在锁外，会交错。）
+    persist_lock: Mutex<()>,
 }
 
 impl Settings {
@@ -82,7 +86,7 @@ impl Settings {
         for (k, v) in unknown {
             data.insert(k, v);
         }
-        Settings { path, data: Mutex::new(data) }
+        Settings { path, data: Mutex::new(data), persist_lock: Mutex::new(()) }
     }
 
     pub fn path(&self) -> &Path {
@@ -135,8 +139,10 @@ impl Settings {
         }
     }
 
-    /// 落盘（原子写：先 tmp 再 rename，半截 JSON 会让下次启动丢全部设置）
+    /// 落盘（原子写：先 tmp 再 rename，半截 JSON 会让下次启动丢全部设置）。
+    /// 整个"读快照→写→rename"序列持有每路径写锁，并发 save 串行化。
     pub fn persist(&self) -> Result<(), String> {
+        let _guard = self.persist_lock.lock().map_err(|_| "persist lock poisoned".to_string())?;
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }

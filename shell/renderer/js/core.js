@@ -154,6 +154,27 @@ async function saveConfig() {
     });
     return false;
   }
+  // 空表保护（借鉴 dsh-xdpool #122）：providers 保存为空集时弹确认，
+  // 避免一次误操作清掉整个供应商/模型清单。
+  try {
+    const parsed = JSON.parse(text);
+    const provs = parsed && Array.isArray(parsed.providers) ? parsed.providers : null;
+    if (provs && provs.length === 0) {
+      const goOn = await new Promise((resolve) => {
+        Modal.open({
+          title: '确认清空供应商清单？',
+          body: `<div class="guard">保存的配置里 <b>providers 为空数组</b>——生效后所有模型都将不可用，
+            且供应商页会显示为空清单。</div>
+            <p class="hint">如果是误操作，请取消并检查配置内容。</p>`,
+          buttons: [
+            { label: '取消', cls: '', onClick: () => resolve(false) },
+            { label: '仍要保存（清空）', cls: 'btn-danger', onClick: () => resolve(true) },
+          ],
+        });
+      });
+      if (!goOn) return false;
+    }
+  } catch (_) { /* JSON 解析失败走 gwValidate 的报错路径，这里不拦 */ }
   const r = await window.lgw.gwSaveConfig(text);
   if (!r.ok) { toast('保存失败：' + r.error, 'err', 9000); return false; }
   LG.dirty = false;
