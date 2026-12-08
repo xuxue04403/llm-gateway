@@ -14,6 +14,9 @@
 首次启动时释放到数据目录的 `engine\` 子目录，之后不再重写（用 sha256 判断是否已是最新）。
 安装包里没有单独的引擎文件 —— 这是 1.1.2 相比早前版本的变化。
 
+> 安装后的目录里可执行文件名是 `llm-gateway-shell.exe`（构建名），快捷方式与窗口标题显示
+> `LLM Gateway Rust`；本目录里改名成 `LLM-Gateway-Rust.exe` 只是发布时好认，两者是同一个程序。
+
 两个 exe 均已用本机自签证书签名（`CN=LLM Gateway Rust (Local Build)`）。
 **仅在本机有效** —— 别的机器没有这张根证书，SmartScreen 仍会提示未知发布者。
 
