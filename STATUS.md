@@ -1,21 +1,21 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.2-rust**。
+> 产出可运行的 **1.1.3-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-08 10:20
+> 最后更新：2026-12-08 10:46
 
 ## 目录
 
 | 路径 | 说明 |
 | --- | --- |
 | `D:\IDE\llm-gateway-rust\` | 工程根（独立 git 仓库） |
-| `src\`、`Cargo.toml` | Rust 引擎（2.17 MB，v1.1.2-rust） |
+| `src\`、`Cargo.toml` | Rust 引擎（2.33 MB，v1.1.3-rust） |
 | `shell\` | **Tauri 2 桌面外壳**（当前使用） |
 | `desktop\` | 旧 Electron 外壳副本（保留作参考，不再打包） |
 | `runtest\` | mock 上游与测试配置（含真实 key 的配置已 gitignore） |
 | `out\LLM-Gateway\` | **打包前验证目录**：最新免安装程序 + 真实数据；验完才发 `deliver\` |
-| `deliver\1.1.2-rust\` | **交付目录（发布位）**（签名后的**两个** exe + README；二进制不入库） |
+| `deliver\1.1.3-rust\` | **交付目录（发布位）**（签名后的**两个** exe + README；二进制不入库） |
 
 > 约定：**所有代码、测试与交付物都在 `D:\IDE\llm-gateway-rust\` 之内**。
 > 不要再往 `D:\` 根、`D:\IDE\` 直属或 `%TEMP%` 下建测试目录 —— 2026-12-07 曾散落
@@ -44,7 +44,7 @@
 | 8 页逐页截图回归（0 JS 异常） | ✅ |
 | 一键写入（dsh / claude-code / codex / opencode / envscript） | ✅ 五目标全部实跑，预览给整份文件 |
 | 连通性测试 / 目录抓取 / 模型列表 / 测速 | ✅ 用本地 mock 验证 |
-| 版本号与品牌区分（1.1.2-rust / Rust 橙 logo） | ✅ |
+| 版本号与品牌区分（1.1.3-rust / Rust 橙 logo） | ✅ |
 | 关闭窗口 → 隐藏到托盘 | ✅（默认开启） |
 | NSIS 安装包（2.2 MB）+ 本地签名 | ✅ 已产出并实测 |
 | 进程身份校验（不误杀 Electron 版引擎） | ✅ |
@@ -54,6 +54,41 @@
 | **托盘图标随状态变色（运行原色 / 停止灰色）** | ✅ 实测：tooltip 与图标同步 |
 | **`out\LLM-Gateway\` 打包前验证目录** | ✅ 已建立并跑通（见下节） |
 | **「一键获取全部模型」+「仅拉取 ID」双按钮按原版契约分流** | ✅ 16 家真上游实测 14 家 ok，界面 36 行回填 |
+
+## 本次（2026-12-08 10:46）：发布 1.1.3
+
+用户要求（m13690）：「安装后也叫 LLM-Gateway-Rust.exe，保持一致！修复无误后发布 v1.1.3 版本」。
+
+### 改了什么
+
+| 项 | 改动 |
+| --- | --- |
+| 版本号 | `Cargo.toml` → `1.1.3-rust`；`shell\Cargo.toml` → `1.1.3`；`tauri.conf.json` → `1.1.3`；`shell\src\ipc.rs` 的 `VERSION` → `1.1.3-rust` |
+| 可执行文件名 | `shell\Cargo.toml` 加 `[[bin]] name = "LLM-Gateway-Rust" path = "src/main.rs"`；`tauri.conf.json` 加 `"mainBinaryName": "LLM-Gateway-Rust"` |
+| 交付 | 新建 `deliver\1.1.3-rust\`（主程序 + 新 Setup + README）；`deliver\1.1.2-rust\` 原样保留作上一版 |
+
+`src\` 的引擎代码本轮**没有功能改动** —— 只改了版本号。改名的收益：安装目录、快捷方式、
+窗口标题、发布目录四处统一，`installer.nsi` 里 `MAINBINARYNAME "LLM-Gateway-Rust"` 已核对。
+
+### 验证（全部在免安装版上做，未用安装包）
+
+- 引擎 `cargo test` → **97 passed**；外壳 `cargo test` → **85 passed**。
+- 打包日志：`npx @tauri-apps/cli@2 build` → `LLM Gateway Rust_1.1.3_x64-setup.exe` 2,394,520 B（2.28 MiB），
+  主 exe `shell\target\release\LLM-Gateway-Rust.exe` 6,959,616 B。
+- 隔离实例（`shell\target\rel-113`，配置副本改端口 3097，`WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9363`）：
+  - `/health` → `{"ok":true,"engine":"rust","version":"1.1.3-rust","port":3097,...}`；
+  - 界面品牌位 `v1.1.3-rust`，`bodyHas113:true`；
+  - 供应商页 → opencode → 一键获取全部模型 → **36 行**、`已选 36 / 36`，
+    `deepseek-v4.1-flash` 回填 1,048,576 / 384,000 / 图片 ✔，`grok-4.7`、`muse-spark-1.2-contributor`
+    等未知参数留空（不臆造数字）；截图 `shell\target\rel-113\shot-113-picker.png`；
+  - 验证后 `data\gateway.config.json` 未被改写（未点「应用到模型表」）。
+- 产物签名：`out\LLM-Gateway\LLM-Gateway-Rust.exe` 与 Setup 均 `Valid`
+  （主程序仍是 Tauri 没签、手工 `sign-one.ps1` 补签）。
+
+### 交付目录
+
+`deliver\1.1.3-rust\`：`LLM-Gateway-Rust.exe` 6,967,592 B（Valid）、
+`LLMGateway-Setup-1.1.3-rust-x64.exe` 2,394,520 B（Valid）、`README.md`（含 1.1.3 变更说明）。
 
 ## 本次（2026-12-08 10:20）：「一键获取全部模型」对所有供应商都失败
 

@@ -1,8 +1,14 @@
 [package]
 name = "llm-gateway-shell"
-version = "1.1.2"
+version = "1.1.3"
 edition = "2021"
 description = "LLM Gateway Rust — Tauri desktop shell"
+
+# 可执行文件名与发布名保持一致：安装后目录里就是 LLM-Gateway-Rust.exe，
+# 不再出现「快捷方式叫 LLM Gateway Rust、文件却叫 llm-gateway-shell.exe」的错位。
+[[bin]]
+name = "LLM-Gateway-Rust"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

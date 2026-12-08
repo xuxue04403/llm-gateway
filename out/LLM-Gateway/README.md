@@ -1,11 +1,11 @@
 # out\LLM-Gateway —— 打包前的固定验证位
 
-这个目录**不是**发布位。发布位是 `..\..\deliver\1.1.2-rust\`。
+这个目录**不是**发布位。发布位是 `..\..\deliver\1.1.3-rust\`。
 
 ```
 out\LLM-Gateway\
   LLM-Gateway-Rust.exe                 免安装主程序（引擎已嵌进 exe，首次启动释放）
-  LLMGateway-Setup-1.1.2-rust-x64.exe  NSIS 安装包
+  LLMGateway-Setup-1.1.3-rust-x64.exe  NSIS 安装包
   data\                                本机真实数据：配置 / 日志 / 用量 / 释放出来的引擎
   README.md                            就是本文件
 ```
@@ -38,8 +38,8 @@ out\LLM-Gateway\
    cd D:\IDE\llm-gateway-rust\shell
    npx --yes @tauri-apps/cli@2 build
    ```
-   产物：`shell\target\release\bundle\nsis\LLM Gateway Rust_1.1.2_x64-setup.exe`。
-   ⚠ Tauri 只签安装包与它自己的资源，`shell\target\release\llm-gateway-shell.exe` 是
+   产物：`shell\target\release\bundle\nsis\LLM Gateway Rust_1.1.3_x64-setup.exe`。
+   ⚠ Tauri 只签安装包与它自己的资源，`shell\target\release\LLM-Gateway-Rust.exe` 是
    NotSigned，交付前要补签：
    ```powershell
    pwsh -NoProfile -File D:\IDE\llm-gateway-rust\shell\scripts\sign-one.ps1 -File <exe 绝对路径>
@@ -47,12 +47,12 @@ out\LLM-Gateway\
 
 4. **覆盖到本目录**
    ```powershell
-   Copy-Item D:\IDE\llm-gateway-rust\shell\target\release\llm-gateway-shell.exe `
+   Copy-Item D:\IDE\llm-gateway-rust\shell\target\release\LLM-Gateway-Rust.exe `
              D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLM-Gateway-Rust.exe -Force
-   Copy-Item "D:\IDE\llm-gateway-rust\shell\target\release\bundle\nsis\LLM Gateway Rust_1.1.2_x64-setup.exe" `
-             D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLMGateway-Setup-1.1.2-rust-x64.exe -Force
+   Copy-Item "D:\IDE\llm-gateway-rust\shell\target\release\bundle\nsis\LLM Gateway Rust_1.1.3_x64-setup.exe" `
+             D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLMGateway-Setup-1.1.3-rust-x64.exe -Force
    ```
-   若 `deliver\1.1.2-rust\data\gateway.config.json` 还是最新的真实配置，也一并拷进来
+   若 `deliver\1.1.3-rust\data\gateway.config.json` 还是最新的真实配置，也一并拷进来
    （`data\` 已被 gitignore，不会入库）。
 
 5. **在这里验**
@@ -70,11 +70,11 @@ out\LLM-Gateway\
 6. **验证通过才发 `deliver\`**
    ```powershell
    Copy-Item D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLM-Gateway-Rust.exe `
-             D:\IDE\llm-gateway-rust\deliver\1.1.2-rust\ -Force
-   Copy-Item D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLMGateway-Setup-1.1.2-rust-x64.exe `
-             D:\IDE\llm-gateway-rust\deliver\1.1.2-rust\ -Force
+             D:\IDE\llm-gateway-rust\deliver\1.1.3-rust\ -Force
+   Copy-Item D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLMGateway-Setup-1.1.3-rust-x64.exe `
+             D:\IDE\llm-gateway-rust\deliver\1.1.3-rust\ -Force
    ```
-   然后更新 `deliver\1.1.2-rust\README.md` 里的体积/校验值与 `STATUS.md`，再 commit。
+   然后更新 `deliver\1.1.3-rust\README.md` 里的体积/校验值与 `STATUS.md`，再 commit。
 
 ## 两个必须知道的坑
 
