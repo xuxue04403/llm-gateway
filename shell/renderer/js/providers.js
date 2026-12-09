@@ -23,6 +23,8 @@ let editorAccounts = [];
 let acctStatusMap = {};
 // 扫码登录会话（同一时刻只允许一个）
 let wbLoginSession = null;
+// 正在申请登录地址（一次网络往返），期间禁止重复点击 —— 否则会连开多个浏览器窗口
+let wbLoginStarting = false;
 
 /* ==================== 列表 ==================== */
 
@@ -411,6 +413,11 @@ function openEditor(i) {
       </h4>
       <div class="row-inline" style="margin-bottom:8px;">
         <button class="btn btn-sm btn-primary" id="edAcctScan">🔑 扫码登录</button>
+        <select class="input" id="edAcctPlatform" title="登录哪个平台。自动 = 按 Base URL 域名判断（含 workbuddy.ai 走国际版，其它走国内版 CodeBuddy）" style="width:210px;">
+          <option value="auto">自动（按 Base URL）</option>
+          <option value="workbuddy">WorkBuddy 国际版</option>
+          <option value="codebuddy">CodeBuddy 国内版</option>
+        </select>
         <button class="btn btn-sm" id="edAcctAdd">＋ 手动添加</button>
         <button class="btn btn-sm btn-ghost" id="edAcctRefresh">🔄 刷新状态</button>
         <span class="hint" id="edAcctCount"></span>
@@ -813,34 +820,47 @@ async function startScanLogin(editIndex) {
     toast('扫码登录只对 workbuddy 鉴权有效，请先在「鉴权方式」里选 workbuddy', 'warn', 5000);
     return;
   }
-  stopWbLogin();
-  const box = $('#edAcctLoginBox');
-  if (box) box.classList.remove('hidden');
-  setWbLoginHint('正在申请登录地址…');
-  const r = await window.lgw.wbLoginStart(provider);
-  if (!r || !r.ok) {
-    setWbLoginHint((r && r.error) || '申请登录地址失败', 'err');
-    toast((r && r.error) || '申请登录地址失败', 'err', 6000);
-    return;
+  // 连点保护：申请地址要一次网络往返，期间再点会开一堆浏览器窗口（用户实测"不停打开"）
+  if (wbLoginStarting) return;
+  wbLoginStarting = true;
+  const btn = $('#edAcctScan');
+  if (btn) { btn.disabled = true; btn.textContent = '正在申请登录地址…'; }
+  try {
+    stopWbLogin();
+    const box = $('#edAcctLoginBox');
+    if (box) box.classList.remove('hidden');
+    setWbLoginHint('正在申请登录地址…');
+    const platform = ($('#edAcctPlatform') || {}).value || 'auto';
+    const r = await window.lgw.wbLoginStart(provider, platform === 'auto' ? null : platform);
+    if (!r || !r.ok) {
+      setWbLoginHint((r && r.error) || '申请登录地址失败', 'err');
+      toast((r && r.error) || '申请登录地址失败', 'err', 6000);
+      return;
+    }
+    // 打开官方登录页：页面上自带二维码和短信验证（本工具不伪造登录接口）
+    const opened = await window.lgw.openUrl(r.authUrl);
+    if (!opened || !opened.ok) {
+      setWbLoginHint('打开浏览器失败，请手动复制这个地址：' + r.authUrl, 'err');
+      return;
+    }
+    const pname = r.product === 'workbuddy' ? 'WorkBuddy 国际版' : 'CodeBuddy 国内版';
+    setWbLoginHint('已打开「' + pname + '」登录页，请扫码或短信验证…（最多等 5 分钟）');
+    const deadline = Date.now() + Number(r.timeoutMs || 300000);
+    wbLoginSession = {
+      provider: provider,
+      product: r.product,
+      state: r.state,
+      stage: 'login',
+      token: null,
+      editIndex: Number.isInteger(editIndex) ? editIndex : -1,
+      startedAt: Date.now(),
+      deadline: deadline,
+    };
+    wbLoginSession.timer = setInterval(wbLoginTick, 1000);
+  } finally {
+    wbLoginStarting = false;
+    if (btn) { btn.disabled = false; btn.textContent = '🔑 扫码登录'; }
   }
-  // 直接打开系统浏览器：上游登录页自带二维码，用户扫码 / 短信验证即可
-  const opened = await window.lgw.openUrl(r.authUrl);
-  if (!opened || !opened.ok) {
-    setWbLoginHint('打开浏览器失败，请手动复制这个地址：' + r.authUrl, 'err');
-    return;
-  }
-  setWbLoginHint('已在浏览器打开登录页，请扫码或短信验证…（最多等 5 分钟）');
-  const deadline = Date.now() + Number(r.timeoutMs || 300000);
-  wbLoginSession = {
-    provider: provider,
-    state: r.state,
-    stage: 'login',
-    token: null,
-    editIndex: Number.isInteger(editIndex) ? editIndex : -1,
-    startedAt: Date.now(),
-    deadline: deadline,
-  };
-  wbLoginSession.timer = setInterval(wbLoginTick, 1000);
 }
 
 async function wbLoginTick() {
@@ -853,7 +873,7 @@ async function wbLoginTick() {
   }
   try {
     if (s.stage === 'login') {
-      const r = await window.lgw.wbLoginPoll(s.provider, s.state);
+      const r = await window.lgw.wbLoginPoll(s.provider, s.state, s.product);
       if (!r || !r.ok) {
         stopWbLogin();
         setWbLoginHint((r && r.error) || '轮询失败', 'err');
@@ -866,7 +886,7 @@ async function wbLoginTick() {
       return;
     }
     // stage === 'account'
-    const r = await window.lgw.wbLoginAccount(s.provider, s.state, s.token.accessToken, s.token.domain || '');
+    const r = await window.lgw.wbLoginAccount(s.provider, s.state, s.token.accessToken, s.token.domain || '', s.product);
     if (!r || !r.ok) {
       stopWbLogin();
       setWbLoginHint((r && r.error) || '获取账号信息失败', 'err');

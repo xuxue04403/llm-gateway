@@ -107,18 +107,26 @@
     // ── 扫码登录（WorkBuddy / CodeBuddy）──
     // 拆成四步是因为后端每条命令只发一个请求；轮询节奏由渲染层的 setInterval 控制。
     openUrl: function (url) { return call('open_url', { url: String(url || '') }); },
-    wbLoginStart: function (provider) {
-      return call('wb_login_start', { provider: String(provider || '') });
+    wbLoginStart: function (provider, product) {
+      return call('wb_login_start', {
+        provider: String(provider || ''),
+        product: product ? String(product) : null,
+      });
     },
-    wbLoginPoll: function (provider, state) {
-      return call('wb_login_poll', { provider: String(provider || ''), state: String(state || '') });
+    wbLoginPoll: function (provider, state, product) {
+      return call('wb_login_poll', {
+        provider: String(provider || ''),
+        state: String(state || ''),
+        product: product ? String(product) : null,
+      });
     },
-    wbLoginAccount: function (provider, state, accessToken, domain) {
+    wbLoginAccount: function (provider, state, accessToken, domain, product) {
       return call('wb_login_account', {
         provider: String(provider || ''),
         state: String(state || ''),
         accessToken: String(accessToken || ''),
         domain: String(domain || ''),
+        product: product ? String(product) : null,
       });
     },
     wbLoginFinish: function (provider, accountId, token, account) {

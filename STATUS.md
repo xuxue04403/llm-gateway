@@ -3,7 +3,24 @@
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
 > 产出可运行的 **1.1.3-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-08 23:01
+> 最后更新：2026-12-09 09:10
+
+## ✅ 1.1.7 交付（2026-12-09 09:05）
+
+**用户实测反馈**（12-08 23:54）：「1. 原 workbuddy 供应商的配置保留，可另外新建一个 workbuddy 供应商做账户池配置
+2. 账户池下，点击扫码登录会不停的不断打开命令窗口并很快关闭。另外弹出的浏览器登录地址是 codebuddy 的」
+
+| 问题 | 根因 | 修法 | 验证 |
+| --- | --- | --- | --- |
+| 扫码登录闪命令窗口 | `tauri-plugin-opener` 在 Windows 走 `cmd /C start` | 改 `rundll32 url.dll,FileProtocolHandler` + `CREATE_NO_WINDOW`（`ipc.rs` `open_url`） | 代码层 |
+| 连点开多个浏览器 | `startScanLogin` 无锁 | `wbLoginStarting` 兜底锁 + 申请期间按钮 disabled | 连点 3 次 `openUrl` 只 1 次 |
+| 登录页固定是 CodeBuddy | 只按 baseURL 域名猜档案，`copilot.tencent.com` 恒为国内版 | 账号池工具栏加平台下拉（自动/WorkBuddy 国际版/CodeBuddy 国内版），三个函数都带 `product` | 国际版 → `www.workbuddy.ai`，国内版 → `copilot.tencent.com` |
+| 平台标签恒为 codebuddy | `std::ptr::eq(p, &WORKBUDDY)` 比的是 `const` 的临时值，指针永不相等 | 改按 `p.platform == "workbuddy-ai"` 判 | 新增单测 `product_key_overrides_host` |
+| 「本地文件」被截断 | 列宽不足 | `.acct-id` 130px、`.acct-src` 118px | 截图 |
+
+外壳单测 **93 passed**；重编引擎 + 外壳 + `bundle-signed.ps1` 重打；`out\LLM-Gateway\` 与
+`deliver\1.1.7-rust\` 已更新（主程序 7,216,936 B、安装包 2,422,384 B，均 `Valid`）；
+运行验证 `version=1.1.7-rust`、账号快照 26、`/v1/models` 26。
 
 ## ✅ 1.1.6 交付（2026-12-08 22:40）
 

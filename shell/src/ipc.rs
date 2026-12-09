@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const APP_NAME: &str = "LLM Gateway Rust";
-pub const VERSION: &str = "1.1.6-rust";
+pub const VERSION: &str = "1.1.7-rust";
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -1344,12 +1344,12 @@ fn login_ctx(app: &AppHandle, provider: &str) -> Result<(String, Option<String>)
 
 /// ① 申请 state + 登录地址（用户随后在浏览器里扫码 / 短信登录）
 #[tauri::command]
-pub async fn wb_login_start(app: AppHandle, provider: String) -> Value {
+pub async fn wb_login_start(app: AppHandle, provider: String, product: Option<String>) -> Value {
     let (base, proxy) = match login_ctx(&app, &provider) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    match crate::wblogin::start(proxy, &base).await {
+    match crate::wblogin::start(proxy, &base, product.as_deref()).await {
         Ok(v) => v,
         Err(e) => json!({ "ok": false, "error": e }),
     }
@@ -1357,12 +1357,17 @@ pub async fn wb_login_start(app: AppHandle, provider: String) -> Value {
 
 /// ② 轮询 token（渲染层每秒一次；未扫码时返回 done=false）
 #[tauri::command]
-pub async fn wb_login_poll(app: AppHandle, provider: String, state: String) -> Value {
+pub async fn wb_login_poll(
+    app: AppHandle,
+    provider: String,
+    state: String,
+    product: Option<String>,
+) -> Value {
     let (base, proxy) = match login_ctx(&app, &provider) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    match crate::wblogin::poll_token(proxy, &base, &state).await {
+    match crate::wblogin::poll_token(proxy, &base, &state, product.as_deref()).await {
         Ok(v) => v,
         Err(e) => json!({ "ok": false, "error": e }),
     }
@@ -1376,6 +1381,7 @@ pub async fn wb_login_account(
     state: String,
     access_token: String,
     domain: Option<String>,
+    product: Option<String>,
 ) -> Value {
     let (base, proxy) = match login_ctx(&app, &provider) {
         Ok(v) => v,
@@ -1387,6 +1393,7 @@ pub async fn wb_login_account(
         &state,
         &access_token,
         domain.as_deref().unwrap_or(""),
+        product.as_deref(),
     )
     .await
     {
@@ -1421,16 +1428,35 @@ pub fn wb_login_finish(
 }
 
 /// 用系统浏览器打开登录页（只允许 http(s)，防止渲染层被注入后拿它当命令执行器）
+///
+/// 为什么不用 `tauri_plugin_opener`：它在 Windows 上走 `cmd /C start`，GUI 程序里每调用一次
+/// 就会闪一个控制台窗口。用户实测"点扫码登录不停打开命令窗口并很快关闭"就是这个。
+/// 换成 `rundll32 url.dll,FileProtocolHandler` + `CREATE_NO_WINDOW`，全程不产生窗口。
 #[tauri::command]
-pub fn open_url(app: AppHandle, url: String) -> Value {
-    use tauri_plugin_opener::OpenerExt;
+pub fn open_url(url: String) -> Value {
     let u = url.trim();
     if !(u.starts_with("https://") || u.starts_with("http://")) {
         return json!({ "ok": false, "error": "只允许打开 http(s) 地址" });
     }
-    match app.opener().open_url(u.to_string(), None::<&str>) {
-        Ok(_) => json!({ "ok": true }),
-        Err(e) => json!({ "ok": false, "error": format!("打开浏览器失败：{e}") }),
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        match std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", u])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            Ok(_) => json!({ "ok": true }),
+            Err(e) => json!({ "ok": false, "error": format!("打开浏览器失败：{e}") }),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        match std::process::Command::new("xdg-open").arg(u).spawn() {
+            Ok(_) => json!({ "ok": true }),
+            Err(e) => json!({ "ok": false, "error": format!("打开浏览器失败：{e}") }),
+        }
     }
 }
 

@@ -69,6 +69,26 @@ pub fn product_for(base_url: &str) -> &'static Product {
     }
 }
 
+/// 界面明确指定平台时用它。`None`/空/`auto` 仍然按 baseURL 猜。
+/// 为什么要这个开关：同一家供应商的 baseURL 可能是 CodeBuddy 域名，但用户想登的是
+/// 国际版 WorkBuddy 账号 —— 光看域名会把登录页开错（用户实测就被开成了 codebuddy）。
+pub fn product_by_key(key: Option<&str>, base_url: &str) -> &'static Product {
+    match key.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("workbuddy") | Some("intl") => &WORKBUDDY,
+        Some("codebuddy") | Some("domestic") | Some("cn") => &CODEBUDDY,
+        _ => product_for(base_url),
+    }
+}
+
+/// 给界面用的平台清单（顺序即下拉顺序）
+pub fn platforms() -> Value {
+    serde_json::json!([
+        { "key": "auto", "label": "自动（按 Base URL）" },
+        { "key": "workbuddy", "label": "WorkBuddy 国际版（workbuddy.ai）" },
+        { "key": "codebuddy", "label": "CodeBuddy 国内版（copilot.tencent.com）" },
+    ])
+}
+
 fn client(proxy: Option<String>) -> reqwest::Client {
     let mut b = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -180,8 +200,12 @@ fn jwt_str(token: &str, key: &str) -> Option<String> {
 }
 
 /// ① 申请 state + 登录地址。
-pub async fn start(proxy: Option<String>, base_url: &str) -> Result<Value, String> {
-    let p = product_for(base_url);
+pub async fn start(
+    proxy: Option<String>,
+    base_url: &str,
+    product: Option<&str>,
+) -> Result<Value, String> {
+    let p = product_by_key(product, base_url);
     let c = client(proxy);
     let url = format!("{}/v2/plugin/auth/state?platform={}", p.endpoint, p.platform);
     let rb = apply_headers(c.post(&url), &no_auth_headers(p, true));
@@ -210,7 +234,9 @@ pub async fn start(proxy: Option<String>, base_url: &str) -> Result<Value, Strin
         "ok": true,
         "state": state,
         "authUrl": auth_url,
-        "product": if std::ptr::eq(p, &WORKBUDDY) { "workbuddy" } else { "codebuddy" },
+        // 注意：不能写 std::ptr::eq(p, &WORKBUDDY) —— `const` 每次引用都会产生一个新临时值，
+        // 指针永远不相等，product 会永远是 codebuddy（实测踩过）。按 platform 判最稳。
+        "product": if p.platform == "workbuddy-ai" { "workbuddy" } else { "codebuddy" },
         "timeoutMs": LOGIN_TIMEOUT_MS,
     }))
 }
@@ -220,8 +246,9 @@ pub async fn poll_token(
     proxy: Option<String>,
     base_url: &str,
     state: &str,
+    product: Option<&str>,
 ) -> Result<Value, String> {
-    let p = product_for(base_url);
+    let p = product_by_key(product, base_url);
     let c = client(proxy);
     let url = format!("{}/v2/plugin/auth/token?state={}", p.endpoint, state);
     let rb = apply_headers(c.get(&url), &no_auth_headers(p, true));
@@ -280,8 +307,9 @@ pub async fn account(
     state: &str,
     access_token: &str,
     domain: &str,
+    product: Option<&str>,
 ) -> Result<Value, String> {
-    let p = product_for(base_url);
+    let p = product_by_key(product, base_url);
     let c = client(proxy);
     let url = format!("{}/v2/plugin/login/account?state={}", p.endpoint, state);
     let mut h = no_auth_headers(p, false);
@@ -432,6 +460,18 @@ mod tests {
         assert_eq!(product_for("https://api.workbuddy.ai").platform, "workbuddy-ai");
         assert_eq!(product_for("https://copilot.tencent.com/v2").platform, "ide");
         assert_eq!(product_for("not a url").platform, "ide");
+    }
+
+    /// 界面可以强制指定平台：baseURL 指向 CodeBuddy 域名也要能登国际版 WorkBuddy。
+    #[test]
+    fn product_key_overrides_host() {
+        let cn = "https://copilot.tencent.com/v2";
+        assert_eq!(product_by_key(Some("workbuddy"), cn).platform, "workbuddy-ai");
+        assert_eq!(product_by_key(Some("WORKBUDDY"), cn).platform, "workbuddy-ai");
+        assert_eq!(product_by_key(Some("codebuddy"), "https://www.workbuddy.ai/v2").platform, "ide");
+        assert_eq!(product_by_key(None, cn).platform, "ide");
+        assert_eq!(product_by_key(Some("auto"), cn).platform, "ide");
+        assert_eq!(product_by_key(Some(""), "https://www.workbuddy.ai").platform, "workbuddy-ai");
     }
 
     #[test]
