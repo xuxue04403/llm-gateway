@@ -923,6 +923,22 @@ async fn models(AxState(app): AxState<Shared>, headers: HeaderMap) -> Response {
             if vision {
                 row["input"] = json!(["text", "image"]);
             }
+            // 上下文窗口 / 输出上限必须透出：客户端（DSH 等）的「上下文占用百分比」
+            // 分母就取这里的 `contextWindow`，取不到就回落自家默认值（DSH 是 1e6），
+            // 于是 262144 的模型也按 1M 算百分比 —— 界面上的百分比必然偏小。
+            // 键名对齐 DSH `model-info` 的 capacity() 探测顺序：contextWindow 优先，
+            // 再兼容 context_length / max_input_tokens 两种常见别名。
+            if let Some(cap) = model_capacity(p, &name) {
+                if let Some(cw) = cap.0 {
+                    row["contextWindow"] = json!(cw);
+                    row["context_length"] = json!(cw);
+                    row["max_input_tokens"] = json!(cw);
+                }
+                if let Some(mt) = cap.1 {
+                    row["maxTokens"] = json!(mt);
+                    row["max_output_tokens"] = json!(mt);
+                }
+            }
             rows.push(row);
         }
         let _ = needs_catalog(p);
@@ -934,6 +950,35 @@ async fn models(AxState(app): AxState<Shared>, headers: HeaderMap) -> Response {
             .cmp(b["id"].as_str().unwrap_or(""))
     });
     json_resp(StatusCode::OK, &json!({ "object": "list", "data": rows }))
+}
+
+/// 某逻辑模型在某家供应商上声明的容量 `(上下文窗口, 输出上限)`。
+///
+/// 取**第一条有值**的声明，不能 `find()` 后直接取字段 —— 同一逻辑名在
+/// 一家的 models 数组里可能出现多次（上游 ID 不同、能力声明只写在其中一条），
+/// 取到没写的那条等于没取。与 `roomy_order` 的取法保持一致。
+fn model_capacity(p: &crate::config::Provider, logical: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let mut cw = None;
+    let mut mt = None;
+    for e in crate::models::model_entries(p) {
+        if e.logical != logical {
+            continue;
+        }
+        if cw.is_none() {
+            cw = e.context_window;
+        }
+        if mt.is_none() {
+            mt = e.max_tokens;
+        }
+        if cw.is_some() && mt.is_some() {
+            break;
+        }
+    }
+    if cw.is_none() && mt.is_none() {
+        None
+    } else {
+        Some((cw, mt))
+    }
 }
 
 /// POST /v1/chat/completions 与 /v1/responses —— 原样转发（OpenAI 协议）。
@@ -2925,6 +2970,30 @@ mod tests {
         assert_eq!(clean_model_name("glm-5.3"), "glm-5.3");
         // 整串都是 "[x]" 时没有可用的前缀，原样保留
         assert_eq!(clean_model_name("[x]"), "[x]");
+    }
+
+    #[test]
+    fn model_capacity_reads_first_declared() {
+        let p: crate::config::Provider = serde_json::from_value(json!({
+            "id": "amd",
+            "models": [
+                { "id": "GLM-5.3-Flash", "as": "glm", "contextWindow": 262144, "maxTokens": 64000 },
+                // 同一逻辑名的第二条没写容量 —— 不能把它当成"没声明"
+                { "id": "GLM-5.3-Flash-2", "as": "glm" },
+                { "id": "plain-model" }
+            ]
+        }))
+        .expect("provider");
+        assert_eq!(model_capacity(&p, "glm"), Some((Some(262144), Some(64000))));
+        // 只写了窗口没写输出上限 → 也要返回（部分透出好过全不透）
+        let q: crate::config::Provider = serde_json::from_value(json!({
+            "id": "x",
+            "models": [{ "id": "m", "contextWindow": 200000 }]
+        }))
+        .expect("provider");
+        assert_eq!(model_capacity(&q, "m"), Some((Some(200000), None)));
+        // 完全没声明 → None（调用方就不写这两个键，别塞 0）
+        assert_eq!(model_capacity(&q, "nope"), None);
     }
 
     #[test]

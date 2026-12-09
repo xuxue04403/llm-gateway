@@ -61,6 +61,14 @@ pub struct Record {
     /// 请求编号（`r000123`）。流式请求在流结束才记账，那时早已离开入口作用域，
     /// 只能把它随 `Record` 带过去 —— 否则日志里这条用量行对不上是哪次调用。
     pub req_id: String,
+    /// 上游 SSE 里正文分片的个数（只统计「带上非空正文的 chunk」）。
+    ///
+    /// **为什么记这个**：客户端 tps = 输出 token 数 /（流结束时刻 − 首个非空增量到达时刻）。
+    /// 上游若把一批正文塞进同一个 chunk、中间空等百来毫秒，那段时间就落在窗口之外，
+    /// 分母被压扁，tps 看起来虚高且抖动。实测同一 prompt 连测三次：上游分别给 7 / 119 / 119
+    /// 个 chunk，tps 随之是 205 / 294 / 256，而真实生成速度稳定在 ~240–290 tok/s。
+    /// 这不是网关算出来的数，记下来只为以后把「tps 偏高」和「上游合批」对上号。
+    pub stream_chunks: u32,
 }
 
 impl Record {
@@ -212,8 +220,14 @@ fn log_summary(r: &Record) {
     } else {
         String::new()
     };
+    // 分片数只在流式请求里有意义；写进日志是为了把 tps 抖动和上游合批对上号
+    let chunks = if r.stream && r.stream_chunks > 0 {
+        format!(" chunks={}", r.stream_chunks)
+    } else {
+        String::new()
+    };
     crate::log::gwlog!(
-        "[usage] {tag} {} {} {} status={} stream={} in={} out={}{cache}{ttfb} dur={}ms",
+        "[usage] {tag} {} {} {} status={} stream={} in={} out={}{cache}{chunks}{ttfb} dur={}ms",
         r.model,
         r.provider,
         r.endpoint,
@@ -408,6 +422,21 @@ impl<S> MeteredStream<S> {
                 // OpenAI：usage 是顶层字段且可能为 null，`absorb_usage` 内部自己判空
                 if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                     self.rec.absorb_usage(u);
+                }
+                // 数一下带非空正文/推理的 chunk —— 见 `Record::stream_chunks` 的注释
+                let has_delta = v
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|c| c.get("delta"))
+                    .map(|d| {
+                        ["content", "reasoning_content", "reasoning"].iter().any(|k| {
+                            d.get(*k).and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                        })
+                    })
+                    .unwrap_or(false);
+                if has_delta {
+                    self.rec.stream_chunks += 1;
                 }
                 // OpenAI 的 choices[].finish_reason 为空串表示还没结束，不必处理
             }
@@ -638,6 +667,22 @@ mod tests {
         let (_got, rec) = drive(&chunks);
         assert_eq!(rec.in_tok, 12, "跨 chunk 的 JSON 必须拼回整行再解析");
         assert_eq!(rec.out_tok, 3);
+    }
+
+    #[test]
+    fn stream_chunks_counts_only_non_empty_deltas() {
+        // 只有带非空正文/推理的 chunk 才算分片：角色帧、usage 帧、空 delta 都不算。
+        // 这个数进日志，用来把「tps 偏高抖动」和「上游合批」对上号。
+        let chunks = [
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let (_got, rec) = drive(&chunks);
+        assert_eq!(rec.stream_chunks, 3, "a / 想 / b 三个正文分片");
     }
 
     #[test]

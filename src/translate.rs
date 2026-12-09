@@ -358,19 +358,54 @@ fn reasoning_text_of(msg: &Value) -> Option<String> {
     None
 }
 
-/// 估算 token（无 usage 时的兜底）。粗略：4 字符 ≈ 1 token。
+/// 估算 token（无 usage 时的兜底）。
+///
+/// 不能一律「4 字符 ≈ 1 token」：实测同一上游（cl100k_base 复核）中文约 **1.4 字符/token**，
+/// 英文约 **4.9 字符/token**。混排时按字符类别加权：
+///   · ASCII 字母/数字/标点 ≈ 4 字符 1 token
+///   · CJK 等非 ASCII 字符 ≈ 1 字符 1 token（偏保守，宁可略多）
+///   · 换行/空格单独计入但权重很低
+/// 2026-12-09 实测：数到60 文本 170 字/119 tok（1.43）、英文 200 词 1456/300（4.85）。
 pub fn estimate_tokens(s: &str) -> u64 {
-    ((s.chars().count() as f64) / 4.0).ceil() as u64
+    let mut ascii = 0usize;
+    let mut wide = 0usize;
+    for c in s.chars() {
+        if c.is_ascii() {
+            ascii += 1;
+        } else {
+            wide += 1;
+        }
+    }
+    let est = (ascii as f64) / 4.0 + (wide as f64);
+    est.ceil() as u64
 }
 
 /// 组装 Anthropic 形状的 usage（保留缓存命中字段）。
+///
+/// **必须把缓存从 `input_tokens` 里减掉**：OpenAI 的 `prompt_tokens` 是「含缓存」的
+/// 总量（`prompt_tokens_details.cached_tokens` 是它的子集），而 Anthropic 的
+/// `input_tokens` 语义是「**不含**缓存的新增输入」。客户端拿到 Anthropic 形状后会按
+/// 自家语义把三段相加 —— `input_tokens + cache_read + cache_write` 才是「计费输入」。
+///
+/// 不减的后果（实测）：DSH 界面显示缓存命中 40–46%，而网关 usage 记账里同一批请求是
+/// 88–93%。原因就是这个分母被双计：`uncachedInputTokens` 里其实还含着缓存读，
+/// 分母变成 `in + 2*cache_read`，命中率被腰斩。复算 amd 46.8% / opencode 47.3% /
+/// workbuddy 44.1%，与界面数字逐项吻合。
+///
+/// 记账侧（`src/usage.rs`）不受影响：它吃的是**上游原始** usage，走 OpenAI 分支时
+/// 自己按 `in_tok_includes_cache` 处理，不能改成减法（见 `src/server.rs` 翻译点上的注释）。
 pub fn anthropic_usage(usage: &Value, in_tok: u64, out_tok: u64) -> Value {
     let cached = usage
         .get("prompt_tokens_details")
         .and_then(|d| d.get("cached_tokens"))
         .and_then(Value::as_u64);
     let mut m = Map::new();
-    m.insert("input_tokens".into(), json!(in_tok));
+    // 少数上游把 prompt_tokens 报成「不含缓存」，减法会得到负数，sat 到 0 即可。
+    let uncached = match cached {
+        Some(c) => in_tok.saturating_sub(c),
+        None => in_tok,
+    };
+    m.insert("input_tokens".into(), json!(uncached));
     m.insert("output_tokens".into(), json!(out_tok));
     if let Some(c) = cached {
         m.insert("cache_read_input_tokens".into(), json!(c));
@@ -422,22 +457,19 @@ pub fn openai_to_anthropic_message(json_in: &Value, model: &str, fallback_in: u6
         .and_then(Value::as_u64)
         .filter(|n| *n > 0)
         .unwrap_or(fallback_in);
+    let mut joined = String::new();
+    for c in content.iter() {
+        if let Some(t) = c.get("text").or_else(|| c.get("thinking")).and_then(Value::as_str) {
+            joined.push_str(t);
+        } else if let Some(i) = c.get("input") {
+            joined.push_str(&i.to_string());
+        }
+    }
     let out_tok = match usage.get("completion_tokens").and_then(Value::as_u64) {
         Some(n) if n > 0 => n,
-        _ => {
-            let joined: String = content
-                .iter()
-                .map(|c| {
-                    c.get("text")
-                        .or_else(|| c.get("thinking"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| c.get("input").map(|i| i.to_string()).unwrap_or_default())
-                })
-                .collect();
-            estimate_tokens(&joined)
-        }
+        _ => estimate_tokens(&joined),
     };
+
 
     // ⚠ 有 tool_use 就必须是 tool_use，不能看 finish_reason
     let has_tool = content
@@ -817,6 +849,17 @@ mod tests {
     }
 
     #[test]
+    fn estimate_tokens_weights_cjk_and_ascii() {
+        // 纯 ASCII：4 字符 1 token
+        assert_eq!(estimate_tokens("abcdefgh"), 2);
+        // 纯中文：1 字符 1 token（实测 1.43 字符/token，这里偏保守）
+        assert_eq!(estimate_tokens("一二三四五"), 5);
+        // 混排：8 ASCII(=2) + 10 CJK(=10) = 12
+        assert_eq!(estimate_tokens("abcdefgh一二三四五六七八九十"), 12);
+        assert_eq!(estimate_tokens(""), 0);
+    }
+
+    #[test]
     fn tool_use_becomes_tool_calls() {
         let body = json!({
             "model": "m",
@@ -902,6 +945,34 @@ mod tests {
         });
         let a = openai_to_anthropic_message(&oa, "m", 0);
         assert_eq!(a["usage"]["cache_read_input_tokens"], 80);
+        // Anthropic 的 input_tokens 不含缓存，三段相加必须回到上游 prompt_tokens。
+        assert_eq!(a["usage"]["input_tokens"], 20);
+        assert_eq!(a["usage"]["cache_creation_input_tokens"], 0);
+        assert_eq!(
+            a["usage"]["input_tokens"].as_u64().unwrap()
+                + a["usage"]["cache_read_input_tokens"].as_u64().unwrap()
+                + a["usage"]["cache_creation_input_tokens"].as_u64().unwrap(),
+            100
+        );
+    }
+
+    /// 上游把 prompt_tokens 报得比 cached_tokens 还小（不合规但真实存在）时不许下溢成
+    /// 天文数字 —— `saturating_sub` 的护栏，否则界面会显示 -80 或 u64 环绕值。
+    #[test]
+    fn cached_tokens_larger_than_prompt_does_not_underflow() {
+        let usage = json!({"prompt_tokens": 10, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 80}});
+        let u = anthropic_usage(&usage, 10, 1);
+        assert_eq!(u["input_tokens"], 0);
+        assert_eq!(u["cache_read_input_tokens"], 80);
+    }
+
+    /// 没有缓存字段时 input_tokens 保持上游原值（不能因为减法逻辑把普通请求也改了）。
+    #[test]
+    fn no_cache_details_keeps_prompt_tokens() {
+        let usage = json!({"prompt_tokens": 1234, "completion_tokens": 5});
+        let u = anthropic_usage(&usage, 1234, 5);
+        assert_eq!(u["input_tokens"], 1234);
+        assert!(u.get("cache_read_input_tokens").is_none());
     }
 
     #[test]

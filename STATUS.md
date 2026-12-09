@@ -1,9 +1,44 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.9-rust**。
+> 产出可运行的 **1.1.10-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-09 11:42
+> 最后更新：2026-12-09 19:29
+
+## ✅ 1.1.10 交付（2026-12-09 19:29）
+
+**用户实测反馈**（12-09 17:50 / 18:13）：
+1. 「token速度tps也不准确」
+2. 「补充：上下文长度统计百分比也不准确！」
+
+### 根因（三条，均已量化验证）
+
+| # | 现象 | 根因 | 修法 | 验证 |
+| --- | --- | --- | --- | --- |
+| 1 | 上下文百分比偏小 | `/v1/models` 一个容量字段都不吐，DSH 的 `modelInfo()` 拿到 `configured?.contextWindow ?? DEFAULT_CONTEXT_WINDOW(1e6)`，于是 262144 的模型也按 1M 当分母 | `src/server.rs` 的 `models()` 补 `contextWindow` / `context_length` / `max_input_tokens` / `maxTokens` / `max_output_tokens`；新增 `model_capacity()` 取**第一条有值**的声明（与 `roomy_order` 同口径） | 真机配置实测：glm-5.3-flash 262144/64000、deepseek-v4.1-flash 1048576/384000、glm-5.3 200000/64000、deepseek-v4-pro 1000000/128000；单测 `model_capacity_reads_first_declared` |
+| 2 | tps 显示 0.0 | 上游整条流不报 `completion_tokens` 时网关把 out 报成 0，而 DSH 的 tps 分子就是 `outputTokens` | `src/sse.rs` 的 `AnthropicStream` 新增 `usage_seen` / `emitted_chars` / `emitted_cjk`；`finish()` 里上游没报就按字符估算（中文 1 字/token、ASCII 4:1） | 单测 `missing_stream_usage_is_estimated_from_output` / `missing_stream_usage_weights_cjk` / `report_usage_wins_over_estimate` |
+| 3 | tps 偏高且抖动 | **上游 WorkBuddy 合批下发**：同一 prompt 连测三次分别给 7 / 119 / 119 个 delta，DSH 的 tps = `outputTokens /(结束 − 首个非空增量)`，批内的空等被排除，分母被压扁 → 205 / 294 / 256 三档跳。用 tiktoken(cl100k) 复核上游的 `completion_tokens` 是**准的**（偏差 +0/+1/+8/+0），所以数字本身没错，错的是"生成时长"的起止口径 | 按用户决定（m05722 回答）**不动口径**，只在 `src/usage.rs` 的 `[usage]` 行加 `chunks=N`（只数带非空正文/推理的 chunk），把"tps 抖动"和"上游合批"对上号 | 单测 `stream_chunks_counts_only_non_empty_deltas`；真机 `chunks=4` |
+
+### tps 实测数据（真实 WorkBuddy 上游，deepseek-v4.1-flash，"数到 60"）
+
+| 次 | 上游 delta 数 | 生成时长 | DSH 算出 tps |
+| --- | --- | --- | --- |
+| 1 | 7 | 0.586 s | 204.7 |
+| 2 | 119 | 0.405 s | 294.1 |
+| 3 | 119 | 0.466 s | 255.6 |
+
+真实速度：170 字符 = 119 token（tiktoken 复核），约 **240–290 tok/s**；三档跳全来自上游批块粒度。
+另测 amd 渠道 `ttfb=15051ms`（排队 15 s），说明"看起来慢/贵"还可能是上游排队，不是网关。
+
+### 估算器口径修正
+
+`translate::estimate_tokens()` 不再一律 4 字符/token：改为 ASCII 4:1 + 非 ASCII 1:1 加权
+（实测中文 1.43 字符/token、英文 4.85 字符/token，旧口径会把中文低估 3 倍）。
+单测 `estimate_tokens_weights_cjk_and_ascii`。
+
+引擎单测 **121 passed**、外壳单测 **96 passed**；版本四处统一 1.1.10；
+`out\LLM-Gateway\` 已更新（主程序 7,220,736 B、`Valid`，引擎 sha256 `80380966e91a…`）；
+运行验证 `/health.version = 1.1.10-rust`、`/v1/models` 带容量字段、流式请求日志带 `chunks=4`。
 
 ## ✅ 1.1.9 交付（2026-12-09 11:42）
 
