@@ -29,6 +29,23 @@ const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// `dsh-gateway-change-me` 这类公开占位值一律判伪
 const PLACEHOLDER_KEYS: &[&str] = &["dsh-gateway-change-me", "change-me", "dsh-gateway-xxxxxxxx"];
 
+/// 「这家被 11128 拦过」的标记保留多久。
+///
+/// 标记期间 system 会被换成中性文本（语义有损），所以不能永久保存：
+/// 上游改了判定、或我们补了更准的指纹，一小时后自动回到精确改写；
+/// 若仍被拦会立刻重新标记，不会漏。
+const WB_BLOCK_MEMORY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// 标记是否仍在有效期内（抽出来单独判，方便单测）。
+fn wb_blocked_recent(
+    map: &std::collections::HashMap<String, std::time::Instant>,
+    id: &str,
+) -> bool {
+    map.get(id)
+        .map(|t| t.elapsed() < WB_BLOCK_MEMORY)
+        .unwrap_or(false)
+}
+
 pub struct App {
     pub cfg: Config,
     pub state: State,
@@ -44,6 +61,15 @@ pub struct App {
     pub proxy_url: Option<String>,
     /// 规则 1 的运行期直连清单（host → 状态）。
     pub direct: std::sync::Mutex<DirectState>,
+    /// 曾经命中 11128 渠道拦截的供应商 id → 该标记的过期时间。
+    ///
+    /// 为什么要过期：标记一旦生效，这家的 system 就会被换成中性文本，
+    /// 语义质量是有损失的。上游哪天不拦了（或我们补了更准的指纹），
+    /// 永久标记会让它永远回不到精确改写。所以只"记住一小时"，
+    /// 过期后自动回到精确改写路径；若仍被拦，会再被重新标记。
+    pub wb_blocked: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// 已经因 11128 走过"中性 system 兜底"的供应商 id（每家只兜一次，防止无限重试）。
+    pub wb_retried_after_block: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 pub type Shared = Arc<App>;
@@ -216,6 +242,8 @@ pub fn build(cfg: Config) -> Shared {
         proxy_on,
         proxy_url: proxy_url_kept,
         direct: std::sync::Mutex::new(DirectState::default()),
+        wb_retried_after_block: std::sync::Mutex::new(std::collections::HashSet::new()),
+        wb_blocked: std::sync::Mutex::new(std::collections::HashMap::new()),
     })
 }
 
@@ -1186,6 +1214,72 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
                     break;
                 }
                 Err((status, msg)) => {
+                    // 11128 渠道指纹拦截：与 Key 无关，绝不冷却账户/记熔断；记进 wb_blocked，
+                    // 后续请求自动改用中性 system（见 scrub_workbuddy_body）。
+                    if is_workbuddy(&provider) && crate::quirks::is_channel_block(status.as_u16(), &msg) {
+                        if let Ok(mut s) = app.wb_blocked.lock() {
+                            s.insert(provider.id.clone(), std::time::Instant::now());
+                        }
+                        // 第一次撞上就地重试一次（整段 system 换中性文本），不让用户看见这次失败；
+                        // 同一进程内每家只兜一次，避免「每次请求都多打一发上游」。
+                        let first = app
+                            .wb_retried_after_block
+                            .lock()
+                            .map(|mut s| s.insert(provider.id.clone()))
+                            .unwrap_or(false);
+                        let mut p2 = body.clone();
+                        let replaced = first && crate::quirks::neutralize_system(&mut p2);
+                        if replaced {
+                            gwlog!(
+                                "[call] {req_id} {model} {} 命中渠道拦截 11-128 → 中性 system 原地重试",
+                                provider.id
+                            );
+                            let retry = if is_openai {
+                                forward_anthropic_via_openai(
+                                    &app,
+                                    &provider,
+                                    cred,
+                                    &model,
+                                    &cand.upstream_model,
+                                    &p2,
+                                    stream,
+                                    &req_id,
+                                )
+                                .await
+                            } else {
+                                forward_anthropic_passthrough(
+                                    &app,
+                                    &provider,
+                                    cred,
+                                    &headers,
+                                    &model,
+                                    &p2,
+                                    stream,
+                                    &req_id,
+                                )
+                                .await
+                            };
+                            if let Ok(resp) = retry {
+                                app.state.record_success(&provider.id, &model);
+                                if !conv_key.is_empty() {
+                                    app.affinity.bind(&conv_key, &provider.id);
+                                }
+                                gwlog!(
+                                    "[call] {req_id} {model} {} 中性 system 重试成功 dur={}ms",
+                                    provider.id,
+                                    started.elapsed().as_millis()
+                                );
+                                resp_opt = Some(resp);
+                                break;
+                            }
+                        }
+                        gwlog!(
+                            "[call] {req_id} {model} {} 命中渠道拦截 11-128（后续请求改用中性 system）",
+                            provider.id
+                        );
+                        last_err = Some((status, msg));
+                        continue;
+                    }
                     if let Some(st) = account_failure_state(status) {
                         // 账户级失败：只冷静这一把 Key，换下一个账户重试。
                         // 不能记供应商熔断 —— 否则一把坏 Key 会把整家关进熔断，好 Key 也一起废。
@@ -1284,6 +1378,46 @@ fn is_workbuddy(provider: &crate::config::Provider) -> bool {
         || provider.id.eq_ignore_ascii_case("workbuddy")
 }
 
+/// WorkBuddy 出站前的请求体改写（身份句 + 提示词句式指纹 + 品牌词）。
+///
+/// ⚠ 必须**三条路径全都调**（`forward_anthropic_via_openai` / `forward_anthropic_passthrough`
+/// / `forward_openai`）。2026-12-09 实测：只在翻译路径调，OpenAI 原生路径与 Anthropic 直通
+/// 路径上连身份句改写都是死的 —— 这正是"同一判定两处实现、改一处漏一处"的老问题。
+///
+/// 两个层次：
+/// 1. **精准改写**：已知指纹逐句替换（成本低、语义损失最小）；
+/// 2. **兜底**：这家曾经 11128 过（`wb_blocked`）就整段 system 换中性文本。
+///    上游是猫鼠游戏 —— 指纹句换了我们没跟上时，第 1 层会失效，
+///    但一旦被拦过就会被记进 `wb_blocked`，下次请求自动走第 2 层，不会一直失败。
+fn scrub_workbuddy_body(app: &Shared, provider: &crate::config::Provider, body: &mut Value) -> usize {
+    if !is_workbuddy(provider) {
+        return 0;
+    }
+    let all_roles = matches!(
+        provider.extra.get("identityScrub").and_then(Value::as_str),
+        Some(v) if v.eq_ignore_ascii_case("all")
+    );
+    let hits = crate::quirks::rewrite_identity_scoped(body, all_roles);
+    if hits > 0 {
+        gwlog!(
+            "workbuddy 渠道身份改写：{hits} 处宿主身份句/句式指纹已替换{}",
+            if all_roles { "（全角色）" } else { "" }
+        );
+    }
+    let blocked = app
+        .wb_blocked
+        .lock()
+        .map(|s| wb_blocked_recent(&s, &provider.id))
+        .unwrap_or(false);
+    if blocked && crate::quirks::neutralize_system(body) {
+        gwlog!(
+            "workbuddy 渠道 {}：曾命中 11128，本次直接用中性 system（指纹兜底）",
+            provider.id
+        );
+    }
+    hits
+}
+
 /// 把 workbuddy 账户解析成「可用的 Bearer token + 整套身份头」。
 ///
 /// 凭据来源是该账户配置的 `authFile`（桌面端加密文档）；解封/刷新在
@@ -1364,13 +1498,7 @@ async fn forward_anthropic_via_openai(
         }
     }
 
-    // WorkBuddy 的 system 身份句必须改写，否则 400 / 11128
-    if provider.id == "workbuddy" || provider.auth.as_deref() == Some("workbuddy") {
-        let hits = crate::quirks::rewrite_host_identity(&mut oa);
-        if hits > 0 {
-            gwlog!("workbuddy 渠道身份改写：{hits} 处宿主身份句已替换");
-        }
-    }
+    scrub_workbuddy_body(app, provider, &mut oa);
 
     // 多地址：优先用当前健康的那个（pick_base 内部处理冷却与全坏兜底）。
     let (picked, switched_from) = app.pick_base(provider);
@@ -1803,6 +1931,7 @@ async fn forward_anthropic_passthrough(
         out["stream"] = json!(true);
     }
     let inbound = inbound_headers(headers);
+    scrub_workbuddy_body(app, provider, &mut out);
     // 同上：WorkBuddy 只用它自己的身份头，混入 claude profile 的头会被判成第三方客户端。
     let mut hdrs = if is_workbuddy(provider) {
         std::collections::BTreeMap::new()
@@ -2140,6 +2269,7 @@ async fn forward_openai(
                 // `force-stream` 家（WorkBuddy 11101）：客户端要非流式也得按流式发车，
                 // 回来再聚合成一条完整 JSON（下面的「上游回 SSE」分支就是这个用途）。
                 let mut pl = body.clone();
+                scrub_workbuddy_body(app, provider, &mut pl);
                 if provider.has_quirk("force-stream") && !stream {
                     pl["stream"] = json!(true);
                     pl["stream_options"] = json!({ "include_usage": true });
@@ -2186,6 +2316,52 @@ async fn forward_openai(
                 let text = resp.text().await.unwrap_or_default();
                 let msg = format!("upstream {} {}", provider.id, truncate(&text, 400));
                 let mapped = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+                // 11128（渠道指纹拦截）：不是 Key 的问题，是**请求体**被判成非官方客户端。
+                // 处置与账户/熔断完全无关，必须最先分流，否则会被当成 4xx 记进供应商熔断。
+                if is_workbuddy(provider) && crate::quirks::is_channel_block(status.as_u16(), &text) {
+                    let first = app
+                        .wb_retried_after_block
+                        .lock()
+                        .map(|mut s| s.insert(provider.id.clone()))
+                        .unwrap_or(false);
+                    if let Ok(mut s) = app.wb_blocked.lock() {
+                        s.insert(provider.id.clone(), std::time::Instant::now());
+                    }
+                    if first {
+                        // 原地重试一次：整段 system 换中性文本（已知指纹句式没覆盖到的兜底）。
+                        let mut p2 = payload.clone();
+                        let replaced = crate::quirks::neutralize_system(&mut p2);
+                        gwlog!(
+                            "[call] {req_id} {model} {} 命中渠道拦截 11128 → 中性 system 原地重试（替换={replaced}）",
+                            provider.id
+                        );
+                        if replaced {
+                            let retry = tokio::time::timeout(
+                                timeout,
+                                app.send_resilient(&provider.id, &url, |c| {
+                                    apply_upstream_headers(c.post(&url).json(&p2), hdrs.clone())
+                                }),
+                            )
+                            .await;
+                            if let Ok(Ok(r2)) = retry {
+                                if r2.status().is_success() {
+                                    app.state.base_record_success(&provider.id, &picked);
+                                    resp_opt = Some(r2);
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        gwlog!(
+                            "[call] {req_id} {model} {} 再次命中 11128（中性 system 也过不去）——\
+                             该渠道可能已升级判定，请抓包更新指纹表",
+                            provider.id
+                        );
+                    }
+                    // 无论成败都不冷却账户、不记熔断：换个 Key 结果一样。
+                    account_err = Some((mapped, msg));
+                    continue;
+                }
                 // 429：这个地址被限流 → 记地址级冷却，下次请求会换下一个地址。
                 // ⚠ 仍要往下走账户级判断：有些家用 429 表达"这把 Key 超配额"，
                 //   那种情况换地址没用、换 Key 才有用。
@@ -2680,6 +2856,26 @@ mod tests {
         );
     }
 
+    /// 11-128 标记必须带 TTL：过期的标记要让这家回到精确改写路径，
+    /// 否则中性 system 会永久生效、白白损失语义。
+    #[test]
+    fn wb_block_memory_expires() {
+        let mut map = std::collections::HashMap::new();
+        assert!(!wb_blocked_recent(&map, "workbuddy"), "空表不应判定为已标记");
+        map.insert("workbuddy".to_string(), std::time::Instant::now());
+        assert!(wb_blocked_recent(&map, "workbuddy"), "刚插入应判定有效");
+        assert!(!wb_blocked_recent(&map, "other"), "别家不能被连带");
+        // 模拟过期：用「现在 - 记忆时长 - 1s」这个时刻
+        map.insert(
+            "workbuddy".to_string(),
+            std::time::Instant::now() - WB_BLOCK_MEMORY - std::time::Duration::from_secs(1),
+        );
+        assert!(
+            !wb_blocked_recent(&map, "workbuddy"),
+            "过期标记必须失效，否则永远回不到精确改写"
+        );
+    }
+
     fn test_app(proxy_on: bool) -> App {
         App {
             cfg: Config::default(),
@@ -2691,6 +2887,8 @@ mod tests {
             proxy_on,
             proxy_url: if proxy_on { Some("http://127.0.0.1:1".into()) } else { None },
             direct: std::sync::Mutex::new(DirectState::default()),
+            wb_retried_after_block: std::sync::Mutex::new(std::collections::HashSet::new()),
+            wb_blocked: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 

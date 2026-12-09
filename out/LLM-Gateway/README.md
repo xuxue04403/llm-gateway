@@ -1,105 +1,83 @@
-# out\LLM-Gateway —— 打包前的固定验证位
+# LLM Gateway Rust 1.1.9 —— 交付说明
 
-这个目录**不是**发布位。发布位是 `..\..\deliver\1.1.8-rust\`。
+Rust 重写的桌面外壳（Tauri 2）+ Rust 网关引擎。渲染层沿用原有界面（未重写样式），
+外壳从 Electron 换成 Tauri + Rust。
+
+上一版是 `deliver\1.1.8-rust\`。1.1.9 只修 **WorkBuddy / CodeBuddy 上游的渠道指纹拦截**，
+没有新增界面或配置项，**可以直接覆盖安装，配置无需改动**。
+
+## 1.1.9 的变化
+
+### 现象
+
+用 WorkBuddy 国际版/国内版或 CodeBuddy 作为供应商时，请求会突然返回：
 
 ```
-out\LLM-Gateway\
-  LLM-Gateway-Rust.exe                 免安装主程序（引擎已嵌进 exe，首次启动释放）
-  LLMGateway-Setup-1.1.8-rust-x64.exe  NSIS 安装包
-  data\                                本机真实数据：配置 / 日志 / 用量 / 释放出来的引擎
-  README.md                            就是本文件
+HTTP 400
+{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}
 ```
 
-## 为什么要有这个目录
+这条错误与**你的 API Key 完全无关**，但旧版会把它当成鉴权失败，于是：
 
-`deliver\` 里的东西**验证过才能换**，而验证本身一定要把程序跑起来：真实请求、看日志页、
-看托盘、看用量。跑一次就会在数据目录里留下 `data\logs\`、`data\engine\`、用量 jsonl。
+1. 把当前账户打进 1 小时冷却（额度用完的那一档），
+2. 多把 Key 的账号池被逐个"烧穿"，最后一家都不可用，
+3. 界面上表现为「Key 明明有效，却整家变红」。
 
-放在 `out\` 里跑，`deliver\` 才能一直是「干净、验过、可直接分发」的状态 —— 用户打开交付目录
-不会看到上一轮测试留下的日志和引擎副本。
+实际上，上游拦的是**请求体的形状**：它认得出这些请求是 DeepSeek Harness 这个宿主
+发出的，而不是它认可的官方客户端。触发条件是 system 提示词里的固定句式，**不是凭据**。
 
-## 发布流程（每个版本都照这个走）
+### 现在的处理（三层）
 
-1. **改版本号（两处，必须同步）**
-   - `Cargo.toml` 的 `version`（引擎 `/health`、启动日志用它）
-   - `shell\Cargo.toml` 的 `version` + `shell\src\ipc.rs` 的 `VERSION`（界面品牌位用它）
+| 层 | 做什么 | 触发条件 |
+|---|---|---|
+| ① 指纹改写 | 把宿主身份句（`You are an AI agent powered by DeepSeek Harness`）与两句 `@` 路径说明（**两句连写才是指纹**，单发任一句上游都放行）换成中性措辞 | 每个 WorkBuddy 请求都过 |
+| ② 记忆兜底 | 这家一旦被 11128 拦过，**1 小时内**后续请求直接把整段 system 换成中性文本 | 该供应商在 `wb_blocked` 表里 |
+| ③ 原地重试 | 第一次撞上 11128 → 换中性 system → **同一请求原地重试一次**（不换号、不冷却、不计熔断） | 首次被拦 |
 
-2. **构建引擎**
-   ```powershell
-   $env:PATH = "C:\Users\xuexu\.cargo\bin;" + $env:PATH
-   cargo build --release --manifest-path "D:\IDE\llm-gateway-rust\Cargo.toml"
-   ```
-   ⚠ 必须先有 `target\release\llm-gateway-rust.exe`：`shell\build.rs` 在 release 构建时
-   把引擎字节嵌进外壳，文件不存在会直接 panic。
+> 第 ③ 层每家每进程只兜一次：重试成功之后不再重复改写，避免把用户真正想说的身份信息一直吞掉。
 
-3. **签引擎**（嵌进去的是**签名后**的字节，顺序不能反）
-   ```powershell
-   pwsh -NoProfile -File D:\IDE\llm-gateway-rust\shell\scripts\sign-one.ps1 `
-        -File D:\IDE\llm-gateway-rust\target\release\llm-gateway-rust.exe
-   ```
+**关键点：11128 不再冷却账户、不再记供应商熔断。** 它被判为「请求体指纹问题」，与凭据无关。
 
-4. **构建外壳 + 出安装包**
-   ```powershell
-   cd D:\IDE\llm-gateway-rust\shell
-   npx --yes @tauri-apps/cli@2 build
-   ```
-   ⚠ `npx` 找不到 cargo 时先 `$env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH`。
+### 三个转发路径都覆盖
 
-5. **用已签名的主程序重出安装包**（关键，别跳过）
-   ```powershell
-   pwsh -NoProfile -ExecutionPolicy Bypass -File D:\IDE\llm-gateway-rust\shell\scripts\bundle-signed.ps1
-   ```
-   为什么必须有这一步：`tauri build` 会**自己重编主程序**（带 `custom-protocol` 特性）、
-   往 PE 资源里写 bundle 信息、再 makensis 打包 —— 它产出的主程序是**未签名的**，安装包里嵌的
-   就是这份未签名副本。之后单独去签 `LLM-Gateway-Rust.exe`，安装包里的副本不会跟着变。
-   `bundle-signed.ps1` 做的正是正确顺序：签主程序 → 拿生成的 `installer.nsi` 重新 makensis →
-   签安装包 → 换成 Tauri 的正式文件名。跑完两个文件都是 `Valid`。
+`/v1/chat/completions`（OpenAI 格式）与 `/v1/messages`（Anthropic 格式）的两条分支
+（`forward_anthropic_via_openai` / `forward_anthropic_passthrough`）全部接入了上述三层，
+不会有"换了个协议就绕过"的漏网。
 
-6. **覆盖到本目录**
-   ```powershell
-   Copy-Item D:\IDE\llm-gateway-rust\shell\target\release\LLM-Gateway-Rust.exe `
-             D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLM-Gateway-Rust.exe -Force
-   Copy-Item "D:\IDE\llm-gateway-rust\shell\target\release\bundle\nsis\LLM Gateway Rust_1.1.8_x64-setup.exe" `
-             D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLMGateway-Setup-1.1.8-rust-x64.exe -Force
-   ```
-   旧版本的安装包从这个目录删掉，别攒着。
+### 其它
 
-7. **在这里验**
-   - 启动 `LLM-Gateway-Rust.exe`，确认日志出现
-     `==== LLM Gateway Rust 1.1.8-rust 启动`、
-     `引擎已就绪：…\data\engine\llm-gateway-rust.exe（2.2 MB，sha256 …）`、
-     `网关已就绪：http://127.0.0.1:<端口>/v1`。
-   - `http://127.0.0.1:<端口>/health` 的 `version` 必须是本版号；
-     `/v1/models` 带上 `gateway.config.json` 顶层的 `apiKey` 能列出全部模型。
-   - 打一次真实请求，到「日志」页确认能看到
-     `[req]` / `[route]` / `[call]` / `[usage]` 四行同一请求号，且 `dur` 与 `in/out` 有值。
-   - 打开一个 workbuddy / codebuddy 供应商 → 「鉴权方式」选 workbuddy → 凭据方式切「账号池」→
-     卡片列表有行（开关 / 账号 ID / 来源 / 整行凭据值 / 状态 / ▲▼✕），「刷新状态」不报错；
-     点「🔑 扫码登录」会打开**官方登录页**（页面上自带二维码和短信验证，本工具不伪造登录接口），
-     登录完成后凭据自动落到 `data\workbuddy-auth\<供应商>-<账号>.json` 并填进账户池。
-   - 8 页 smoke（只在 **debug** 外壳上有 CDP）：
-     ```powershell
-     node D:\IDE\llm-gateway-rust\shell\scripts\smoke.mjs "D:\IDE\llm-gateway-rust\target\smoke-out" 9371
-     ```
-     （两个位置参数都要给；只给端口会把端口当输出目录、连默认 9333 然后超时。
-     真跑之前要先 `cargo build` 出 debug 外壳并带 `DSH_GATEWAY_SMOKE_CDP=<端口>` 启动它。）
+- WorkBuddy 请求补了 B3 / W3C 链路头（`x-b3-traceid`、`traceparent` 等），与桌面端一致；
+  极少数中转会把未知 trace 头当异常输入，可用环境变量 `DSH_GATEWAY_WB_TRACE=0` 关掉。
+- 品牌词抹除**跳过路径语境**：DSH 的 runtime context 里写着
+  `…\Programs\DeepSeek Harness\resources\app.asar\dsh\`，安装目录本身就叫这个名字，
+  在路径里改品牌词等于交给模型一个不存在的目录、工具调用直接失败。只有不在 `\` 或 `/`
+  紧邻位置的品牌词才会被换成中性词。
 
-8. **验证通过才发 `deliver\`**
-   ```powershell
-   New-Item -ItemType Directory -Force D:\IDE\llm-gateway-rust\deliver\1.1.8-rust | Out-Null
-   Copy-Item D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLM-Gateway-Rust.exe `
-             D:\IDE\llm-gateway-rust\deliver\1.1.8-rust\ -Force
-   Copy-Item D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLMGateway-Setup-1.1.8-rust-x64.exe `
-             D:\IDE\llm-gateway-rust\deliver\1.1.8-rust\ -Force
-   ```
-   然后写 `deliver\1.1.8-rust\README.md`（体积/验证记录），更新 `STATUS.md`，再 commit。
+## 验证
 
-## 两个必须知道的坑
+- 引擎单测 **112 passed**，外壳单测 **96 passed**。
+- **真机实测**（WorkBuddy 真实上游，非 mock）：`POST /v1/messages` → **200**，正文正常；
+  日志出现 `workbuddy 渠道身份改写：3 处宿主身份句/句式指纹已替换`
+  （3 处 = 身份句 + 两句 `@` 句式），证明改写表在真实请求上生效。
+- **mock 端到端**：假上游第 1 次回 `400 code 11-128`、第 2 次回 200；
+  OpenAI 路径与 Anthropic passthrough 路径均拿到 `200 MOCK-OK after 2 hits`；
+  同进程第二个请求一次成功，证明「每家只兜一次」。
+- 免安装版启动：`/health.version = 1.1.9-rust`、引擎 `rust`、账号快照 **26**、`/v1/models` **26**。
 
-- **端口**：本机 3091 常年被 Electron 版 `LLM Gateway.exe` 占着。Rust 版会自动让路
-  （3092、3093…），界面顶栏显示 `运行中 · 端口 3092（3091 被占用）`。
-  验证时以**界面/日志里的实际端口**为准，不要默认 3091。
-- **数据目录**：免安装版把数据放在 exe 同级的 `data\`。想换位置用环境变量
-  `LLM_GATEWAY_DATA_DIR`；独立跑 WebView2 调试时还要设 `WEBVIEW2_USER_DATA_FOLDER`，
-  否则可能撞上 `HRESULT(0x800700AA)`（资源在使用中）。
-  注意：**用空目录验证会重新生成 API Key**，别拿 `gateway.config.json` 里的旧 key 去测。
+## 文件
+
+| 文件 | 大小 | 说明 |
+|---|---|---|
+| `LLM-Gateway-Rust.exe` | 7,226,664 B | 免安装主程序（引擎已内嵌，单文件可跑） |
+| `LLMGateway-Setup-1.1.9-rust-x64.exe` | 2,425,888 B | NSIS 安装包 |
+
+两个文件均为 `Valid` 数字签名。
+
+## 安装
+
+直接运行安装包覆盖安装即可，**配置与账号池都在 `%APPDATA%` 下，不受影响**。
+免安装版解压到任意目录运行 `LLM-Gateway-Rust.exe`，首次启动会在同目录生成 `data\`。
+
+## 回滚
+
+直接用上一版 `deliver\1.1.8-rust\` 覆盖安装。配置格式未变，双向兼容。

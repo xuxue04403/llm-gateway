@@ -1,9 +1,29 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.8-rust**。
+> 产出可运行的 **1.1.9-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-09 09:50
+> 最后更新：2026-12-09 11:42
+
+## ✅ 1.1.9 交付（2026-12-09 11:42）
+
+**用户实测反馈**（12-09 10 时许）：WorkBuddy 供应商报
+`HTTP 400 {"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`，
+且该错误被当成鉴权失败，把账户一个个打进冷却，最后整家变红 —— 但 Key 本身是好的。
+
+| 问题 | 根因 | 修法 | 验证 |
+| --- | --- | --- | --- |
+| 11128 被误判成 Key 失效 | 上游拦的是**请求体指纹**（system 里的宿主身份句 + 两句 `@` 路径说明），与凭据无关 | `src/quirks.rs` 加 `is_channel_block()`（仅 400 且匹配 11128 / `unapproved channel` / `please send it again`），命中后**不冷却账户、不记熔断** | 单测 `channel_block_detected` |
+| 指纹句式没被识别 | 只抹了身份句 | `PROMPT_FINGERPRINTS` 两句：`Tokens prefixed with @ …` 与 `Relative paths resolve …`；实测**两句连写**才 400，单发任一句都 200 | 单测 `prompt_fingerprints_are_scrubbed`；真机日志「3 处已替换」 |
+| 撞上后请求直接失败 | 没有原地重试 | `neutralize_system()` 整段换中性文本 + 同请求原地重试一次；`wb_blocked` 记 1 小时，后续请求直接走中性 system | 单测 `neutralize_keeps_conversation` / `neutralize_without_system_is_noop` / `wb_block_memory_expires`；mock 两路径均 `MOCK-OK after 2 hits` |
+| 改品牌词改坏路径 | 盲目替换 `DeepSeek Harness` 会命中 `…\Programs\DeepSeek Harness\…` | `scrub_brand_outside_paths()` 跳过紧邻 `\` 或 `/` 的出现 | 单测 `brand_word_in_path_preserved` |
+| Anthropic 路径漏网 | 只改了 OpenAI 那条 | `scrub_workbuddy_body()` 在 `forward_anthropic_via_openai` / `forward_anthropic_passthrough` / `forward_openai` 三处全调 | mock 3497（anthropic）+ 3498（openai）双双通过 |
+| trace 头与桌面端不一致 | — | `src/workbuddy.rs` 补 B3/W3C（`x-b3-*`、`b3`、`x-trace-id`、`traceparent`），`DSH_GATEWAY_WB_TRACE=0` 可关 | 代码层 |
+
+引擎单测 **112 passed**、外壳单测 **96 passed**；版本四处统一 1.1.9；`npx @tauri-apps/cli@2 build` +
+`bundle-signed.ps1` 重打；`out\LLM-Gateway\` 与 `deliver\1.1.9-rust\` 已更新
+（主程序 7,226,664 B、安装包 2,425,888 B，均 `Valid`）；
+运行验证 `/health.version = 1.1.9-rust`、账号快照 26、`/v1/models` 26。
 
 ## ✅ 1.1.8 交付（2026-12-09 09:50）
 

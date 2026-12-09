@@ -566,6 +566,21 @@ pub fn request_headers(
         if intl { msg.clone() } else { req.clone() },
     ));
     h.push(("x-request-trace-id".into(), hex32()));
+    // B3 / W3C trace 四件套：官方客户端（sidecar CLI 是 node）无条件发，国内国际都有。
+    // 抓包见 1.1.1 `codebuddy_proxy.py:1739-1745`。极少数中转会把未知 trace 头当异常输入，
+    // 用 `DSH_GATEWAY_WB_TRACE=0` 关掉。
+    if std::env::var("DSH_GATEWAY_WB_TRACE").map(|v| v.trim() != "0").unwrap_or(true) {
+        let trace_id = hex32();
+        let span_id = hex32()[..16].to_string();
+        let parent = hex32()[..16].to_string();
+        h.push(("x-b3-traceid".into(), trace_id.clone()));
+        h.push(("x-b3-spanid".into(), span_id.clone()));
+        h.push(("x-b3-parentspanid".into(), parent));
+        h.push(("x-b3-sampled".into(), "1".into()));
+        h.push(("b3".into(), format!("{trace_id}-{span_id}-1")));
+        h.push(("x-trace-id".into(), trace_id.clone()));
+        h.push(("traceparent".into(), format!("00-{trace_id}-{span_id}-01")));
+    }
     if intl {
         h.push(("x-root-request-id".into(), hex32()));
         h.push(("x-agent-purpose".into(), "conversation".into()));
