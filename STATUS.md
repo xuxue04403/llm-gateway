@@ -3,9 +3,22 @@
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
 > 产出可运行的 **1.1.10-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-09 19:29
+> 最后更新：2026-12-09 19:44
 
-## ✅ 1.1.10 交付（2026-12-09 19:29）
+## 📦 目录与发布约定
+
+| 目录 | 用途 |
+|---|---|
+| `out\LLM-Gateway\` | **打包前验证位**：最新免安装程序 + 真实数据；验完才发 `deliver\` |
+| `deliver\<版本>\` | 发布位，**只留当前版本**；发新版时删掉上一版目录 |
+| `deliver\1.1.10-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.10-rust-x64.exe` + `README.md` |
+
+发布流程：`cargo build --release`（引擎）→ `cd shell; cargo build --release` → `npx --yes @tauri-apps/cli@2 build`
+→ 主程序若被 tauri 重写导致丢签名，用 `shell\scripts\sign-one.ps1 -File <exe>` 补签 → 覆盖 `out\LLM-Gateway\`
+→ 启动验证 → 复制到 `deliver\<版本>\`。
+验证只用 `out\LLM-Gateway\` 的免安装版，**禁止直接跑安装包测试**（用户 2026-12-08 明确要求）。
+
+## ✅ 1.1.10 交付（2026-12-09 19:44）
 
 **用户实测反馈**（12-09 17:50 / 18:13）：
 1. 「token速度tps也不准确」
@@ -37,8 +50,11 @@
 单测 `estimate_tokens_weights_cjk_and_ascii`。
 
 引擎单测 **121 passed**、外壳单测 **96 passed**；版本四处统一 1.1.10；
-`out\LLM-Gateway\` 已更新（主程序 7,220,736 B、`Valid`，引擎 sha256 `80380966e91a…`）；
-运行验证 `/health.version = 1.1.10-rust`、`/v1/models` 带容量字段、流式请求日志带 `chunks=4`。
+`npx @tauri-apps/cli@2 build` + 个别签名后 `out\LLM-Gateway\` 与 `deliver\1.1.10-rust\` 已更新
+（主程序 7,228,712 B、安装包 2,427,768 B，均 `Valid`；引擎 sha256 `80380966e91a…`）；
+运行验证 `/health.version = 1.1.10-rust`、`/v1/models` 24 个模型 12 个带容量、流式日志 `chunks=1`。
+提交 `0ed95c3`。`deliver\1.1.7-rust\` 与 `deliver\1.1.9-rust\` 已按「只留当前版本」删除
+（历史文件可从 git 提交 `414343a` 找回）。
 
 ## ✅ 1.1.9 交付（2026-12-09 11:42）
 
