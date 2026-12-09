@@ -1,9 +1,40 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.3-rust**。
+> 产出可运行的 **1.1.8-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-09 09:10
+> 最后更新：2026-12-09 09:50
+
+## ✅ 1.1.8 交付（2026-12-09 09:50）
+
+**用户实测反馈**（12-09 09:20）：
+1. 「软件启动的时候或者退出的时候，就是会频繁闪现命令窗口，很快消失那种」
+2. 附了一张桌面端 5.12.3 抓到的登录链接，`https://www.workbuddy.cn/login/?platform=workbuddy&state=…&version=5.12.3&loginSessionId=…&traceparent=00-…-…-01&login_owner_id=…&ww_device_nonce=…`，
+   指出「workbuddy 国内版」的扫码登录应当是这个形态，并说明「软件已经装在电脑了」＝可以直接读它的 asar 当依据。
+
+| 问题 | 根因 | 修法 | 验证 |
+| --- | --- | --- | --- |
+| 启动/退出闪命令窗口 | 外壳的一次性控制台调用没设 `CREATE_NO_WINDOW`：启动时 `reg query` 读代理、`tasklist` 清理残留引擎，退出时 `taskkill` 收摊 | 新增 `shell\src\proc.rs` 的 `Quiet` 扩展（`creation_flags(0x0800_0000)`），`gateway.rs` 9 处 + `ipc.rs` 1 处全改 `.quiet()` | 单测 `quiet_still_runs_a_command`；全仓库只剩测试里一处裸 `cmd` |
+| 国内版登录链接缺参数 | `start()` 原样使用服务端返回的 `authUrl`，桌面端那四个参数是**客户端自己补的** | `decorate_login_url()` 补 `version` / `loginSessionId` / `traceparent` / `login_owner_id` / `ww_device_nonce`，已存在则不覆盖；路径统一成 `/login/` | 实测五个参数齐全，`path=/login/` |
+| 没有「国内版 WorkBuddy」档案 | 只有 intl(workbuddy.ai) 与 codebuddy(copilot.tencent.com) | 新增 `WORKBUDDY_CN`（endpoint `https://www.workbuddy.cn`、platform `workbuddy`、UA `WorkBuddy/5.12.3`），下拉加「WorkBuddy 国内版」 | 单测 `product_key_overrides_host` |
+| 设备指纹每次变 | — | `data\wb-device-nonce` 落盘复用（32 hex） | 两次调用 nonce 相同 |
+
+**依据是装了 5.12.3 的那份 app.asar 本身**（`C:\Program Files\WorkBuddy\versions\5.12.3\resources\app.asar`，
+183 MB / 13249 个条目）：`web-app.js` 里 `redirectToLogin()` 自己往 `/login/` 上拼那四个参数，
+`common2.js` 里 `fetchAuthState()`（POST `/v2{prefix}/auth/state?platform=`，带 `X-No-Authorization` 等头）、
+`loopGetToken()`（GET `/v2{prefix}/auth/token?state=`，1 s 间隔、5 min 上限）。域名表：`workbuddy.cn` /
+`copilot.tencent.com` / `wb.tencentbuddy.com`。实测 `POST https://www.workbuddy.cn/v2/plugin/auth/state?platform=workbuddy`
+带 `{}` 体 → 200 `{state, authUrl}`，与源码一致。
+
+外壳单测 **96 passed**；引擎重编（`1.1.8-rust`，sha256 `cd9f73ab…`）+ 外壳 + `bundle-signed.ps1`；
+`out\LLM-Gateway\` 与 `deliver\1.1.8-rust\` 已更新（主程序 7,224,616 B、安装包 2,425,280 B，均 `Valid`）；
+运行验证 `/health.version = 1.1.8-rust`、账号快照 26、`/v1/models` 26。
+
+### 版本号是**四处**，不是两处（这轮踩的）
+
+`shell\tauri.conf.json` 里也有一行写死的 `"version": "1.1.6"`，Tauri 打包读它 —— 所以第一轮构建出来的
+安装包还叫 `…_1.1.6_x64-setup.exe`。现在四处统一：根 `Cargo.toml`、`shell\Cargo.toml`、
+`shell\tauri.conf.json`、`shell\src\ipc.rs` 的 `VERSION`。**少改任何一处都会出现版本错位。**
 
 ## ✅ 1.1.7 交付（2026-12-09 09:05）
 

@@ -37,6 +37,10 @@ struct Product {
     api_domain: &'static str,
     platform: &'static str,
     ua: &'static str,
+    /// 客户端版本号。`Some` 表示登录地址要补 `version=` / `loginSessionId=` /
+    /// `traceparent=` / `login_owner_id=` / `ww_device_nonce=` 这串桌面端参数
+    /// （国内版 WorkBuddy 5.12.3 的真实行为，用户实测给的样例 URL 就是带全的）。
+    version: Option<&'static str>,
 }
 
 /// 国内版 CodeBuddy（copilot.tencent.com）。`appendSessionParams=false`，无 pluginVersion。
@@ -45,6 +49,7 @@ const CODEBUDDY: Product = Product {
     api_domain: "copilot.tencent.com",
     platform: "ide",
     ua: "CodeBuddyIDE/1.106.1",
+    version: None,
 };
 
 /// 国际版 WorkBuddy（www.workbuddy.ai）。`appendSessionParams=true`，pluginVersion 5.5.2。
@@ -53,16 +58,31 @@ const WORKBUDDY: Product = Product {
     api_domain: "www.workbuddy.ai",
     platform: "workbuddy-ai",
     ua: "workbuddy-ai/5.5.2 workbuddy-ai/5.5.2 CLI/2.156.0",
+    version: None,
 };
 
-/// 按供应商的 baseURL 主机名选档案。判据与 pack.js 一致：主机名含 `workbuddy.ai`
-/// 就是国际版，否则一律按国内版 CodeBuddy 处理。
-pub fn product_for(base_url: &str) -> &'static Product {
+/// 国内版 WorkBuddy 桌面端（www.workbuddy.cn，客户端 5.12.3）。
+///
+/// 它和 CodeBuddy 不是同一个产品：登录页是 `https://www.workbuddy.cn/login/?platform=workbuddy`，
+/// 而且桌面端会在服务端返回的 authUrl 上再补一串「观察/设备」参数（见 `decorate_login_url`）。
+const WORKBUDDY_CN: Product = Product {
+    endpoint: "https://www.workbuddy.cn",
+    api_domain: "www.workbuddy.cn",
+    platform: "workbuddy",
+    ua: "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.63.2",
+    version: Some("5.12.3"),
+};
+
+/// 按供应商的 baseURL 主机名选档案。
+/// `workbuddy.cn` = 国内版 WorkBuddy，`workbuddy.ai` = 国际版，其余按国内版 CodeBuddy 处理。
+fn product_for(base_url: &str) -> &'static Product {
     let host = url::Url::parse(base_url)
         .ok()
         .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
         .unwrap_or_default();
-    if host.contains("workbuddy.ai") {
+    if host.contains("workbuddy.cn") {
+        &WORKBUDDY_CN
+    } else if host.contains("workbuddy.ai") {
         &WORKBUDDY
     } else {
         &CODEBUDDY
@@ -75,7 +95,8 @@ pub fn product_for(base_url: &str) -> &'static Product {
 pub fn product_by_key(key: Option<&str>, base_url: &str) -> &'static Product {
     match key.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("workbuddy") | Some("intl") => &WORKBUDDY,
-        Some("codebuddy") | Some("domestic") | Some("cn") => &CODEBUDDY,
+        Some("workbuddy-cn") | Some("workbuddycn") | Some("cn") | Some("domestic") => &WORKBUDDY_CN,
+        Some("codebuddy") | Some("buddy") => &CODEBUDDY,
         _ => product_for(base_url),
     }
 }
@@ -83,7 +104,8 @@ pub fn product_by_key(key: Option<&str>, base_url: &str) -> &'static Product {
 /// 给界面用的平台清单（顺序即下拉顺序）
 pub fn platforms() -> Value {
     serde_json::json!([
-        { "key": "auto", "label": "自动（按 Base URL）" },
+        { "key": "auto", "label": "自动（按 Base URL 判断）" },
+        { "key": "workbuddy-cn", "label": "WorkBuddy 国内版（workbuddy.cn）" },
         { "key": "workbuddy", "label": "WorkBuddy 国际版（workbuddy.ai）" },
         { "key": "codebuddy", "label": "CodeBuddy 国内版（copilot.tencent.com）" },
     ])
@@ -125,6 +147,66 @@ fn apply_headers(
         rb = rb.header(*k, v);
     }
     rb
+}
+
+/// 小写 hex（`n` 个字节 → `2n` 个字符）。
+fn hex(n: usize) -> String {
+    let bytes: Vec<u8> = (0..n).map(|_| rand::random::<u8>()).collect();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 随机 UUID v4（不引 uuid 依赖，省一个 crate）。
+fn uuid_v4() -> String {
+    let b: [u8; 16] = rand::random();
+    let mut b = b;
+    b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // variant
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// 给国内版 WorkBuddy 的登录地址补上桌面端会带的那串参数。
+///
+/// 用户实测抓到的真实样例（5.12.3）：
+/// `https://www.workbuddy.cn/login/?platform=workbuddy&state=...&version=5.12.3`
+/// `&loginSessionId=...&traceparent=00-<32hex>-<16hex>-01&login_owner_id=...&ww_device_nonce=<32hex>`
+///
+/// 服务端返回的 `authUrl` 只有 `platform` 和 `state`，其余都是客户端自己加的。
+/// 缺了它们登录页也能开，但设备绑定与埋点会缺一块，所以按原样补齐。
+fn decorate_login_url(auth_url: &str, version: &str, device_nonce: Option<&str>) -> String {
+    let Ok(mut u) = url::Url::parse(auth_url) else {
+        return auth_url.to_string();
+    };
+    // 已经是 /login 还是 /login/ 都行，服务端给的是哪个就保留哪个。
+    let nonce = match device_nonce.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => hex(16),
+    };
+    // 桌面端用的路径是 `/login/`（带尾斜杠），服务端返回的是 `/login`。
+    // 统一成带尾斜杠的形态，和桌面端抓到的样例完全一致（有的前端路由只认这一种）。
+    if u.path() == "/login" {
+        u.set_path("/login/");
+    }
+    let extra = [
+        ("version", version.to_string()),
+        ("loginSessionId", uuid_v4()),
+        ("traceparent", format!("00-{}-{}-01", hex(16), hex(8))),
+        ("login_owner_id", uuid_v4()),
+        ("ww_device_nonce", nonce),
+    ];
+    let existing: Vec<String> = u.query_pairs().map(|(k, _)| k.to_string()).collect();
+    {
+        let mut q = u.query_pairs_mut();
+        for (k, v) in extra.iter() {
+            // 服务端以后要是自己带了，就别覆盖。
+            if !existing.iter().any(|e| e == k) {
+                q.append_pair(k, v);
+            }
+        }
+    }
+    u.to_string()
 }
 
 fn text_of(v: &Value, key: &str) -> String {
@@ -204,6 +286,7 @@ pub async fn start(
     proxy: Option<String>,
     base_url: &str,
     product: Option<&str>,
+    device_nonce: Option<String>,
 ) -> Result<Value, String> {
     let p = product_by_key(product, base_url);
     let c = client(proxy);
@@ -224,6 +307,11 @@ pub async fn start(
     let data = body.get("data").cloned().unwrap_or(Value::Null);
     let state = text_of(&data, "state");
     let auth_url = text_of(&data, "authUrl");
+    // 国内版 WorkBuddy 的 authUrl 只带 platform+state，桌面端还会补 version/trace 等参数。
+    let auth_url = match p.version {
+        Some(v) => decorate_login_url(&auth_url, v, device_nonce.as_deref()),
+        None => auth_url,
+    };
     if state.is_empty() || auth_url.is_empty() {
         return Err(format!(
             "登录地址返回里缺 state 或 authUrl：{}",
@@ -236,7 +324,16 @@ pub async fn start(
         "authUrl": auth_url,
         // 注意：不能写 std::ptr::eq(p, &WORKBUDDY) —— `const` 每次引用都会产生一个新临时值，
         // 指针永远不相等，product 会永远是 codebuddy（实测踩过）。按 platform 判最稳。
-        "product": if p.platform == "workbuddy-ai" { "workbuddy" } else { "codebuddy" },
+        "product": match p.platform {
+            "workbuddy-ai" => "workbuddy",
+            "workbuddy" => "workbuddy-cn",
+            _ => "codebuddy",
+        },
+        "productLabel": match p.platform {
+            "workbuddy-ai" => "WorkBuddy 国际版",
+            "workbuddy" => "WorkBuddy 国内版",
+            _ => "CodeBuddy 国内版",
+        },
         "timeoutMs": LOGIN_TIMEOUT_MS,
     }))
 }
@@ -469,9 +566,48 @@ mod tests {
         assert_eq!(product_by_key(Some("workbuddy"), cn).platform, "workbuddy-ai");
         assert_eq!(product_by_key(Some("WORKBUDDY"), cn).platform, "workbuddy-ai");
         assert_eq!(product_by_key(Some("codebuddy"), "https://www.workbuddy.ai/v2").platform, "ide");
+        assert_eq!(product_by_key(Some("workbuddy-cn"), cn).platform, "workbuddy");
+        assert_eq!(product_by_key(Some("domestic"), "https://www.workbuddy.ai/v2").platform, "workbuddy");
         assert_eq!(product_by_key(None, cn).platform, "ide");
         assert_eq!(product_by_key(Some("auto"), cn).platform, "ide");
         assert_eq!(product_by_key(Some(""), "https://www.workbuddy.ai").platform, "workbuddy-ai");
+        assert_eq!(product_by_key(Some(""), "https://www.workbuddy.cn").platform, "workbuddy");
+    }
+
+    /// 国内版 WorkBuddy 的登录地址必须补齐桌面端那串参数（用户实测样例的形态）。
+    #[test]
+    fn decorate_adds_desktop_params() {
+        let u = decorate_login_url(
+            "https://www.workbuddy.cn/login?platform=workbuddy&state=abc",
+            "5.12.3",
+            Some("824a7a708390e197a3323d979d7e77b0"),
+        );
+        assert!(u.starts_with("https://www.workbuddy.cn/login/?platform=workbuddy&state=abc"), "{u}");
+        for k in ["version", "loginSessionId", "traceparent", "login_owner_id", "ww_device_nonce"] {
+            assert!(u.contains(&format!("{k}=")), "缺 {k}: {u}");
+        }
+        assert!(u.contains("version=5.12.3"));
+        assert!(u.contains("ww_device_nonce=824a7a708390e197a3323d979d7e77b0"));
+        // traceparent 形态：00-<32hex>-<16hex>-01
+        let tp = u.split("traceparent=").nth(1).unwrap().split('&').next().unwrap();
+        let parts: Vec<&str> = tp.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "00");
+        assert_eq!(parts[1].len(), 32);
+        assert_eq!(parts[2].len(), 16);
+        assert_eq!(parts[3], "01");
+    }
+
+    /// 服务端已经带了同名参数时不要覆盖（两边都升级时不出双份）。
+    #[test]
+    fn decorate_keeps_existing_params() {
+        let u = decorate_login_url(
+            "https://www.workbuddy.cn/login?version=9.9.9&state=s",
+            "5.12.3",
+            None,
+        );
+        assert_eq!(u.matches("version=").count(), 1, "{u}");
+        assert!(u.contains("version=9.9.9"));
     }
 
     #[test]

@@ -24,6 +24,7 @@ mod ipc;
 mod logger;
 mod model_meta;
 mod paths;
+mod proc;
 mod probe;
 mod settings;
 #[cfg(test)]

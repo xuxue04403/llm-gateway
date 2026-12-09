@@ -413,10 +413,11 @@ function openEditor(i) {
       </h4>
       <div class="row-inline" style="margin-bottom:8px;">
         <button class="btn btn-sm btn-primary" id="edAcctScan">🔑 扫码登录</button>
-        <select class="input" id="edAcctPlatform" title="登录哪个平台。自动 = 按 Base URL 域名判断（含 workbuddy.ai 走国际版，其它走国内版 CodeBuddy）" style="width:210px;">
+        <select class="input" id="edAcctPlatform" title="登录哪个平台。自动 = 按 Base URL 域名判断（含 workbuddy.cn 走国内版 WorkBuddy，含 workbuddy.ai 走国际版，其它走国内版 CodeBuddy）" style="width:190px;">
           <option value="auto">自动（按 Base URL）</option>
-          <option value="workbuddy">WorkBuddy 国际版</option>
-          <option value="codebuddy">CodeBuddy 国内版</option>
+          <option value="workbuddy-cn">国内版 WorkBuddy</option>
+          <option value="workbuddy">国际版 WorkBuddy</option>
+          <option value="codebuddy">国内版 CodeBuddy</option>
         </select>
         <button class="btn btn-sm" id="edAcctAdd">＋ 手动添加</button>
         <button class="btn btn-sm btn-ghost" id="edAcctRefresh">🔄 刷新状态</button>

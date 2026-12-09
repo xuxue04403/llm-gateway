@@ -21,6 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
+use crate::proc::Quiet;
+
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub const LOG_TAIL_MAX: usize = 128 * 1024;
@@ -189,7 +191,7 @@ pub fn detect_proxy() -> Option<(String, String)> {
 
 #[cfg(windows)]
 fn read_registry_proxy() -> Option<String> {
-    let out = Command::new("reg")
+    let out = Command::new("reg").quiet()
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
@@ -214,7 +216,7 @@ fn read_registry_proxy() -> Option<String> {
         }
     }
     // ProxyEnable==0 时即使有 ProxyServer 也不能用
-    let en = Command::new("reg")
+    let en = Command::new("reg").quiet()
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
@@ -1023,7 +1025,7 @@ impl Gateway {
         }
         #[cfg(windows)]
         {
-            let out = Command::new("tasklist")
+            let out = Command::new("tasklist").quiet()
                 .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
                 .stdin(Stdio::null())
                 .output();
@@ -1035,7 +1037,7 @@ impl Gateway {
                 .unwrap_or(false);
             if alive {
                 self.say(&format!("清理残留引擎进程 PID {pid}"));
-                let _ = Command::new("taskkill")
+                let _ = Command::new("taskkill").quiet()
                     .args(["/PID", &pid.to_string(), "/T", "/F"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -1057,7 +1059,7 @@ impl Gateway {
     /// 找出监听该端口的进程（PID + 映像名）。找不到返回 None。
     #[cfg(windows)]
     fn port_owner(&self, port: u16) -> Option<(u32, String)> {
-        let out = Command::new("netstat")
+        let out = Command::new("netstat").quiet()
             .args(["-ano", "-p", "TCP"])
             .stdin(Stdio::null())
             .output()
@@ -1079,7 +1081,7 @@ impl Gateway {
             }
         }
         let pid = pid?;
-        let tl = Command::new("tasklist")
+        let tl = Command::new("tasklist").quiet()
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .stdin(Stdio::null())
             .output()
@@ -1108,7 +1110,7 @@ impl Gateway {
         let script = format!(
             "(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\" -ErrorAction SilentlyContinue).CommandLine"
         );
-        let out = Command::new("powershell")
+        let out = Command::new("powershell").quiet()
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .stdin(Stdio::null())
             .output();
@@ -1154,7 +1156,7 @@ impl Gateway {
         if let Some((pid, name)) = self.port_owner(port) {
             if pid != std::process::id() && self.is_own_engine(pid, &name) {
                 self.say(&format!("端口 {port} 被上一代引擎占用（PID {pid} / {name}），先结束它"));
-                let _ = Command::new("taskkill")
+                let _ = Command::new("taskkill").quiet()
                     .args(["/PID", &pid.to_string(), "/T", "/F"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -1573,7 +1575,7 @@ impl Gateway {
             return json!({"ok": true, "already": true});
         }
         #[cfg(windows)]
-        let killed = Command::new("taskkill")
+        let killed = Command::new("taskkill").quiet()
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

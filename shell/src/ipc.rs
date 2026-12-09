@@ -11,6 +11,7 @@
 use crate::gateway::Gateway;
 use crate::logger::register_secret;
 use crate::paths;
+use crate::proc::Quiet;
 use crate::probe;
 use crate::settings::Settings;
 use crate::usage;
@@ -23,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const APP_NAME: &str = "LLM Gateway Rust";
-pub const VERSION: &str = "1.1.7-rust";
+pub const VERSION: &str = "1.1.8-rust";
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -92,16 +93,14 @@ impl AppState {
         // 只读注册表判断，不触碰 autostart 插件（避免无谓地改写启动项）
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            if let Ok(out) = std::process::Command::new("reg")
+            if let Ok(out) = std::process::Command::new("reg").quiet()
                 .args([
                     "query",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
                     "/v",
                     "LLM Gateway Rust",
                 ])
-                .creation_flags(0x0800_0000)
-                .output()
+                        .output()
             {
                 return out.status.success();
             }
@@ -1318,6 +1317,27 @@ pub fn cfg_generate_key() -> Value {
 // ipc 命令跑在主线程，长阻塞会把整个 WebView 冻住。渲染层用 setInterval 驱动轮询，
 // 每条命令只发 1 个请求（≤20 秒超时）。
 
+/// 本机的 `ww_device_nonce`：首次生成后一直复用（和桌面端 `~/.workbuddy/login-device-nonce`
+/// 一样的作用 —— 同一台机器多次登录应表现为同一台设备）。
+fn wb_device_nonce(app: &AppHandle) -> Option<String> {
+    let s = st(app).ok()?;
+    let path = s.data_dir.join("wb-device-nonce");
+    if let Ok(t) = std::fs::read_to_string(&path) {
+        let t = t.trim().to_string();
+        if t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(t);
+        }
+    }
+    let fresh: String = (0..16).map(|_| format!("{:02x}", rand::random::<u8>())).collect();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::write(&path, &fresh).is_err() {
+        return Some(fresh);
+    }
+    Some(fresh)
+}
+
 /// 取供应商的 baseURL 与网关解析到的代理，供扫码登录用。
 fn login_ctx(app: &AppHandle, provider: &str) -> Result<(String, Option<String>), Value> {
     let s = st(app)?;
@@ -1349,7 +1369,8 @@ pub async fn wb_login_start(app: AppHandle, provider: String, product: Option<St
         Ok(v) => v,
         Err(e) => return e,
     };
-    match crate::wblogin::start(proxy, &base, product.as_deref()).await {
+    let nonce = wb_device_nonce(&app);
+    match crate::wblogin::start(proxy, &base, product.as_deref(), nonce).await {
         Ok(v) => v,
         Err(e) => json!({ "ok": false, "error": e }),
     }

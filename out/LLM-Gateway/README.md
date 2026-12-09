@@ -1,11 +1,11 @@
 # out\LLM-Gateway —— 打包前的固定验证位
 
-这个目录**不是**发布位。发布位是 `..\..\deliver\1.1.7-rust\`。
+这个目录**不是**发布位。发布位是 `..\..\deliver\1.1.8-rust\`。
 
 ```
 out\LLM-Gateway\
   LLM-Gateway-Rust.exe                 免安装主程序（引擎已嵌进 exe，首次启动释放）
-  LLMGateway-Setup-1.1.7-rust-x64.exe  NSIS 安装包
+  LLMGateway-Setup-1.1.8-rust-x64.exe  NSIS 安装包
   data\                                本机真实数据：配置 / 日志 / 用量 / 释放出来的引擎
   README.md                            就是本文件
 ```
@@ -59,14 +59,14 @@ out\LLM-Gateway\
    ```powershell
    Copy-Item D:\IDE\llm-gateway-rust\shell\target\release\LLM-Gateway-Rust.exe `
              D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLM-Gateway-Rust.exe -Force
-   Copy-Item "D:\IDE\llm-gateway-rust\shell\target\release\bundle\nsis\LLM Gateway Rust_1.1.7_x64-setup.exe" `
-             D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLMGateway-Setup-1.1.7-rust-x64.exe -Force
+   Copy-Item "D:\IDE\llm-gateway-rust\shell\target\release\bundle\nsis\LLM Gateway Rust_1.1.8_x64-setup.exe" `
+             D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLMGateway-Setup-1.1.8-rust-x64.exe -Force
    ```
    旧版本的安装包从这个目录删掉，别攒着。
 
 7. **在这里验**
    - 启动 `LLM-Gateway-Rust.exe`，确认日志出现
-     `==== LLM Gateway Rust 1.1.7-rust 启动`、
+     `==== LLM Gateway Rust 1.1.8-rust 启动`、
      `引擎已就绪：…\data\engine\llm-gateway-rust.exe（2.2 MB，sha256 …）`、
      `网关已就绪：http://127.0.0.1:<端口>/v1`。
    - `http://127.0.0.1:<端口>/health` 的 `version` 必须是本版号；
@@ -86,13 +86,13 @@ out\LLM-Gateway\
 
 8. **验证通过才发 `deliver\`**
    ```powershell
-   New-Item -ItemType Directory -Force D:\IDE\llm-gateway-rust\deliver\1.1.7-rust | Out-Null
+   New-Item -ItemType Directory -Force D:\IDE\llm-gateway-rust\deliver\1.1.8-rust | Out-Null
    Copy-Item D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLM-Gateway-Rust.exe `
-             D:\IDE\llm-gateway-rust\deliver\1.1.7-rust\ -Force
-   Copy-Item D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLMGateway-Setup-1.1.7-rust-x64.exe `
-             D:\IDE\llm-gateway-rust\deliver\1.1.7-rust\ -Force
+             D:\IDE\llm-gateway-rust\deliver\1.1.8-rust\ -Force
+   Copy-Item D:\IDE\llm-gateway-rust\out\LLM-Gateway\LLMGateway-Setup-1.1.8-rust-x64.exe `
+             D:\IDE\llm-gateway-rust\deliver\1.1.8-rust\ -Force
    ```
-   然后写 `deliver\1.1.7-rust\README.md`（体积/验证记录），更新 `STATUS.md`，再 commit。
+   然后写 `deliver\1.1.8-rust\README.md`（体积/验证记录），更新 `STATUS.md`，再 commit。
 
 ## 两个必须知道的坑
 
