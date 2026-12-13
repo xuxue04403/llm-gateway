@@ -68,7 +68,7 @@
         + '<span class="usage-dot" style="background:' + PALETTE[i % PALETTE.length] + '"></span>'
         + '<span class="usage-legend-name" title="' + esc(label) + '">' + esc(label) + '</span>'
         + '<span class="usage-legend-val">' + compact(v) + '</span>'
-        + '<span class="usage-legend-pct">' + (v / total * 100).toFixed(1) + '%</span>'
+        + '<span class="usage-legend-pct" title="占本维度 Token 的比例（不是缓存命中率）">' + (v / total * 100).toFixed(1) + '%</span>'
         + '</div>';
     }).join('');
 
@@ -178,7 +178,7 @@
       + '<td class="usage-num">' + (r.fail ? '<span class="usage-badge bad">' + r.fail + '</span>' : '<span class="usage-badge ok">0</span>') + '</td>'
       + '</tr>').join('');
     return '<div class="usage-scroll"><table class="usage-table"><thead><tr>'
-      + '<th>' + esc(title) + '</th><th>请求</th><th>Token</th><th>缓存读</th><th>命中率</th><th>平均耗时</th><th>失败</th>'
+      + '<th>' + esc(title) + '</th><th>请求</th><th>Token</th><th>缓存读</th><th title="缓存命中率 = 缓存读 ÷ 总输入（与环形图里的「占比」不是一回事）">缓存命中</th><th>平均耗时</th><th>失败</th>'
       + '</tr></thead><tbody>' + body + '</tbody></table></div>';
   }
 

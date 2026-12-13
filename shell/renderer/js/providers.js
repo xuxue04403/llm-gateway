@@ -28,6 +28,18 @@ let wbLoginStarting = false;
 
 /* ==================== 列表 ==================== */
 
+/**
+ * 毫秒 → 人话。只用于**展示**（配置与引擎仍按毫秒传）。
+ * 整数分钟给「3 分钟」，整秒给「30 秒」，非整秒才退回「25000 ms」。
+ */
+function fmtTimeout(ms) {
+  const v = Number(ms) || 0;
+  if (!v) return '';
+  if (v % 60000 === 0) return (v / 60000) + ' 分钟';
+  if (v >= 10000 && v % 1000 === 0) return (v / 1000) + ' 秒';
+  return v + ' ms';
+}
+
 function filteredProviders() {
   const q = String(($('#pvSearch') || {}).value || '').trim().toLowerCase();
   const list = (LG.config && LG.config.providers) || [];
@@ -66,7 +78,9 @@ LG.renders.providers = function renderProviders() {
     if (p.clientProfile) tags.push(`<span class="tag sm purple">仿真 ${esc(p.clientProfile)}</span>`);
     if (p.auth) tags.push(`<span class="tag sm info">${esc(p.auth)}</span>`);
     if (keys > 1) tags.push(`<span class="tag sm info">${keys} 把 Key</span>`);
-    if (p.timeoutMs) tags.push(`<span class="tag sm">超时 ${esc(p.timeoutMs)}ms</span>`);
+    // 2026-12-13 评审 P1：别再直接摊毫秒。「超时 180000ms」要用户自己心算 =
+    // 3 分钟；改成按量级给人话，非整秒才退回 ms。
+    if (p.timeoutMs) tags.push(`<span class="tag sm">超时 ${esc(fmtTimeout(p.timeoutMs))}</span>`);
     if (p.proxy === false || p.noProxy === true) tags.push('<span class="tag sm">直连</span>');
     return `
     <div class="prov ${p.enabled === false ? 'off' : ''}" draggable="true" data-idx="${i}">
@@ -437,9 +451,9 @@ function openEditor(i) {
       <button class="btn btn-sm btn-primary" id="edFetchAll" title="拉取该上游的全部模型，自动填好上下文长度/图片能力/超时，并自动把 deepseek-ai/deepseek-v4.1-flash 这类名字映射成 deepseek-v4.1-flash">⚡ 一键获取全部模型</button>
       <button class="btn btn-sm btn-ghost" id="edFetchCatalog">仅拉取 ID 列表</button>
     </h4>
-    <div class="table-wrap" style="max-height:300px;">
+    <div class="table-wrap" style="max-height:340px;">
       <table class="tbl" id="edModelTable">
-        <thead><tr><th style="width:26%">上游模型 ID</th><th style="width:17%">映射为（留空=同名）</th><th style="width:9%" title="该模型的上游协议（逐模型）。留空 = 跟随供应商级 protocol，再不行跟随客户端。按模型区分协议的上游（如 opencode-go）留空会直接 400。">协议</th><th style="width:6%" title="勾选后才能向该模型发图">图片</th><th style="width:12%">上下文</th><th style="width:11%">最大输出</th><th style="width:11%" title="留空则用供应商级的超时">超时(ms)</th><th></th></tr></thead>
+        <thead><tr><th style="width:30%">上游模型 ID</th><th style="width:24%">映射为（留空=同名）</th><th style="width:88px" title="该模型的上游协议（逐模型）。留空 = 跟随供应商级 protocol，再不行跟随客户端。按模型区分协议的上游（如 opencode-go）留空会直接 400。">协议</th><th title="逐模型覆盖：图片开关 / 上下文 / 最大输出 / 超时。都留空 = 用供应商级或上游默认值。">参数覆盖</th><th style="width:34px"></th></tr></thead>
         <tbody></tbody>
       </table>
     </div>
@@ -1053,10 +1067,12 @@ function modelRow(e) {
     <td><input class="input" data-f="up" value="${attr(e.up || '')}" placeholder="上游真实模型 ID" style="width:100%" /></td>
     <td><input class="input" data-f="as" value="${attr(e.as && e.as !== e.up ? e.as : '')}" placeholder="留空 = 同名" style="width:100%" /></td>
     <td><select class="input" data-f="api" title="该模型的上游协议。留空/跟随 = 用供应商级 protocol，再不行跟随客户端请求。同一家可以混用三种协议，所以这是**逐模型**的 —— 留空会在按模型区分协议的上游上直接 400。">${opts}</select></td>
-    <td style="text-align:center;"><input type="checkbox" data-f="vision" ${e.vision ? 'checked' : ''} /></td>
-    <td><input class="input" data-f="contextWindow" type="number" value="${attr(e.contextWindow || '')}" placeholder="—" style="width:100%" /></td>
-    <td><input class="input" data-f="maxTokens" type="number" value="${attr(e.maxTokens || '')}" placeholder="—" style="width:100%" /></td>
-    <td><input class="input" data-f="timeoutMs" type="number" value="${attr(e.timeoutMs || '')}" placeholder="留空=供应商级" title="逐模型超时（毫秒）。留空则用供应商级的值。同一家里慢模型与快模型的速度能差一个数量级，分开设才不会互相拖累。" style="width:100%" /></td>
+    <td class="mparams">
+      <label class="mparam chk" title="勾选后才能向该模型发图"><span class="mp-label">图片</span><input type="checkbox" data-f="vision" ${e.vision ? 'checked' : ''} /></label>
+      <span class="mparam"><span class="mp-label">上下文</span><input class="input" data-f="contextWindow" type="number" value="${attr(e.contextWindow || '')}" placeholder="—" title="这个模型能吃多长的上下文。留空 = 客户端按自己的默认值发请求。" /></span>
+      <span class="mparam"><span class="mp-label">输出</span><input class="input" data-f="maxTokens" type="number" value="${attr(e.maxTokens || '')}" placeholder="—" title="单次回复的上限。留空 = 交给上游默认值。" /></span>
+      <span class="mparam"><span class="mp-label">超时 ms</span><input class="input" data-f="timeoutMs" type="number" value="${attr(e.timeoutMs || '')}" placeholder="供应商级" title="逐模型超时（毫秒）。留空则用供应商级的值。同一家里慢模型与快模型的速度能差一个数量级，分开设才不会互相拖累。" /></span>
+    </td>
     <td><button class="icon-btn" data-del="1" title="删除该行">✕</button></td>`;
   tr.querySelector('[data-del]').addEventListener('click', () => {
     tr.remove();

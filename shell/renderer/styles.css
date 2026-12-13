@@ -249,8 +249,13 @@ select.input { cursor: pointer; }
 }
 .kv:hover { border-color: var(--border); background: var(--panel-2); }
 .kv .k { color: var(--text-mute); font-size: 11.5px; width: 132px; flex: 0 0 auto; }
-.kv .v { font-family: var(--mono); font-size: 11.5px; color: #9fd0ff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.kv .copy { margin-left: auto; color: var(--text-mute); font-size: 11px; flex: 0 0 auto; }
+.kv .v { font-family: var(--mono); font-size: 11.5px; color: #9fd0ff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; min-width: 0; }
+/* 2026-12-13 评审 P1：`margin-left:auto` 把「复制」推到行尾，值在 x≈373、按钮在 x≈1363，
+   中间 838px 空白 —— 视线要跨过半个窗口才能确认"复制的是哪一行"。
+   改成紧跟值，右对齐交给留白。整行本来就可点复制，按钮只是提示。 */
+.kv .copy { margin-left: 10px; color: var(--text-mute); font-size: 11px; flex: 0 0 auto; }
+.kv:hover .copy { color: var(--text-dim); }
+.kv .v.masked { letter-spacing: .5px; color: var(--text-dim); }
 
 /* ================= 供应商列表 ================= */
 .prov-list { display: flex; flex-direction: column; gap: 6px; }
@@ -565,3 +570,39 @@ label.chk .hint { display: inline; }
       JS 在 toast() 里按抽屉可见性加 with-drawer 类，这里只负责让开。 */
 .toasts.with-drawer { bottom: 76px; }
 
+
+/* ================= 2026-12-13 评审 P1 ================= */
+
+/* 1) 防护计数：三张 stat-card（大号 0）压成一行 chip。
+      名称 + 次数 + 开关状态都还在，高度从 200px 降到 52px。 */
+.guard-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.guard-item {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 6px 12px; border-radius: 999px;
+  background: var(--bg-soft); border: 1px solid var(--border);
+}
+.guard-item .gk { color: var(--text-dim); font-size: 12px; }
+.guard-item b { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* 2) 设置页：输入框/下拉被 1fr 拉到 1100px 宽（端口一个数字框、策略一个超长下拉），
+      同一列控件宽窄差 10 倍。给非 .short 控件一个上限，右侧留给说明文字。 */
+.form-grid .field .input:not(.short) { max-width: 560px; }
+
+/* 3) 供应商抽屉的模型映射表：原来 8 列挤在 691px 里，
+      每列 42–150px，数字框只剩 45px（标题被竖排成「图 片」「上下文 出」）。
+      改成 5 列：上游 ID / 映射为 / 协议 / 参数覆盖 / 删除，
+      4 个覆盖项在参数格里自动换行，每个都拿得到 90px 以上。 */
+.drawer { width: clamp(560px, 70vw, 1080px); }
+.mparams { display: grid; grid-template-columns: 52px repeat(3, minmax(0, 1fr)); gap: 8px 10px; align-items: start; }
+.mparam { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.mparam .mp-label { color: var(--text-mute); font-size: 10.5px; white-space: nowrap; }
+.mparam .input { width: 100%; min-width: 0; height: 27px; padding: 2px 5px; font-size: 11px; }
+/* 数字框里最长的真实值是 1048576（7 位）：11px 等宽下 52px 内容宽正好放得下，
+   12px 会截成 1048…（实测过，别改回去）。 */
+.mparam .chk { gap: 5px; }
+/* 参数格里只有 65px：Chromium 的 number 微调按钮会占掉 ~18px，7 位的 1048576
+   被截成 104857。这几个框本来就是"打字的地方"，微调按钮没有任何用处 —— 去掉。
+   去掉后内容宽 55px，11px 等宽下一行放得下 8 位。 */
+.mparams .input[type="number"] { appearance: textfield; -moz-appearance: textfield; }
+.mparams .input[type="number"]::-webkit-inner-spin-button,
+.mparams .input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }

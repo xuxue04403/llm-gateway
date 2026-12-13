@@ -296,7 +296,10 @@ function modelNames() { return collectModels().map((m) => m.id); }
 function fmtNum(n) {
   const v = Number(n || 0);
   if (!v) return '—';
-  if (v >= 1048576 && v % 1048576 === 0) return (v / 1048576) + 'M';
+  // 2026-12-13 评审 P1：原来只在「恰好是 1024² 的整数倍」时才给 M，于是
+  // 1048576 显示 1M、1024000 却显示 1024K、1048000 显示 1048K —— 同一个量级的
+  // 数字在表里混着三种写法。改成按 1e6 / 1e3 两档统一四舍五入。
+  if (v >= 1e6) return (v / 1e6).toFixed(v % 1e6 === 0 ? 0 : 1) + 'M';
   if (v >= 1000) return Math.round(v / 1000) + 'K';
   return String(v);
 }

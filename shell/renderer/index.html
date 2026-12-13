@@ -148,19 +148,13 @@
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-head"><h2>接入信息</h2><span class="hint">点任意一行即复制</span></div>
-          <div class="kv-list" id="dashEndpoints"></div>
-          <div class="row-inline" style="margin-top:12px;">
-            <button class="btn" id="btnRegenKey">重新生成统一 Key</button>
-            <button class="btn" id="btnCopyAll">复制全部接入信息</button>
-            <span class="hint" id="regenHint">重新生成后需要重跑「客户端接入」，否则旧配置会 401。</span>
-          </div>
-        </div>
-
         <!-- 防护计数（2026-10-25，审计 R11）：magpie 三项防护默认全开，但此前在界面上
              完全不可见 —— 用户无法知道网关替他拦下了多少次死循环。一个"默默保护你"
-             的功能与被关掉没有区别：既无法确认它在工作，也无法在它误伤时被发现。 -->
+             的功能与被关掉没有区别：既无法确认它在工作，也无法在它误伤时被发现。
+
+             2026-12-13 评审 P1：原来是三张 stat-card（大号 0 + 说明），在 1440 宽的
+             首屏里占掉 200px 只为说"三个 0"。压成一行 chip 后同样的信息只占 52px，
+             把首屏让给账户池（日常真正要看的东西）。 -->
         <div class="card">
           <div class="card-head"><h2>防护计数</h2><span class="hint">本进程内实际拦下的次数（重启归零）</span></div>
           <div id="guardsBox"></div>
@@ -175,6 +169,18 @@
             </div>
           </div>
           <div id="healthBox"><div class="empty">网关未运行，暂无数据。</div></div>
+        </div>
+
+        <!-- 接入信息放在最后：这是一次性配置（接客户端时来看一眼），
+             不是每天的必看项；2026-12-13 评审 P1 把它从首屏第二块下移。 -->
+        <div class="card">
+          <div class="card-head"><h2>接入信息</h2><span class="hint">点任意一行即复制</span></div>
+          <div class="kv-list" id="dashEndpoints"></div>
+          <div class="row-inline" style="margin-top:12px;">
+            <button class="btn" id="btnRegenKey">重新生成统一 Key</button>
+            <button class="btn" id="btnCopyAll">复制全部接入信息</button>
+            <span class="hint" id="regenHint">重新生成后需要重跑「客户端接入」，否则旧配置会 401。</span>
+          </div>
         </div>
       </section>
 
