@@ -1,9 +1,9 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.11-rust**。
+> 产出可运行的 **1.1.12-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-13 19:40
+> 最后更新：2026-12-13 21:40
 
 ## 📦 目录与发布约定
 
@@ -11,12 +11,71 @@
 |---|---|
 | `out\LLM-Gateway\` | **打包前验证位**：最新免安装程序 + 真实数据；验完才发 `deliver\` |
 | `deliver\<版本>\` | 发布位，**只留当前版本**；发新版时删掉上一版目录 |
-| `deliver\1.1.11-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.11-rust-x64.exe` + `README.md` |
+| `deliver\1.1.12-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.12-rust-x64.exe` + `README.md`；`1.1.11-rust\` 留作回滚 |
 
 发布流程：`cargo build --release`（引擎）→ `cd shell; cargo build --release` → `npx --yes @tauri-apps/cli@2 build`
 → 主程序若被 tauri 重写导致丢签名，用 `shell\scripts\sign-one.ps1 -File <exe>` 补签 → 覆盖 `out\LLM-Gateway\`
 → 启动验证 → 复制到 `deliver\<版本>\`。
 验证只用 `out\LLM-Gateway\` 的免安装版，**禁止直接跑安装包测试**（用户 2026-12-08 明确要求）。
+
+## ✅ 1.1.12 交付（2026-12-13 21:40）
+
+**用户诉求**（m05868）：「用 DSH Design Studio 看看 LLM gateway rust 前端界面设计，给出优化建议」→
+（m06958）「完成后续剩下的，然后进行全面测试，无误后发布版本 1.1.12」。
+
+### 怎么评的
+
+1. 用 debug 构建 + `DSH_GATEWAY_SMOKE_CDP` 起一个隔离实例（`LLM_GATEWAY_DATA_DIR=target\design\data`），
+   通过 CDP 在 1440×900 下逐页截图（`target\design\shots\`），另拍 1920×1200 与 1280×800 对照。
+2. 把渲染层的 HTML/JS 拷到 `target\design\static\` 做静态快照，喂给 `check_design`
+   （6 屏 × 2 种尺寸），拿到 **90 条**可度量的问题：对比度、重叠、超出、点击区、字号。
+3. 按「严重 → 重要 → 细节」分三档，逐条改源文件、重建、重新截图核对。
+
+### P0（4 项，提交 `cbbcaf8`）
+
+| 问题 | 修法 | 实测 |
+|---|---|---|
+| `--text-mute: #6d7a8d` 在全站 3.61–4.04:1，低于 4.5:1（供应商页顶部路由说明最严重） | 变量改 `#8593a9`，重调 `.hint` / `.brand-ver` / `.nav-badge` / `.usage-badge.bad` | 4.8:1 以上 |
+| 客户端卡标题被 flex 挤成竖排「ds h (DS Hharn ess /DS H桌 面版)」 | `h3` 改 `flex-wrap: wrap`，标签独立成行 | 一行标题 + 一行标签 |
+| **切「账号池」模式静默删除 `apiKey`/`apiKeys`**，池空时变成零凭据 | 切模式时自动把现有 Key 转成 `acct1..N` 并 toast 说明 | 不再丢配置 |
+| 抽屉 `48vw`(=691px) 正好盖住该家的账号池行；toast 压在「应用」上 | 抽屉 48vw→70vw（上限 1080）；toast 改顶部居中 | 不再遮挡 |
+
+### P1（6 项，提交 `1161c4d`）
+
+| 问题 | 修法 | 实测 |
+|---|---|---|
+| 概览顺序主次颠倒：接入信息在第二块、账户池要滚动才看得见 | 顺序改「KPI → 防护计数 → 账户池 → 接入信息」；防护计数 3 张卡(200px) 压成 chip | chip 行 **33px**，首屏可见 **12 行账户** |
+| 接入信息的值与「复制」相距 838px | 去掉 `.copy` 的 `margin-left:auto` | **20px** |
+| 统一 API Key 明文常显 | 显示打码 `dsh-gateway-v1••••••••`，`data-copy` 保留原文 | 点行仍复制完整 Key |
+| 模型映射表 8 列挤 691px：数字框 45px、表头竖排、`1048576`→`1048…` | 8 列→5 列，参数做成带标签的 4 格网格；抽屉 691→1008px；隐藏 number 微调箭头（吃掉 ~18px） | `rowH=63`、`th=[286,229,91,300,48]`、7 位数字完整 |
+| `超时 180000ms` / 上下文 `1048K` 混排 | 新增 `fmtTimeout()`；`fmtNum()` 统一 1e6/1e3 两档 | `超时 3 分钟` / `1.0M`、`1M`、`200K` |
+| 使用记录表头「命中率」与环形图「占比」同叫 `%` 无区分；设置页控件 110px vs 1100px | 列名改「缓存命中」+ 两处算式 title；输入上限 560px | 宽度集合 `[110,560,560,110,110,110,560,560,560]` |
+
+### P2（点击区）
+
+`copy-btn` 21×21→24×24、`idx-in` 26×19→28×24、`.chk` 最小高度 24px
+（勾选框本身仍是 15px 视觉尺寸，点击目标是包住它的 `<label>`，高度 ≥24px）。
+
+### 验证与交付
+
+- 引擎 `cargo test --release` → **122 passed / 0 failed**；外壳 `cargo test` → **96 passed / 0 failed**。
+- 8 页 smoke（debug + CDP）：8 个视图全 active、`errorCount=0`、`brandVer=v1.1.12-rust`。
+- release 构建实测（`out\LLM-Gateway\`，真实上游）：`/health` → `version=1.1.12-rust providers=15`；
+  `/v1/models` → 24 个；`/v1/messages` 与 `/v1/chat/completions` 各打一次 `deepseek-v4.1-flash` 均返回「收到」。
+- 版本号四处齐改：`Cargo.toml` `1.1.12-rust`、`shell\Cargo.toml` `1.1.12`、`shell\tauri.conf.json` `1.1.12`、`shell\src\ipc.rs` `1.1.12-rust`。
+- 打包踩坑记录：`npx @tauri-apps/cli@2 build` **必须先把 `%USERPROFILE%\.cargo\bin` 加进 PATH**，
+  否则报 `failed to run 'cargo metadata' … program not found`（`bundle-signed.ps1` 里也是同样要求）。
+- 产物：主程序 **7,233,320 B**、安装包 **2,431,568 B**，两者签名 `Valid`；
+  `deliver\1.1.12-rust\` 新建、`1.1.10-rust\` 删除（只留当前 + 上一版）；
+  `out\LLM-Gateway\` 覆盖为 1.1.12（旧 1.1.11 安装包已删），README 同步为 1.1.12 口径。
+
+### 相邻待办（未做）
+
+- `check_design` 的 6 条「被窗口按钮挡住」是**静态快照的假阳性**：快照按 macOS 红绿灯留白，本项目是 Windows 自绘标题栏，不适用。
+- 模型表 `table-wrap` 仍是 `max-height: 340px`（4 行可见），6 条模型的家里要滚一下；要更宽松可调大。
+- 「端点分布」只有一个 `/messages` 时环形图是 100% 单色环，信息量为零，可改成单行文本。
+
+
 
 ## ✅ 1.1.11 交付（2026-12-13 19:40）
 
@@ -63,6 +122,8 @@
 - 根因：网关回给客户端的 **Anthropic 形状** usage 里 `input_tokens` 含缓存，同时又回 `cache_read_input_tokens`；DSH 的分母是 `uncachedInput + cacheRead + cacheWrite`，`prompt_tokens=158 / cached=128` 被算成 `158+128` 而不是 `158` → 命中率腰斩。复算 amd 46.8% / opencode 47.3% / workbuddy 44.1%，与界面逐项吻合。
 - 修法（**1.1.10 已上，提交 `0ed95c3`**）：`src/translate.rs:397-415 anthropic_usage()` 与 `src/sse.rs:328-335` 改成 `input_tokens = prompt_tokens - cached_tokens`（`saturating_sub` 防下溢），三段相加仍等于上游 `prompt_tokens`。单测 `cached_tokens_surface_as_cache_read`（100/80 → 20+80+0=100）、`cached_tokens_larger_than_prompt_does_not_underflow`、`no_cache_details_keeps_prompt_tokens` 覆盖。
 - **不要再去找 DSH「0.6.40」来升级**：本机是桌面版 `0.3.0-rc.1`（`resources\app.asar` 里 `dsh\package.json` 的 `@deepseek-ai/dsh-desktop-runtime` 版本，`dsh --version` 同值），GitHub 公开最新是 `v0.3.0-alpha.1`（2026-12-11），按语义化版本 **rc.1 比 alpha.1 新**，没有更高版本；更新 feed `download.deepseek.com/dsh-desk/feeds/win-x64/latest.yml` 也不返回任何元数据。DSH 自己的「缓存未命中」拆桶（-b/+c）属于它内部口径，网关影响不到。
+
+## ✅ 1.1.10 交付（2026-12-12 23:30）
 
 **用户实测反馈**（12-09 17:50 / 18:13）：
 1. 「token速度tps也不准确」
