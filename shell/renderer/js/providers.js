@@ -608,7 +608,21 @@ function wireCredMode() {
   seg.querySelectorAll('button[data-mode]').forEach((b) => {
     b.addEventListener('click', () => {
       if (b.disabled) return;
+      const from = credMode;
       credMode = b.dataset.mode;
+      // 切到账号池时把 Key 行里现有的 Key 转成账号种子。
+      // 不转的话，两种模式是互斥写入的：「应用」会删掉 apiKey/apiKeys，
+      // 用户只是点一下模式、再点应用，这家就没有凭据了，而且全程没有任何提示
+      // （12 月界面评审列出的数据丢失陷阱）。
+      if (credMode === 'accounts' && from !== 'accounts' && !editorAccounts.length) {
+        const raw = ($('#edKeys') || {}).value || '';
+        const keys = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (keys.length) {
+          keys.forEach((k) => editorAccounts.push({ id: nextAcctId(), source: 'apiKey', apiKey: k, enabled: true }));
+          renderAccountRows();
+          toast('已把 ' + keys.length + ' 把 Key 转成账号；应用后 Key 字段会清空，改由账号池调度', 'ok', 5200);
+        }
+      }
       syncCredModeUi();
     });
   });
@@ -1710,6 +1724,12 @@ function applyEditor() {
   LG.renders.models();
   renderTopbar();
   toast('已应用到工作副本，记得点「保存并生效」', 'warn', 4200);
+  // 互斥写入的副作用要说出来：账号池模式会删掉这家原来的 Key。
+  // 上面切模式时已经把它们转成账号了；这里兜的是「手动删掉账号、改用池」的路径。
+  const droppedKeys = isAcctMode && (Array.isArray(prev.apiKeys) && prev.apiKeys.length ? prev.apiKeys.length : (prev.apiKey ? 1 : 0));
+  if (droppedKeys) {
+    toast('账号池模式：这家的 ' + droppedKeys + ' 把 Key 已从配置里移除，调度改由账号池负责', 'warn', 6000);
+  }
 }
 
 /* ==================== 新增供应商 ==================== */

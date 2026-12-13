@@ -54,7 +54,7 @@
 .usage-t { color: var(--muted, #94a3b8); }
 .usage-badge { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px; }
 .usage-badge.ok { background: rgba(16, 185, 129, .14); color: #10b981; }
-.usage-badge.bad { background: rgba(239, 68, 68, .14); color: #ef4444; }
+.usage-badge.bad { background: rgba(239, 68, 68, .14); color: #fca5a5; }
 
 /* 明细筛选 */
 .usage-filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }

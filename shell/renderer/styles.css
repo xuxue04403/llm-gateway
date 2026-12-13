@@ -9,7 +9,9 @@
   --border-soft: #202836;
   --text: #e6ebf2;
   --text-dim: #9aa7bc;
-  --text-mute: #6d7a8d;
+  /* 2026-12-13 评审：原 #6d7a8d 在 --panel 上只有 3.88:1、在 --panel-2 上 3.61:1，
+     辅助文字整屏不达 WCAG AA 的 4.5:1。提到 #8a97ac：panel 上 5.2:1、bg 上 5.9:1。 */
+  --text-mute: #8a97ac;
   --accent: #ce422b;        /* Rust 版品牌色（Rust 官方橙）；原 Node 版是 #3b82f6 */
   --accent-dim: #a83220;
   --green: #22c55e;
@@ -301,7 +303,7 @@ select.input { cursor: pointer; }
 @keyframes pulse { 50% { opacity: .35; } }
 
 .tag {
-  font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
+  font-size: 11px; padding: 1px 7px; border-radius: 999px;
   background: var(--panel-2); border: 1px solid var(--border); color: var(--text-dim);
   white-space: nowrap;
 }
@@ -545,3 +547,21 @@ label.chk .hint { display: inline; }
 .preset-status { line-height: 1.7; }
 .preset-row .btn { align-self: flex-start; margin-top: 5px; }
 .preset-risks { margin: 6px 0; padding-left: 18px; line-height: 1.8; }
+
+/* ================= 2026-12-13 评审 P0 ================= */
+
+/* 1) 最小字号：10px 在 1.5x 缩放的 2K 屏上已经糊成一团。
+      徽标/导航角标统一抬到 11px（正文字号不动）。 */
+.nav-badge,
+.brand-tag,
+.tag.sm { font-size: 11px; }
+
+/* 2) 客户端接入卡：标题被后面的 tag 挤成竖排（实测 48px 宽、6 行）。
+      允许头部换行，并给标题一个最小宽度，让长 tag 自己掉到第二行。 */
+.client .c-head { flex-wrap: wrap; row-gap: 6px; }
+.client .c-head b { flex: 1 1 130px; min-width: 130px; }
+
+/* 3) 抽屉开着时，右下角 toast 正好压住「取消 / 应用」。
+      JS 在 toast() 里按抽屉可见性加 with-drawer 类，这里只负责让开。 */
+.toasts.with-drawer { bottom: 76px; }
+

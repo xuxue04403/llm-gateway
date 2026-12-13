@@ -57,6 +57,12 @@ function el(tag, cls, html) {
 function toast(msg, kind, ms) {
   const box = $('#toasts');
   const n = el('div', 'toast ' + (kind || ''), esc(msg));
+  // 抽屉开着时右下角正好是「取消 / 应用」，toast 一弹就把主按钮盖住
+  // （12 月评审复现：扫码提示压住「应用」）。按抽屉可见性上让一截。
+  if (box) {
+    const drawer = $('#editorDrawer');
+    box.classList.toggle('with-drawer', !!(drawer && !drawer.classList.contains('hidden')));
+  }
   box.appendChild(n);
   setTimeout(() => {
     n.style.transition = 'opacity .2s, transform .2s';
@@ -346,6 +352,13 @@ function renderTopbar() {
 }
 
 function switchView(name) {
+  // 抽屉是「供应商配置」的编辑态，跨页面不成立：切到概览/设置后它还浮在上面，
+  // 用户会以为在别的页面也能继续编辑这家供应商（12 月评审截图复现）。
+  // 离开 providers 时按「取消」语义收起 —— 和点 ✕ / 遮罩一致，未应用的修改会丢弃。
+  const drawer = $('#editorDrawer');
+  if (drawer && !drawer.classList.contains('hidden') && name !== 'providers' && typeof closeEditor === 'function') {
+    closeEditor();
+  }
   LG.activeView = name;
   $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === name));
   $$('.view').forEach((v) => v.classList.toggle('active', v.id === 'view-' + name));
