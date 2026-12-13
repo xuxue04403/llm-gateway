@@ -1423,6 +1423,17 @@ fn is_workbuddy(provider: &crate::config::Provider) -> bool {
         || provider.id.eq_ignore_ascii_case("workbuddy")
 }
 
+/// 上游是不是「只吃流式」。
+///
+/// 两种情况都算：
+/// - 供应商显式配了 `force-stream`（给其它同类上游留的开关）；
+/// - workbuddy 车道 —— WorkBuddy 5.13 起服务端硬性拒绝非流式，
+///   回 `400 {"code":11101,"msg":"Non-stream chat request is currently not supported"}`。
+///   官方客户端本身就一直发 `stream: true`，所以这条不再需要用户手工配 quirks。
+fn must_stream(provider: &crate::config::Provider) -> bool {
+    provider.has_quirk("force-stream") || is_workbuddy(provider)
+}
+
 /// WorkBuddy 出站前的请求体改写（身份句 + 提示词句式指纹 + 品牌词）。
 ///
 /// ⚠ 必须**三条路径全都调**（`forward_anthropic_via_openai` / `forward_anthropic_passthrough`
@@ -1526,7 +1537,10 @@ async fn forward_anthropic_via_openai(
     oa["model"] = json!(upstream_model);
     // `force-stream`：上游只接受流式（WorkBuddy 回 11101 "Non-stream chat request is
     // currently not supported"）。客户端要非流式时，我们仍然按流式发车，回来再聚合。
-    let force_stream = provider.has_quirk("force-stream");
+    // WorkBuddy 5.13 起服务端硬性拒绝非流式（`400 code:11101 Non-stream chat request is
+    // currently not supported`），这条不再等用户配 `force-stream`：workbuddy 车道一律按
+    // 流式发车，客户端要非流式时回来再聚合。
+    let force_stream = must_stream(provider);
     if want_stream || force_stream {
         oa["stream"] = json!(true);
         oa["stream_options"] = json!({ "include_usage": true });
@@ -2315,7 +2329,7 @@ async fn forward_openai(
                 // 回来再聚合成一条完整 JSON（下面的「上游回 SSE」分支就是这个用途）。
                 let mut pl = body.clone();
                 scrub_workbuddy_body(app, provider, &mut pl);
-                if provider.has_quirk("force-stream") && !stream {
+                if must_stream(provider) && !stream {
                     pl["stream"] = json!(true);
                     pl["stream_options"] = json!({ "include_usage": true });
                 }
@@ -2962,6 +2976,39 @@ mod tests {
         assert!(v["accounts"].is_array(), "/health.accounts 必须是数组");
         // 空的账户池也要是 `[]`，而不是 null —— 界面用 Array.isArray 判定"读到了没"
         assert_eq!(v["accounts"], json!([]));
+    }
+
+    /// 回归（WorkBuddy 5.13）：workbuddy 车道必须被判定为「只吃流式」。
+    ///
+    /// 5.13 起服务端对 `stream:false` 直接回
+    /// `400 {"code":11101,"msg":"Non-stream chat request is currently not supported"}`，
+    /// 以前的代码只在供应商显式配了 `force-stream` 才改流式，升级后会整段不可用。
+    #[test]
+    fn workbuddy_lane_is_forced_to_stream() {
+        let wb: crate::config::Provider = serde_json::from_value(json!({
+            "id": "workbuddy",
+            "baseURL": "https://copilot.tencent.com/v2",
+            "auth": "workbuddy"
+        }))
+        .expect("workbuddy provider");
+        assert!(must_stream(&wb), "workbuddy 车道必须强制流式");
+
+        // 别的车道不受影响
+        let plain: crate::config::Provider = serde_json::from_value(json!({
+            "id": "llm.pm",
+            "baseURL": "https://api.llm.pm"
+        }))
+        .expect("plain provider");
+        assert!(!must_stream(&plain));
+
+        // 显式 quirk 仍然有效（给其它同类上游留的开关）
+        let quirk: crate::config::Provider = serde_json::from_value(json!({
+            "id": "freebuff",
+            "baseURL": "https://example.invalid",
+            "quirks": ["force-stream"]
+        }))
+        .expect("quirk provider");
+        assert!(must_stream(&quirk));
     }
 
     #[test]

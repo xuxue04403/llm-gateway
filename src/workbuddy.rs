@@ -132,10 +132,39 @@ fn probe(exe: &Path) -> Option<String> {
     if let Ok(cwd) = std::env::current_dir() {
         dirs.push(cwd.join("workbuddy-probe"));
     }
+    // 再退两层：%LOCALAPPDATA% 与「配置目录\workbuddy-probe」。
+    // 实测有些环境（受限令牌、被改过的 TMP、只读的工作目录）前两个都会 EACCES，
+    // 而用户自己的 LocalAppData 与配置目录通常一定可写。
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        if !la.trim().is_empty() {
+            dirs.push(PathBuf::from(la).join("llm-gateway-rust").join("probe"));
+        }
+    }
+    if let Ok(cfg) = std::env::var("DSH_GATEWAY_CONFIG") {
+        if let Some(parent) = Path::new(&cfg).parent() {
+            if !parent.as_os_str().is_empty() {
+                dirs.push(parent.join("workbuddy-probe"));
+            }
+        }
+    }
+    let mut tried = Vec::new();
     let dir = dirs
         .into_iter()
         .map(|d| d.join(format!("llm-gw-wb-{}", std::process::id())))
-        .find_map(|d| std::fs::create_dir_all(&d).ok().map(|_| d))?;
+        .find_map(|d| match std::fs::create_dir_all(&d) {
+            Ok(()) => Some(d),
+            Err(e) => {
+                tried.push(format!("{}: {e}", d.display()));
+                None
+            }
+        });
+    let dir = match dir {
+        Some(d) => d,
+        None => {
+            gwlog!("workbuddy 密钥探测：临时目录都不可用：{}", tried.join(" / "));
+            return None;
+        }
+    };
     let helper = dir.join("helper.cjs");
     if let Err(e) = std::fs::write(&helper, HELPER) {
         gwlog!("workbuddy 密钥探测：写 helper 失败（{}）：{e}", helper.display());
@@ -202,7 +231,10 @@ fn ensure_ring() -> Result<(), String> {
             *PROBE_FAILED_AT.lock().unwrap() = None;
             return Ok(());
         }
-        err = format!("{} 取不到 atRestSecretKey", exe.display());
+        err = format!(
+            "{} 取不到 atRestSecretKey（Electron 辅助脚本没返回密钥，详见网关日志里的探测失败原因）",
+            exe.display()
+        );
     }
     *PROBE_FAILED_AT.lock().unwrap() = Some(std::time::Instant::now());
     gwlog!("workbuddy 密钥探测失败：{err}");

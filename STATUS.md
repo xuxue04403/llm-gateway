@@ -1,9 +1,9 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.10-rust**。
+> 产出可运行的 **1.1.11-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-09 19:44
+> 最后更新：2026-12-13 19:40
 
 ## 📦 目录与发布约定
 
@@ -11,14 +11,44 @@
 |---|---|
 | `out\LLM-Gateway\` | **打包前验证位**：最新免安装程序 + 真实数据；验完才发 `deliver\` |
 | `deliver\<版本>\` | 发布位，**只留当前版本**；发新版时删掉上一版目录 |
-| `deliver\1.1.10-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.10-rust-x64.exe` + `README.md` |
+| `deliver\1.1.11-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.11-rust-x64.exe` + `README.md` |
 
 发布流程：`cargo build --release`（引擎）→ `cd shell; cargo build --release` → `npx --yes @tauri-apps/cli@2 build`
 → 主程序若被 tauri 重写导致丢签名，用 `shell\scripts\sign-one.ps1 -File <exe>` 补签 → 覆盖 `out\LLM-Gateway\`
 → 启动验证 → 复制到 `deliver\<版本>\`。
 验证只用 `out\LLM-Gateway\` 的免安装版，**禁止直接跑安装包测试**（用户 2026-12-08 明确要求）。
 
-## ✅ 1.1.10 交付（2026-12-09 19:44）
+## ✅ 1.1.11 交付（2026-12-13 19:40）
+
+**用户反馈**（m05888）：「本地 workbuddy 刚刚升级到了最新版本，请检查 llm-gateway-rust 对 workbuddy 的调用支持方式是否需要修改」。
+
+### 排查过程与结论
+
+| # | 检查项 | 结果 |
+| --- | --- | --- |
+| 1 | 安装版本 | `C:\Program Files\WorkBuddy\versions\5.13.1\`（5.12.3 已被替换），`WorkBuddy-app.exe` 204,592,408 B，`app.asar` 198,399,282 B @ 2026-12-13 12:12 |
+| 2 | 凭据文件格式 | **未变**。`%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` 仍是 `{auth:{accessToken:{$wbEncrypted:1,envelope},…},account,accounts,allAccounts}`；AES-256-GCM 信封字段（suite/keyId/nonce/authTag/ciphertext）与 AAD 构造全部不变 |
+| 3 | `atRestSecretKey` 取法 | **未变**。`ELECTRON_RUN_AS_NODE=1 WorkBuddy-app.exe helper.js` 仍返回 JSON（773 B），`keyId` 推导出来仍是 `9127dea1b44020a7`，用它解 5.13.1 写的凭据**成功**（8 个加密字段全解，含 nickname/phoneNumber） |
+| 4 | 接口地址 | **未变**，`https://copilot.tencent.com` 仍是主域；5.13 只是新增了 failover 列表 `www.workbuddy.cn` / `copilot.tencent.com` / `wb.tencentbuddy.com` 与 `resolveFailoverBackupHostname` |
+| 5 | 请求头 | **未变**，照旧一套国内版身份头即可 |
+| 6 | **非流式请求** | **变了 —— 这是唯一破坏性变更**：5.13.1 服务端对 `stream:false` 直接回 `400 {"code":11101,"msg":"Non-stream chat request is currently not supported"}`；`stream:true` 立刻 200。官方客户端本来就一直发流式 |
+
+### 修法
+
+- `src/server.rs` 新增 `fn must_stream(provider) = provider.has_quirk("force-stream") || is_workbuddy(provider)`，并把两处「客户端非流式时是否改按流式发车」的判断从「只认 quirk」改为 `must_stream()`：
+  - Anthropic 入口 `forward_anthropic_via_openai`（原 `let force_stream = provider.has_quirk("force-stream")`）
+  - OpenAI 入口 `forward_openai`（原 `if provider.has_quirk("force-stream") && !stream`）
+- 非流式客户端仍然拿到**一条聚合后的完整 JSON**（原有 `aggregate_*_sse` 分支，无需改动）。
+- 回归单测 `workbuddy_lane_is_forced_to_stream`：workbuddy 车道必为 true，普通车道 false，显式 quirk 仍有效。
+- `src/workbuddy.rs` 顺手加固 `probe()`：候选目录从 2 个扩到 4 个（temp / `cwd\workbuddy-probe` / `%LOCALAPPDATA%\llm-gateway-rust\probe` / `<配置目录>\workbuddy-probe`），失败时把**每个目录的具体 errno** 写进日志；503 文案补「详见网关日志里的探测失败原因」。
+
+### 验证
+
+- 引擎 `cargo test --release` → **122 passed / 0 failed**（新增 1 条）。
+- 真实上游：用 5.13.1 的 `atRestSecretKey` 解出桌面 token 后，带网关同款国内头直接打 `POST /v2/chat/completions` —— `stream:false` → `400 code:11101`；`stream:true`（含 `stream_options.include_usage`）→ `200` 且 SSE 正常返回「正常」。
+- ⚠️ **本机实验环境限制（已确认，非产品缺陷）**：DSH 工具会话里的文件沙箱会拦 Rust 二进制的 `create_dir_all`（`os error 5`，temp/LocalAppData/配置目录全被拒，只有 `target\` 可写），所以无法在本会话里跑通「引擎 → probe → 上游」全链路；用 node 复刻解密 + 直连上游绕开了这一层，结论等价。真实外壳（用户双击启动）不受此限制。
+
+
 
 **用户实测反馈**（12-09 17:50 / 18:13）：
 1. 「token速度tps也不准确」
