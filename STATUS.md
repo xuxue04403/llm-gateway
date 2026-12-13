@@ -50,6 +50,20 @@
 
 
 
+### 交付落地（19:50 完成）
+
+- `deliver\1.1.11-rust\`：`LLM-Gateway-Rust.exe` 7,229,736 B + `LLMGateway-Setup-1.1.11-rust-x64.exe` 2,428,944 B，两者签名 `Valid`；`deliver\` 只留 1.1.10 / 1.1.11（1.1.3 / 1.1.5 / 1.1.6 / 1.1.8 已删，`deliver\README.md` 改成「当前 + 上一版，上一版留作回滚」）。
+- `out\LLM-Gateway\`：已覆盖为 1.1.11，旧的 1.1.10 安装包删除；启动实测 `http://127.0.0.1:3091/health` → `version=1.1.11-rust engine=rust providers=15`。
+- `out\LLM-Gateway\README.md` 与 `deliver\README.md` 重写为**单 exe 口径**（原 README 还写着 `engine\` 三件套 + 1.1.9，构建步骤也缺 `cargo build --release` 这一步）。
+- 提交 `2d07034 fix: WorkBuddy 5.13.1 兼容——workbuddy 车道自动流式，非流式客户端仍拿聚合 JSON（1.1.11）`。
+
+### 相邻问题：DSH 统计页显示的缓存命中率偏低（结论：网关响应体口径，非记账错）
+
+- 现象：DSH 统计页 40% 与 46%，而 `usage\*.jsonl` 按上游原始 usage 复算是 88%~93%。
+- 根因：网关回给客户端的 **Anthropic 形状** usage 里 `input_tokens` 含缓存，同时又回 `cache_read_input_tokens`；DSH 的分母是 `uncachedInput + cacheRead + cacheWrite`，`prompt_tokens=158 / cached=128` 被算成 `158+128` 而不是 `158` → 命中率腰斩。复算 amd 46.8% / opencode 47.3% / workbuddy 44.1%，与界面逐项吻合。
+- 修法（**1.1.10 已上，提交 `0ed95c3`**）：`src/translate.rs:397-415 anthropic_usage()` 与 `src/sse.rs:328-335` 改成 `input_tokens = prompt_tokens - cached_tokens`（`saturating_sub` 防下溢），三段相加仍等于上游 `prompt_tokens`。单测 `cached_tokens_surface_as_cache_read`（100/80 → 20+80+0=100）、`cached_tokens_larger_than_prompt_does_not_underflow`、`no_cache_details_keeps_prompt_tokens` 覆盖。
+- **不要再去找 DSH「0.6.40」来升级**：本机是桌面版 `0.3.0-rc.1`（`resources\app.asar` 里 `dsh\package.json` 的 `@deepseek-ai/dsh-desktop-runtime` 版本，`dsh --version` 同值），GitHub 公开最新是 `v0.3.0-alpha.1`（2026-12-11），按语义化版本 **rc.1 比 alpha.1 新**，没有更高版本；更新 feed `download.deepseek.com/dsh-desk/feeds/win-x64/latest.yml` 也不返回任何元数据。DSH 自己的「缓存未命中」拆桶（-b/+c）属于它内部口径，网关影响不到。
+
 **用户实测反馈**（12-09 17:50 / 18:13）：
 1. 「token速度tps也不准确」
 2. 「补充：上下文长度统计百分比也不准确！」
