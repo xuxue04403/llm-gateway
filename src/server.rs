@@ -2823,6 +2823,52 @@ mod tests {
         assert_eq!(req.headers().get("x-test").unwrap(), "1");
     }
 
+    /// 回归 2026-12-15：带大截图 base64 的请求，roomy 不能再把声明了 1M 窗口的候选判成“装不下”。
+    #[test]
+    fn roomy_keeps_fitting_candidates_with_large_image_base64() {
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "providers": [
+                { "id": "a", "baseURL": "https://a.test", "apiKey": "k1", "priority": 1,
+                  "models": [{"id": "m", "as": "m", "contextWindow": 1048576}] },
+                { "id": "b", "baseURL": "https://b.test", "apiKey": "k2", "priority": 2,
+                  "models": ["m"] }
+            ]
+        }))
+        .unwrap();
+        let candidates = candidates_for(&cfg, "m", true);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].provider_id, "a");
+
+        // ~4.5M 字符的 base64 ≈ 3.4MB 图片；旧算法算成 ~112.5 万 token > a 的 1024K 窗口。
+        let b64 = "A".repeat(4_500_000);
+        let body = serde_json::json!({
+            "model": "m",
+            "max_tokens": 128000,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}
+            ]}]
+        });
+        assert!(
+            roomy_order(&cfg, &candidates, "m", &body).is_none(),
+            "图片 base64 不应被算成文本 token，a 的 1M 窗口装得下"
+        );
+
+        // 对照：确实是超长文本时仍然要把 a 排到最后（roomy 本体没被改坏）。
+        let huge_text = "A".repeat(4_500_000);
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": huge_text}]
+        });
+        let (order, est, moved) = roomy_order(&cfg, &candidates, "m", &body)
+            .expect("4.5M 文本超出 1M 窗口，必须重排");
+        // 4.5M 文本 / 4 = 1,125,000，另加 model="m"(1) 与 role="user"(1) 两个短字符串。
+        assert_eq!(est, 1_125_002);
+        assert_eq!(moved.len(), 1);
+        assert!(moved[0].starts_with("a(1024K)"));
+        assert_eq!(order[0].provider_id, "b");
+    }
+
     #[test]
     fn loopback_hosts() {
         assert!(hostname_is_loopback("127.0.0.1:3091"));

@@ -1,9 +1,9 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.13-rust**。
+> 产出可运行的 **1.1.14-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-15 13:35
+> 最后更新：2026-12-15 18:07
 
 ## 📦 目录与发布约定
 
@@ -11,12 +11,37 @@
 |---|---|
 | `out\LLM-Gateway\` | **打包前验证位**：最新免安装程序 + 真实数据；验完才发 `deliver\` |
 | `deliver\<版本>\` | 发布位，**只留当前版本**；发新版时删掉上一版目录 |
-| `deliver\1.1.13-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.13-rust-x64.exe` + `README.md`；`1.1.12-rust\` 留作回滚 |
+| `deliver\1.1.14-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.14-rust-x64.exe` + `README.md`；`1.1.13-rust\` 留作回滚 |
 
 发布流程：`cargo build --release`（引擎）→ `cd shell; cargo build --release` → `npx --yes @tauri-apps/cli@2 build`
 → 主程序若被 tauri 重写导致丢签名，用 `shell\scripts\sign-one.ps1 -File <exe>` 补签 → 覆盖 `out\LLM-Gateway\`
 → 启动验证 → 复制到 `deliver\<版本>\`。
 验证只用 `out\LLM-Gateway\` 的免安装版，**禁止直接跑安装包测试**（用户 2026-12-08 明确要求）。
+
+## ✅ 1.1.14 交付（2026-12-15 18:07）
+
+**用户诉求**（m00359）：「llm-gateway-rust已退出，请重新构建新版本并替换重启」—— 修复用户截图里 token 估算虚高导致所有 1M 窗口候选被 roomy 排到队尾的问题。
+
+### 根因与证据
+
+- 旧 `rough_tokens()` 递归请求 JSON 全部字符串，按「字符数 / 4」累加，**把图片 base64 当文本 token**。
+- 相关 DSH 会话 92 张图片、平均 176,123.94 B，base64 后 ≈58,708 token/张；40～45 张即可解释日志里的 `~2363ktok`～`~2662ktok`，而同请求上游真实 usage 仅约 14 万～15.7 万输入 token（高估约 17 倍）。
+- `roomy_order()` 用该值对比 provider 声明的 `contextWindow`，导致 amd / opencode / llm.pm / sensenova / workbuddy 等候选全被排后，未声明窗口的 freebuff 反被优先尝试并 401。截图中的 amd 502 `Model gateway is unavailable`、opencode `连接失败：error sending request` 是上游/网络瞬时错误，不是本 bug 直接产生。
+
+### 修复
+
+- `src/guards.rs`：新增 `IMAGE_TOKEN_ESTIMATE: usize = 2048`；`rough_tokens()` 对 `type` 为 `image` / `image_url` / `input_image` 的块与 `data:image/...` 字符串按每张图固定预算计，不深入 base64；其余字符串改走 `translate::estimate_tokens`（ASCII 4 字符≈1、CJK 按字≈1）。仅用于 roomy 比较与 `[req]` 日志，不影响计费。
+- `src/server.rs`：新增回归 `roomy_keeps_fitting_candidates_with_large_image_base64`（大图片 base64 不再把 1M 候选排后；超长纯文本仍正常重排）。
+- `src/guards.rs`：新增 `rough_tokens_does_not_count_image_base64_as_text`（覆盖 Anthropic / OpenAI chat / Responses 三种图块形状）与 `rough_tokens_weights_cjk_and_ascii_like_estimate_tokens`。
+- 版本号四处齐改：`Cargo.toml` `1.1.14-rust`、`shell\Cargo.toml` `1.1.14`、`shell\tauri.conf.json` `1.1.14`、`shell\src\ipc.rs` `1.1.14-rust`。
+
+### 验证与交付
+
+- 引擎 `cargo test --release` → **125 passed / 0 failed**；外壳 `cargo test` → **96 passed / 0 failed**。
+- `npx @tauri-apps/cli@2 build` 出包后主程序被覆盖为未签名，已用 `shell\scripts\bundle-signed.ps1` 补签；主程序 7,233,320 B `Valid`、安装包 2,432,616 B `Valid`。
+- 已备份旧 `out` 到 `.tmp\backup-out-1.1.13\`，替换 `out\LLM-Gateway\LLM-Gateway-Rust.exe` 与安装包，启动新外壳：`/health` → `version=1.1.14-rust engine=rust providers=16`；`data\engine\llm-gateway-rust.exe` 已自动更新为 2,351,104 B，sha256 `b2b728d4…` 与 `target\release` 一致。
+- 真实上游 `/v1/messages` `deepseek-v4.1-flash` 返回「收到」（in=9 / out=2）；网关日志 `启动 llm-gateway-rust v1.1.14-rust`。
+- 已同步 `out\LLM-Gateway\README.md`、`deliver\1.1.14-rust\`（README + exe + setup）、`deliver\README.md`；按约定删除 `deliver\1.1.12-rust\`，保留 `1.1.13-rust\` 作回滚。
 
 ## ✅ 1.1.13 交付（2026-12-15 13:35）
 

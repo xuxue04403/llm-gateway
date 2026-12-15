@@ -5,11 +5,11 @@
 
 ```
 deliver\
-  1.1.13-rust\                          ← 当前版本
-    LLMGateway-Setup-1.1.13-rust-x64.exe   NSIS 安装包（当前用户安装，无需管理员）
+  1.1.14-rust\                          ← 当前版本
+    LLMGateway-Setup-1.1.14-rust-x64.exe   NSIS 安装包（当前用户安装，无需管理员）
     LLM-Gateway-Rust.exe                   免安装主程序（引擎已内嵌，单文件即可）
     README.md                              本版本的交付说明
-  1.1.12-rust\                          ← 上一版，留作回滚
+  1.1.13-rust\                          ← 上一版，留作回滚
 ```
 
 ## 为什么放在工程目录里

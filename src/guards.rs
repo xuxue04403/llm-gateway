@@ -596,12 +596,39 @@ pub fn tool_loop_notice(info: &ToolLoopInfo) -> String {
 
 // ==================== ③ roomy ====================
 
-/// 粗略 token 估算（对齐 `roughTokens`：字符串长度 / 4）。
+/// 单张图片在上下文窗口估算里的预算。
+///
+/// 不能把图片的 base64 当文本按「字符数 / 4」算：一张 ~176KB 的截图 base64 后约 23.5 万字符，
+/// 会被算成 ~5.9 万 token，40 多张就能把 1M 窗口算成 2.3M+，于是 roomy 把本来装得下的候选
+/// 全部排到最后（2026-12-15 实测网关估算 266 万、上游真实 usage 仅 15.7 万）。
+/// 图片的真实 token 由尺寸/清晰度决定，量级是几千；这里按每张 2048 保守计入。
+pub const IMAGE_TOKEN_ESTIMATE: usize = 2048;
+
+/// 这个对象是不是一个图片内容块（Anthropic / OpenAI chat / OpenAI responses）。
+fn is_image_block(o: &serde_json::Map<String, Value>) -> bool {
+    matches!(
+        o.get("type").and_then(Value::as_str),
+        Some("image" | "image_url" | "input_image")
+    )
+}
+
+/// 粗略 token 估算。
+///
+/// 文本走 `translate::estimate_tokens`（ASCII 4 字符 ≈ 1 token、CJK 等宽字符 ≈ 1 字符 1 token），
+/// 图片块和 `data:image/...` 按每张 [`IMAGE_TOKEN_ESTIMATE`] 计，**不再**把 base64 当正文。
+/// 这个值只用于 roomy 的窗口比较与 `[req]` 日志，不参与计费记账（记账用上游返回的 usage）。
 pub fn rough_tokens(v: &Value) -> usize {
     match v {
-        Value::String(s) => s.chars().count().div_ceil(4),
+        Value::String(s) if s.starts_with("data:image/") => IMAGE_TOKEN_ESTIMATE,
+        Value::String(s) => crate::translate::estimate_tokens(s) as usize,
         Value::Array(a) => a.iter().map(rough_tokens).sum(),
-        Value::Object(o) => o.values().map(rough_tokens).sum(),
+        Value::Object(o) => {
+            if is_image_block(o) {
+                IMAGE_TOKEN_ESTIMATE
+            } else {
+                o.values().map(rough_tokens).sum()
+            }
+        }
         _ => 0,
     }
 }
@@ -982,6 +1009,39 @@ mod tests {
         assert_eq!(rough_tokens(&json!("12345678")), 2);
         assert_eq!(rough_tokens(&json!({"a":"1234","b":"12345678"})), 3);
         assert_eq!(rough_tokens(&json!(5)), 0);
+    }
+
+    #[test]
+    fn rough_tokens_does_not_count_image_base64_as_text() {
+        // 回归 2026-12-15：Anthropic image 块里的 base64 曾被按字符数 / 4 计成数万 token，
+        // 40 多张截图就把 1M 窗口算成 2.3M+，导致 roomy 错杀全部有窗口声明的候选。
+        let b64 = "A".repeat(4_000_000);
+        let anthropic = json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "看图"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": &b64}}
+            ]}]
+        });
+        // 额外 2 是 role="user" (1) 与 text 块的 type="text" (1)；图块整体只按预算计，不深入 source。
+        assert_eq!(rough_tokens(&anthropic), 2 + 2 + IMAGE_TOKEN_ESTIMATE);
+
+        // OpenAI chat 与 Responses 的图片形状也按同样预算，不递归进 base64。
+        let openai = json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}")}}
+        ]}]});
+        // 额外 1 是 role="user"；图片块本身只按预算计，不递归进 image_url.url 的 base64。
+        assert_eq!(rough_tokens(&openai), 1 + IMAGE_TOKEN_ESTIMATE);
+        let responses = json!({"input": [{"role": "user", "content": [
+            {"type": "input_image", "image_url": format!("data:image/png;base64,{b64}")}
+        ]}]});
+        assert_eq!(rough_tokens(&responses), 1 + IMAGE_TOKEN_ESTIMATE);
+    }
+
+    #[test]
+    fn rough_tokens_weights_cjk_and_ascii_like_estimate_tokens() {
+        assert_eq!(rough_tokens(&json!("你好")), 2);
+        assert_eq!(rough_tokens(&json!("12345678")), 2);
+        assert_eq!(rough_tokens(&Value::Null), 0);
     }
 
     #[test]
