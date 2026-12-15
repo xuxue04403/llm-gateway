@@ -94,26 +94,19 @@ LG.renders.dashboard = function renderDashboard() {
   // 有未保存改动时标明，避免用户以为已经生效。
   const key = String((LG.config && LG.config.apiKey) || '');
   const keyLabel = LG.dirty ? '统一 API Key（未保存）' : '统一 API Key';
-  // 2026-12-13 评审 P1：Key 在界面上打码。
-  // 它出现在一个共享/投屏/录屏都可能的窗口里，明文 Key 等于把网关的写权限摊在桌面上；
-  // 但「复制」必须拿到完整值，所以只在**显示**层截断，data-copy 仍是原文。
-  const maskKey = (v) => {
-    const s = String(v || '');
-    if (!s) return '(未设置)';
-    if (s.length <= 18) return '••••••••';
-    return s.slice(0, 14) + '••••••••';
-  };
+  // 2026-12-15：按用户要求恢复原样 —— 统一 API Key 明文显示（之前 1.1.12 加的
+  // 打码显示已撤回）。用户明确要求保留原概要界面的「接入信息」形态。
   const rows = [
     ['OpenAI 兼容 Base URL', baseUrlOf(port, true), '客户端里选 "OpenAI Compatible"'],
     ['Anthropic 兼容 Base URL', baseUrlOf(port, false), '客户端里选 "Anthropic"；注意不带 /v1'],
-    [keyLabel, maskKey(key), '已打码显示；点整行复制完整 Key', key],
+    [keyLabel, key || '(未设置)', '点一下即复制'],
     ['模型列表', baseUrlOf(port, true) + '/models', 'GET，需要带上面的 Key'],
     ['健康检查', 'http://127.0.0.1:' + port + '/health', '不需要 Key'],
   ];
-  $('#dashEndpoints').innerHTML = rows.map(([k, v, note, mask]) => `
-    <div class="kv" data-copy="${attr(mask === true ? key : (mask != null ? mask : v))}" title="${attr(note)}">
+  $('#dashEndpoints').innerHTML = rows.map(([k, v, note]) => `
+    <div class="kv" data-copy="${attr(v)}" title="${attr(note)}">
       <span class="k">${esc(k)}</span>
-      <span class="v${mask != null ? ' masked' : ''}">${esc(v || '(空)')}</span>
+      <span class="v">${esc(v || '(空)')}</span>
       <span class="copy">复制</span>
     </div>`).join('');
   $$('#dashEndpoints .kv').forEach((n) => {

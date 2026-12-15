@@ -1,9 +1,9 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.12-rust**。
+> 产出可运行的 **1.1.13-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-13 21:40
+> 最后更新：2026-12-15 13:35
 
 ## 📦 目录与发布约定
 
@@ -11,12 +11,30 @@
 |---|---|
 | `out\LLM-Gateway\` | **打包前验证位**：最新免安装程序 + 真实数据；验完才发 `deliver\` |
 | `deliver\<版本>\` | 发布位，**只留当前版本**；发新版时删掉上一版目录 |
-| `deliver\1.1.12-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.12-rust-x64.exe` + `README.md`；`1.1.11-rust\` 留作回滚 |
+| `deliver\1.1.13-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.13-rust-x64.exe` + `README.md`；`1.1.12-rust\` 留作回滚 |
 
 发布流程：`cargo build --release`（引擎）→ `cd shell; cargo build --release` → `npx --yes @tauri-apps/cli@2 build`
 → 主程序若被 tauri 重写导致丢签名，用 `shell\scripts\sign-one.ps1 -File <exe>` 补签 → 覆盖 `out\LLM-Gateway\`
 → 启动验证 → 复制到 `deliver\<版本>\`。
 验证只用 `out\LLM-Gateway\` 的免安装版，**禁止直接跑安装包测试**（用户 2026-12-08 明确要求）。
+
+## ✅ 1.1.13 交付（2026-12-15 13:35）
+
+**用户诉求**（m07142）：「如图，原概览界面的"接入信息"应该保留。」—— 针对 1.1.12 把接入信息移到最后 + Key 打码 + 复制贴值的回退修正。
+
+只改渲染层三处（`shell/renderer/index.html` / `js/dashboard.js` / `styles.css`）：
+
+| 项 | 1.1.12 | 1.1.13 |
+|---|---|---|
+| 接入信息卡片位置 | 概览最后一块 | **KPI 下方第二块**（原位置） |
+| 统一 API Key | 打码 `dsh-gateway-v1••••••••` | 明文显示 |
+| 接入信息「复制」 | 贴值（20px） | 行尾右对齐（`margin-left:auto`） |
+
+页内顺序：KPI 三卡 → 接入信息 → 防护计数（1.1.12 压成的一行 chip）→ 账户池与冷却。1.1.12 其余修复全部保留。
+
+验证：引擎 122 passed / 外壳 96 passed；`/health` → `version=1.1.13-rust providers=16`；`/v1/models` 26 个；`/v1/messages` 与 `/v1/chat/completions` 各打一次真实上游 `deepseek-v4.1-flash` 均返回「收到」（in=9 / out=2）；窗口截图确认概览首屏为 接入信息（明文 Key + 行尾复制）；主程序 7,232,808 B `Valid`、安装包 2,431,856 B `Valid`。
+
+交付：`out\LLM-Gateway\` 与 `deliver\1.1.13-rust\` 已同步；`deliver\1.1.11-rust\` 删除，`1.1.12-rust\` 留作回滚。
 
 ## ✅ 1.1.12 交付（2026-12-13 21:40）
 
