@@ -1122,13 +1122,37 @@ function openModelPicker(fetched, probeProvider) {
   });
   const dups = [...nameCount.entries()].filter(([, n]) => n > 1).map(([k]) => k);
 
+  // 自动映射会剥掉 `:free`/`-free`、日期快照（`-1017`、`-1214`）与 `[1m]` 这类尾巴，
+  // 于是同一家的「官方版 / 各日期版本 / 免费通道」常常落到同一个短名上。
+  // 同一供应商里两条映射成同一逻辑名时，引擎 `upstream_id_for` 只会用**排在前面**的那条（另一条永远走不到）。
+  // 所以同名组默认只勾选一条：免费通道（id 带 `:free`/`-free`）优先 —— 本机既有配置里
+  // orcarouter/unorouter 选的都是免费变体；同档里 id 本身就是短名的官方版优先，其次 id 越短（装饰越少）越优先。
+  // 其余默认取消勾选。想换别的变体：先取消勾选首选，再勾它，别同时勾两条同名的。
+  const isFreeId = (m) => /(:free|-free)(\[[^\]]*\])?$/i.test(String(m.id || ''));
+  dups.forEach((k) => {
+    const grp = rows.filter((m) => String(m.as || m.id).toLowerCase() === k);
+    grp.sort((a, b) => {
+      const rank = (m) => [
+        isFreeId(m) ? 0 : 1,
+        String(m.id || '').toLowerCase() === k ? 0 : 1,
+        String(m.id || '').length,
+      ];
+      const ra = rank(a);
+      const rb = rank(b);
+      return ra[0] - rb[0] || ra[1] - rb[1] || ra[2] - rb[2];
+    });
+    grp.forEach((m) => { m._keep = false; });
+    grp[0]._keep = true;
+    grp[0]._pref = true;
+  });
+
   const cells = rows.map((m, i) => {
     const key = String(m.as || m.id).toLowerCase();
     const dup = nameCount.get(key) > 1;
     return `<tr data-i="${i}">
       <td style="text-align:center"><input type="checkbox" data-keep ${m._keep ? 'checked' : ''} /></td>
       <td class="mono" style="word-break:break-all">${esc(m.id)}</td>
-      <td class="mono" style="word-break:break-all${dup ? ';color:#ffcf70' : ''}" title="${dup ? '与同批另一个模型映射成了同一个名字，客户端会分不清' : ''}">${esc(m.as || m.id)}${dup ? ' ⚠' : ''}</td>
+      <td class="mono" style="word-break:break-all${dup ? ';color:#ffcf70' : ''}" title="${dup ? '与同批另一条映射成同一个逻辑名：同一供应商下网关只会用排在前面的那条，另一条永远走不到' : ''}">${esc(m.as || m.id)}${dup ? ' ⚠' : ''}</td>
       <td style="text-align:center">${m.vision ? '✔' : '<span class="hint">—</span>'}</td>
       <td style="text-align:right" title="${attr(srcOf(m, 'contextWindow'))}">${fmtNum(m.contextWindow) || '<span class="hint">—</span>'}</td>
       <td style="text-align:right">${fmtNum(m.maxTokens) || '<span class="hint">—</span>'}</td>
@@ -1138,10 +1162,12 @@ function openModelPicker(fetched, probeProvider) {
 
   const body = `
     <p>从上游目录拿到 <b>${rows.length}</b> 个模型，已按规则自动映射短名
-      （<code>deepseek-ai/deepseek-v4.1-flash</code> → <code>deepseek-v4.1-flash</code>）。
-      默认全选，<b>取消勾选即不写入</b>。</p>
-    ${dups.length ? `<p class="warn-box">⚠ 有 ${dups.length} 个短名被多个上游模型共用（表中标 ⚠）：客户端会把它们当成同一个模型。
-      建议改掉这些行的「映射为」，或在应用后手工调整。</p>` : ''}
+      （去厂商前缀，并剥掉 <code>:free</code>/<code>-free</code>、日期快照与 <code>[1m]</code> 这类上下文标签，
+      例 <code>deepseek/deepseek-v4.1-flash-1214-free</code> → <code>deepseek-v4.1-flash</code>）。
+      <b>取消勾选即不写入</b>。</p>
+    ${dups.length ? `<p class="warn-box">⚠ 自动映射后有 ${dups.length} 个短名对应多个上游模型（表中标 ⚠）：同一供应商里两条映射成同一逻辑名时，
+      引擎只会用<b>排在前面</b>的那条（另一条永远走不到）。所以这些同名组<b>默认只勾选一条</b>（优先免费通道 <code>:free</code>/<code>-free</code>，同档里优先 id 就是短名的官方版、其次装饰最少的）。
+      想换成付费/其它变体：先取消勾选默认那条，再勾选你要的；<b>不要同时勾选两条同名的</b>。</p>` : ''}
     ${unknownList.length ? `<p class="hint">上游没提供参数、已知表里也没有的有 ${unknownList.length} 个（上下文/输出显示为 —）：
       <span class="mono">${esc(unknownList.slice(0, 6).join('、'))}${unknownList.length > 6 ? ' 等' : ''}</span>
       —— 这些留空由你决定，本程序不会替你编一个数字。</p>` : ''}
@@ -1221,10 +1247,20 @@ function openModelPicker(fetched, probeProvider) {
         const cnt = $('#modalBody [data-count]');
         // 筛选中要把"匹配了多少条"一并报出来，否则显示"已选 12 / 459"却只看见 3 行，
         // 会让人以为程序算错了。
+        // 同名组同时勾了 >1 条时立刻提示：应用会被拦下（同一供应商里引擎只会用排在前面的那条）。
+        const checkedNames = new Map();
+        allTr.forEach((tr) => {
+          if (!tr.querySelector('[data-keep]').checked) return;
+          const m = rowOf(tr);
+          const k = m ? String(m.as || m.id).toLowerCase() : '';
+          if (k) checkedNames.set(k, (checkedNames.get(k) || 0) + 1);
+        });
+        const clashN = [...checkedNames.values()].filter((c) => c > 1).length;
         if (cnt) {
-          cnt.textContent = filterActive()
+          cnt.textContent = (filterActive()
             ? `已选 ${n} / ${rows.length}（筛选出 ${shownCount} 个）`
-            : `已选 ${n} / ${rows.length}`;
+            : `已选 ${n} / ${rows.length}`)
+            + (clashN ? `　⚠ 有 ${clashN} 组同名同时勾选（网关只会用排在前面的那条，请每组只留一条）` : '');
         }
       };
 
@@ -1260,10 +1296,38 @@ function openModelPicker(fetched, probeProvider) {
           if (!m) return;                       // dataset.i 越界时不要炸
           tr.querySelector('[data-keep]').checked = !!(m.contextWindow || m.maxTokens || m.vision);
         });
+        pruneCheckedDuplicates();
         sync();
       });
+      // 把当前勾选里同名的多条压成一条（优先默认首选 _pref，其次原顺序靠前的）。
+      // 「全选」和「只留有参数的」都会用到：否则官方版 + 各日期版本 + 免费通道全写进同一逻辑名，后面的永远走不到。
+      function pruneCheckedDuplicates() {
+        const groups = new Map();
+        allTr.forEach((tr) => {
+          if (!tr.querySelector('[data-keep]').checked) return;
+          const m = rowOf(tr);
+          const k = m ? String(m.as || m.id).toLowerCase() : '';
+          if (!k) return;
+          if (!groups.has(k)) groups.set(k, []);
+          groups.get(k).push(tr);
+        });
+        groups.forEach((list) => {
+          if (list.length < 2) return;
+          list.sort((a, b) => {
+            const ra = rows[Number(a.dataset.i)] || {};
+            const rb = rows[Number(b.dataset.i)] || {};
+            return (ra._pref ? 0 : 1) - (rb._pref ? 0 : 1) || Number(a.dataset.i) - Number(b.dataset.i);
+          });
+          list.slice(1).forEach((tr) => { tr.querySelector('[data-keep]').checked = false; });
+        });
+      }
       function setAll(v) {
-        targets().forEach((tr) => { tr.querySelector('[data-keep]').checked = v; });
+        if (!v) {
+          targets().forEach((tr) => { tr.querySelector('[data-keep]').checked = false; });
+          return;
+        }
+        targets().forEach((tr) => { tr.querySelector('[data-keep]').checked = true; });
+        pruneCheckedDuplicates();
       }
       // 输入即筛。行数最多几百，直接切 hidden 的开销可忽略，不需要防抖。
       if (searchEl) searchEl.addEventListener('input', applyFilter);
@@ -1356,6 +1420,23 @@ function openModelPicker(fetched, probeProvider) {
       return;
     }
 
+    // 同名冲突兜底：用户可能手动勾了同组两条（例如点了「全选」后又改勾选）。
+    // 同一供应商下引擎只认排在前面的那条，写进去另一条就是永远不会被命中的废条目 ——
+    // 宁可不写入并说清楚是哪几个名字，也不把一份会静默失效的配置写进模型表。
+    const seenLogical = new Map();
+    const clashes = [];
+    keep.forEach((e) => {
+      const k = String(e.as || e.up || '').toLowerCase();
+      if (seenLogical.has(k)) clashes.push(e.as || e.up);
+      else seenLogical.set(k, 1);
+    });
+    if (clashes.length) {
+      const uniq = [...new Set(clashes)];
+      toast(`同一供应商下有多个模型映射成同一个逻辑名：${uniq.slice(0, 3).join('、')}${uniq.length > 3 ? ' 等' : ''}`
+        + '（网关只会用排在前面的那条，另一条永远走不到）—— 请取消勾选同名的其中一条，再点「应用到模型表」', 'warn', 9000);
+      return;
+    }
+
     const replace = $('#mpReplace').checked;
     const tb = $('#edModelTable tbody');
     // ⚠ **先**把旧表读出来再清空 —— 「⚡一键获取」只负责"有哪些模型"，
@@ -1424,8 +1505,13 @@ function readEditorModels() {
 
 function updateEditorModelCount() {
   const rows = readEditorModels();
-  const logical = new Set(rows.map((r) => (typeof r === 'string' ? r : (r.as || r.id))));
-  $('#edModelCount').textContent = `上游 ${rows.length} 条 → 逻辑模型 ${logical.size} 个`;
+  const names = rows.map((r) => String((typeof r === 'string' ? r : (r.as || r.id)) || '').toLowerCase());
+  const logical = new Set(names);
+  const dupN = [...logical].filter((k) => names.filter((x) => x === k).length > 1).length;
+  const el = $('#edModelCount');
+  el.textContent = `上游 ${rows.length} 条 → 逻辑模型 ${logical.size} 个`
+    + (dupN ? `（⚠ 有 ${dupN} 个逻辑名被多条上游共用：同一供应商下网关只会用排在前面的那条，另一条永远走不到）` : '');
+  el.style.color = dupN ? '#ffcf70' : '';
 }
 
 function parsePaste(text) {

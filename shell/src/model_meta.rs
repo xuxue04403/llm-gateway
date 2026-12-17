@@ -68,7 +68,117 @@ fn date_tail_matches(tail: &str, dashed: bool) -> bool {
     }
 }
 
-/// 自动把上游 ID 映射成"客户端用的短名"：去掉厂商前缀，**保留** `:free` 这类有语义的后缀。
+/// 从「短名」尾巴上剥掉**不改变模型身份**的装饰（只剥尾巴，且每剥一刀都要还剩点东西）：
+///
+/// - `:free` / `-free`：免费通道标记。实测 orcarouter、unorouter 用它们区分「免费」与「付费」，
+///   同一模型的免费/付费变体必须映射成**同一个逻辑名**，网关才能把两家/两通道的同一模型放进同一个候选组做失败转移。
+/// - 尾部 `[..]` 上下文标签（如 `[1m]`、`[8k-m]`）：引擎 `clean_model_name()` 会把客户端请求名尾部的
+///   `[...]` 当上下文标签剥掉，所以带 `[1m]` 的逻辑名客户端永远请求不到。
+/// - 日期快照：`-YYYY-MM-DD`、`-YYYYMMDD`（与 `normalize_model_name` 的「同一个模型」判定对齐）
+///   以及 4 位 `-MMDD`（实测 orcarouter/unorouter：`deepseek-v4.1-flash-1017`、`-1214`、`qwen3.8-max-0902`）。
+///
+/// 不会剥 `-preview`、`-lite`、`-thinking` 这类改变模型身份的修饰词。
+fn strip_identity_decoration(base: &str) -> String {
+    let mut cur = base.trim().to_string();
+    loop {
+        let mut changed = false;
+
+        // ① 尾部 `[...]`（与引擎 clean_model_name 的判定一致：`[` 前必须非空，括号内非空）
+        if cur.ends_with(']') {
+            if let Some(open) = cur.rfind('[') {
+                let inner = &cur[open + 1..cur.len() - 1];
+                if open > 0
+                    && !inner.is_empty()
+                    && !inner.chars().any(|c| c == '[' || c == ']' || c.is_whitespace())
+                {
+                    let rest = cur[..open].trim_end().to_string();
+                    if !rest.is_empty() && rest != cur {
+                        cur = rest;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // ② `:free` / `-free`（大小写不敏感）；整串就是这些词时不动，免得剥出空名
+        let lower = cur.to_ascii_lowercase();
+        for suf in [":free", "-free"] {
+            if lower.ends_with(suf) && cur.len() > suf.len() {
+                let rest = cur[..cur.len() - suf.len()].trim_end().to_string();
+                if !rest.is_empty() && rest != cur {
+                    cur = rest;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        // ③ 日期快照。先判长的，再判 4 位 `-MMDD`。只对 ASCII 尾巴做字节切片，避免多字节字符边界 panic。
+        let b = cur.as_bytes();
+        if cur.is_ascii() {
+            if b.len() > 11 && date_tail_matches(&cur[cur.len() - 11..], true) {
+                cur.truncate(cur.len() - 11);
+                changed = true;
+            } else if b.len() > 9 && date_tail_matches(&cur[cur.len() - 9..], false) {
+                cur.truncate(cur.len() - 9);
+                changed = true;
+            } else if b.len() > 5 && short_date_tail_matches(&cur[cur.len() - 5..]) {
+                cur.truncate(cur.len() - 5);
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+    cur.trim().to_string()
+}
+
+/// 4 位 `-MMDD`（如 `-1017`）：月 01–12、日 01–31。
+fn short_date_tail_matches(tail: &str) -> bool {
+    let b = tail.as_bytes();
+    if b.len() != 5 || b[0] != b'-' || !b[1..].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let month: u8 = (b[1] - b'0') * 10 + (b[2] - b'0');
+    let day: u8 = (b[3] - b'0') * 10 + (b[4] - b'0');
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+/// 剥厂商前缀后做形状检查：合格则返回尾巴（无 `/` 时返回本身），畸形 ID 返回 `None`。
+fn short_name_base(s: &str) -> Option<&str> {
+    let Some(i) = s.find('/') else {
+        return Some(s);
+    };
+    if i == 0 || i == s.len() - 1 {
+        return None;
+    }
+    let tail = &s[i + 1..];
+    if tail.contains('/') || tail.contains('\\') {
+        return None;
+    }
+    if tail.chars().all(|c| c == '.') {
+        return None;
+    }
+    let first = tail.chars().next().unwrap_or(' ');
+    if !(first.is_alphanumeric() || first == '_') {
+        return None;
+    }
+    Some(tail)
+}
+
+/// 自动把上游 ID 映射成"客户端用的短名"：
+///
+/// 1. 去掉厂商前缀（`deepseek/deepseek-v4.1-flash-1214-free` → `deepseek-v4.1-flash-1214-free`）；
+/// 2. 剥掉不改变身份的尾巴：`:free`/`-free`、`[1m]` 这类上下文标签、日期快照
+///    （`-1017`、`-1214`、`-20251001`、`-2025-10-01`）。
+///
+/// 实测 orcarouter / unorouter 的免费模型都长这样：
+/// `deepseek/deepseek-v4.1-flash-1214-free`、`deepseek-v4.1-flash-1017:free`、`z-ai/glm-5.3-flash-free`、
+/// `claude-haiku-5-5:free[1m]` —— 旧规则只剥 vendor，这些全都变成互不相同的逻辑名，
+/// 客户端请求 `deepseek-v4.1-flash` 时这两家永远进不了候选，多供应商/多 Key 失败转移对它们不生效。
+/// 现在它们统一映射成 `deepseek-v4.1-flash` / `glm-5.3-flash` / `claude-haiku-5-5`，与 amd、llm.pm 等对齐。
 ///
 /// 结果必须**真的像一个模型名**才采用 —— 上游目录混进畸形 ID 时，
 /// 朴素的"取第一个斜杠之后"会产出 `/b`、`../etc/passwd`、`...` 这类垃圾，
@@ -78,27 +188,17 @@ pub fn auto_map_name(upstream_id: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    let Some(i) = s.find('/') else {
-        return s.to_string();
-    };
-    if i == 0 || i == s.len() - 1 {
-        return s.to_string();
+    match short_name_base(s) {
+        Some(base) => {
+            let mapped = strip_identity_decoration(base);
+            if mapped.is_empty() {
+                s.to_string()
+            } else {
+                mapped
+            }
+        }
+        None => s.to_string(),
     }
-    let tail = &s[i + 1..];
-    if tail.is_empty() {
-        return s.to_string();
-    }
-    if tail.contains('/') || tail.contains('\\') {
-        return s.to_string();
-    }
-    if tail.chars().all(|c| c == '.') {
-        return s.to_string();
-    }
-    let first = tail.chars().next().unwrap_or(' ');
-    if !(first.is_alphanumeric() || first == '_') {
-        return s.to_string();
-    }
-    tail.to_string()
 }
 
 /// key = `normalize_model_name()` 的结果。
@@ -447,10 +547,41 @@ mod tests {
     }
 
     #[test]
-    fn auto_map_keeps_semantic_suffix_and_rejects_junk() {
+    fn auto_map_strips_vendor_free_date_and_context_decorations() {
+        // 基础：去厂商前缀
         assert_eq!(auto_map_name("deepseek-ai/deepseek-v4.1-flash"), "deepseek-v4.1-flash");
-        assert_eq!(auto_map_name("google/gemma-4-26b-a4b-it:free"), "gemma-4-26b-a4b-it:free");
+        // 免费通道标记（orcarouter / unorouter 实测 ID）
+        assert_eq!(auto_map_name("deepseek/deepseek-v4.1-flash-1214-free"), "deepseek-v4.1-flash");
+        assert_eq!(auto_map_name("z-ai/glm-5.3-flash-free"), "glm-5.3-flash");
+        assert_eq!(auto_map_name("deepseek-v4.1-flash-1017:free"), "deepseek-v4.1-flash");
+        assert_eq!(auto_map_name("deepseek-v4.1-flash:free"), "deepseek-v4.1-flash");
+        assert_eq!(auto_map_name("google/gemma-4-26b-a4b-it:free"), "gemma-4-26b-a4b-it");
+        // 日期快照：4 位 `-MMDD`、8 位、带横线
+        assert_eq!(auto_map_name("deepseek-v4.1-flash-1214-free"), "deepseek-v4.1-flash");
+        assert_eq!(auto_map_name("deepseek-v4.1-flash-1017:free"), "deepseek-v4.1-flash");
+        assert_eq!(auto_map_name("qwen/qwen3.8-max-0902"), "qwen3.8-max");
+        assert_eq!(auto_map_name("deepseek-ai/DeepSeek-V4-Flash-0731"), "DeepSeek-V4-Flash");
+        assert_eq!(auto_map_name("gpt-4o-mini-2024-07-18"), "gpt-4o-mini");
+        assert_eq!(auto_map_name("gpt-4o-mini-20240718"), "gpt-4o-mini");
+        // 上下文标签（引擎 clean_model_name 会剥掉尾部 `[1m]`，留着做逻辑名请求不到）
+        assert_eq!(auto_map_name("claude-haiku-5-5:free[1m]"), "claude-haiku-5-5");
+        assert_eq!(auto_map_name("gpt-6-luna:free[8k-m]"), "gpt-6-luna");
+        // 改变身份的修饰词保留，大小写保留
         assert_eq!(auto_map_name("Qwen3.8-Flash-Next"), "Qwen3.8-Flash-Next");
+        assert_eq!(auto_map_name("step-5-preview:free"), "step-5-preview");
+        assert_eq!(auto_map_name("deepseek-v4.1-flash-fast"), "deepseek-v4.1-flash-fast");
+        // 没有可剥的装饰时原样返回；不能剥出空名
+        assert_eq!(auto_map_name("deepseek-v4.1-flash"), "deepseek-v4.1-flash");
+        assert_eq!(auto_map_name("deepseek-v4.1-flash-2025"), "deepseek-v4.1-flash-2025");
+        assert_eq!(auto_map_name("-free"), "-free");
+        assert_eq!(auto_map_name("free"), "free");
+        assert_eq!(auto_map_name("a-free:free"), "a");
+        // 非 ASCII 名字不会因为日期切片 panic，原样返回
+        assert_eq!(auto_map_name("智谱/GLM-5.3-闪速"), "GLM-5.3-闪速");
+    }
+
+    #[test]
+    fn auto_map_rejects_junk() {
         // 畸形 ID 一律退回原文，绝不产出 `/b`、`../etc/passwd` 这类垃圾
         assert_eq!(auto_map_name("a//b"), "a//b");
         assert_eq!(auto_map_name("../../etc/passwd"), "../../etc/passwd");

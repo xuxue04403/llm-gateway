@@ -1,9 +1,9 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.14-rust**。
+> 产出可运行的 **1.1.15-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-15 18:07
+> 最后更新：2026-12-17 15:55
 
 ## 📦 目录与发布约定
 
@@ -11,12 +11,32 @@
 |---|---|
 | `out\LLM-Gateway\` | **打包前验证位**：最新免安装程序 + 真实数据；验完才发 `deliver\` |
 | `deliver\<版本>\` | 发布位，**只留当前版本**；发新版时删掉上一版目录 |
-| `deliver\1.1.14-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.14-rust-x64.exe` + `README.md`；`1.1.13-rust\` 留作回滚 |
+| `deliver\1.1.15-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.15-rust-x64.exe` + `README.md`；`1.1.14-rust\` 留作回滚 |
 
 发布流程：`cargo build --release`（引擎）→ `cd shell; cargo build --release` → `npx --yes @tauri-apps/cli@2 build`
 → 主程序若被 tauri 重写导致丢签名，用 `shell\scripts\sign-one.ps1 -File <exe>` 补签 → 覆盖 `out\LLM-Gateway\`
 → 启动验证 → 复制到 `deliver\<版本>\`。
 验证只用 `out\LLM-Gateway\` 的免安装版，**禁止直接跑安装包测试**（用户 2026-12-08 明确要求）。
+
+## ✅ 1.1.15 交付（2026-12-17 15:55）
+
+**用户诉求**（m00631）：截图里「一键获取模型」把 orcarouter / unorouter 的模型自动映射成 `deepseek-v4.1-flash-1214-free`、`deepseek-v4.1-flash-1017:free`、`claude-haiku-5-5:free[1m]` 等带免费/日期/上下文后缀的名字，跟其它供应商的 `deepseek-v4.1-flash` 对不上，问这样怎么用其它供应商的相同模型。
+
+### 根因与修复
+
+- `shell/src/model_meta.rs`：`auto_map_name()` 旧规则只去厂商前缀、保留 `:free`/`-free`（旧注释误以为是语义后缀）；orcarouter 实际目录有 `deepseek/deepseek-v4.1-flash-1214-free`、`z-ai/glm-5.3-flash-free`，unorouter 有 `deepseek-v4.1-flash-1017:free`、`claude-haiku-5-5:free[1m]` 等。新规则循环剥掉尾部 `[...]`（与引擎 `clean_model_name` 同判定）、`:free`/`-free`、日期快照（`-YYYY-MM-DD`/`-YYYYMMDD`/4 位 `-MMDD`）；畸形 ID 仍退回原文，`-preview`/`-fast` 等身份修饰保留。新增 `strip_identity_decoration()`、`short_date_tail_matches()`、`short_name_base()` 与 2 个单测。
+- `shell/renderer/js/providers.js`：模型选择器同名组默认只勾一条（免费通道优先；同档优先官方版/装饰最少）；「全选」「只留有参数的」自动去重 `pruneCheckedDuplicates()`；手工勾两条同名 → 计数栏 ⚠ + 「应用到模型表」拦截 toast、弹窗保留；编辑抽屉计数有同名共用时橙色 ⚠。表头/说明/tooltip 同步。
+- 引擎逻辑未改（仅版本号 1.1.15-rust）。注意 `src/models.rs` `upstream_id_for()` 同供应商同名只取第一条匹配：非图片请求取配置里第一条，图片请求优先取声明了 vision 的第一条——所以同供应商不要堆多条同名记录。
+- 版本四处齐改：`Cargo.toml`/`Cargo.lock` `1.1.15-rust`、`shell/Cargo.toml`/`shell/Cargo.lock` `1.1.15`、`shell/tauri.conf.json` `1.1.15`、`shell/src/ipc.rs` `1.1.15-rust`。
+- 未改用户 `out\LLM-Gateway\data\gateway.config.json`（mtime 仍 2026-12-17 15:12:42）。发现 unorouter 配了 `deepseek-v4.1-flash:free`（as `deepseek-v4.1-flash`），上游实时 `/v1/models` 无此 ID（有 `-1017:free`）；它排在 `-1017:free` 之后引擎只会命中前者，不影响路由，用户下次重新「一键获取」应用即可清掉。
+
+### 验证与交付
+
+- 引擎 `cargo test --release` → **125 passed / 0 failed**；外壳 `cargo test --release` → **97 passed / 0 failed**。
+- 真实 WebView2 页面 CDP 冒烟（`.tmp\cdp-picker-test.js`）：10 条 mock：默认选 6/10（`deepseek-v4.1-flash` ← 免费、`glm-5.3-flash` ← `-free`、`claude-haiku-5-5` ← `:free`…）；全选仍 6/10 无同名重复；「只留有参数的」去重；手工勾两条同名 → 计数栏警告、应用被拦、toast 列出冲突名且弹窗不关。
+- tauri build 后主程序未签，按约定跑 `shell\scripts\bundle-signed.ps1`：主程序 7,234,856 B `Valid` sha256 `DDD0F42F4F64301CBA576BA432DC5ED4EA271AE801909B95DF19DC453781C416`；安装包 2,432,496 B `Valid` sha256 `BB22E6CDB3E247DCE1069CF592CB75DAE83900DA869A1BCBBA9232F7E52F93FE`。
+- 旧 out 备份到 `.tmp\backup-out-1.1.14\`；替换 out 后启动：`/health` → `version=1.1.15-rust engine=rust providers=19`；`data\engine\llm-gateway-rust.exe` 2,351,104 B sha256 `091375724727AC7E4C61F0DE9A76CD003E219C6D21C140D4D54B40B40CFF5E0E` 与 `target\release` 一致；真实 `/v1/messages` `deepseek-v4.1-flash` 返回「收到」（in=35 / out=2，orcarouter key1）。
+- 已同步 `out\LLM-Gateway\README.md`、`deliver\1.1.15-rust\`（exe + setup + README）、`deliver\README.md`；按约定删除 `deliver\1.1.13-rust\`，保留 `1.1.14-rust\` 作回滚。
 
 ## ✅ 1.1.14 交付（2026-12-15 18:07）
 
