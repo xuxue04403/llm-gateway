@@ -1,9 +1,9 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.16-rust**。
+> 产出可运行的 **1.1.17-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-18 16:12
+> 最后更新：2026-12-18 16:31
 
 ## 📦 目录与发布约定
 
@@ -11,12 +11,34 @@
 |---|---|
 | `out\LLM-Gateway\` | **打包前验证位**：最新免安装程序 + 真实数据；验完才发 `deliver\` |
 | `deliver\<版本>\` | 发布位，**只留当前版本**；发新版时删掉上一版目录 |
-| `deliver\1.1.16-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.16-rust-x64.exe` + `README.md`；`1.1.15-rust\` 留作回滚 |
+| `deliver\1.1.17-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.17-rust-x64.exe` + `README.md`；`1.1.16-rust\` 留作回滚 |
 
 发布流程：`cargo build --release`（引擎）→ `cd shell; cargo build --release` → `npx --yes @tauri-apps/cli@2 build`
 → 主程序若被 tauri 重写导致丢签名，用 `shell\scripts\sign-one.ps1 -File <exe>` 补签 → 覆盖 `out\LLM-Gateway\`
 → 启动验证 → 复制到 `deliver\<版本>\`。
 验证只用 `out\LLM-Gateway\` 的免安装版，**禁止直接跑安装包测试**（用户 2026-12-08 明确要求）。
+
+## ✅ 1.1.17 交付（2026-12-18 16:31）
+
+**用户诉求**（m02217）：「继续完成剩余的P2项」—— 落地 1.1.16 结尾点名的三项引擎后续项：结构化 `[req.done]` 落账日志、`lastChunk` 统一 TTFB/genMs/tps 口径、prompt 长度感知的显式成本权重（`promptCostWeight`）。均为引擎改动，外壳仅同步版本号；配置向后兼容，未改用户 `out\LLM-Gateway\data\gateway.config.json`。
+
+### 改动
+
+- `src/usage.rs`：`Record` 新增 `last_chunk_ms` 与 `prompt_tokens()`（总输入 = in + cacheRead + cacheWrite，抵消 OpenAI/Anthropic 两种 usage 口径差异）/ `last_chunk_effective_ms()`（非流式取 `dur_ms`）/ `gen_ms()`（lastChunk − ttfb，下限 0）/ `output_tps()`（仅 genMs≥500ms 且 out>0，否则 0）/ `done_line()`（机器可读 `[req.done]` 行）；`record()` 在唯一落账汇合点输出 `[req.done]`（流式/非流式、成功/失败都有，`[usage]` 行保留）；JSONL 用量新增 `lastChunkMs`；`MeteredStream` 维护最后非空块到达时刻（`ttfb_ms` 仍为首块/首字节）。新增 4 个单测。
+- `src/state.rs`：`PROMPT_COST_UNIT_TOK=100_000.0`、`DEFAULT_PROMPT_COST_WEIGHT=0.5`、`MAX_PROMPT_COST_WEIGHT=5.0`、`static PROMPT_COST_WEIGHT_BITS: AtomicU64`；`set_prompt_cost_weight()` / `prompt_cost_weight()` / `prompt_cost_factor(prompt_tokens, weight_per_unit) = 1 + prompt/100k × w` / `slow_ttfb_limit_ms(cost_factor) = 25s × costFactor`；`slow_sample_reason()` 首字阈值改用 costFactor 并在原因里带 `成本权重 x.xx`；`slow_record()` 增加 `stall` 与 `cost_factor` 入参（`slow_record_stall` 传 1.0）；**只放宽首字阈值，不放宽生成速度阈值**（≥100 tok、≥8s、<30 tok/s 仍判慢）。新增单测。
+- `src/config.rs`：顶层可选 `"promptCostWeight": Option<f64>` 与 `Config::prompt_cost_weight()`（缺省 0.5；非法/负数回退缺省；上限 5；`0` = 关闭长度感知）。新增单测。
+- `src/server.rs`：`slow_observer` 与 `seed_slow_state` 按 `prompt_tokens()` 计算 costFactor 并传入 `slow_record`；三处非流式落账前置 `rec.last_chunk_ms = rec.dur_ms`；`/health` 增加 `promptCostWeight` 数值字段；新增单测（长 prompt 放宽首字阈值 100k+0.5 → 30s×4 不降级 / 40s×3 降级；`promptCostWeight=0` 时 30s×3 降级；慢生成 100tok/12s 仍降级；health 含 `promptCostWeight==0.5`）。
+- `src/main.rs`：启动时 `set_prompt_cost_weight(cfg.prompt_cost_weight())` 并打印 P2 启动行。
+- 版本四处齐改：`Cargo.toml`/`Cargo.lock` `1.1.17-rust`、`shell/Cargo.toml`/`shell/Cargo.lock` `1.1.17`、`shell/tauri.conf.json` `1.1.17`、`shell/src/ipc.rs` `1.1.17-rust`。
+
+### 验证与交付
+
+- 引擎 `cargo test --release` → **141 passed / 0 failed**；外壳 `cargo test --release` → **97 passed / 0 failed**。
+- 产物（均 `Valid`）：主程序 `shell\target\release\LLM-Gateway-Rust.exe` **7,286,568 B**，sha256 `ECD8B9F2E27E27906C19EF5D44ACB0A185682CB0DD6C06758584627F37834998`；安装包 `shell\target\release\bundle\nsis\LLM Gateway Rust_1.1.17_x64-setup.exe` **2,443,344 B**，sha256 `7D6B7B17D001F7B1991C4D98BBA78D85C9185978FB6C2E1108C35CC11B3132BE`；引擎 `target\release\llm-gateway-rust.exe` **2,402,304 B**，sha256 `5AF116E34D8CAAE851AA9E17E9DA2F0807B156075DDAB4C169C2AA62006D72F0`。
+- 部署：旧 out 三个文件备份到 `.tmp\backup-out-1.1.16\`；停旧 shell 2080 / engine 9980；替换 `out\LLM-Gateway\LLM-Gateway-Rust.exe`、安装包改名 `out\LLM-Gateway\LLMGateway-Setup-1.1.17-rust-x64.exe`、删旧 1.1.16 安装包；启动新外壳（shell pid **19868** / engine pid **26184**）。`/health` → `version=1.1.17-rust engine=rust providers=18 slowDemote=true slow=0 promptCostWeight=0.5`；提取的 `data\engine\llm-gateway-rust.exe` 哈希与 `target\release` 一致（`.engine.json` releasedAt `2026-12-18T16:29:33.683698+08:00`）。
+- 真实 `/v1/messages` `deepseek-v4.1-flash`（max_tokens=24）两次 200：非流式 r000001 `durMs=9467 ttfbMs=9466 lastChunkMs=9467 genMs=1 in=35 prompt=35 out=3 tps=0.0 costW=1.00`；流式 r000002 `durMs=2394 ttfbMs=2157 lastChunkMs=2394 genMs=237 in=35 prompt=35 out=17 chunks=7 tps=0.0 costW=1.00`；`gateway.log` 均出现 `[req.done]` 行。
+- 交付：`out\LLM-Gateway\README.md`、`deliver\1.1.17-rust\`（exe + setup + README）、`deliver\README.md`、本文件已同步；按约定删除 `deliver\1.1.15-rust\`，保留 `1.1.16-rust\` 作回滚。
+- 已知限制：`tps` 在 `genMs<500ms` 或 `out=0` 时为 `0.0`；非流式 `lastChunkMs=durMs`、`genMs` 近似 0 属统一口径定义；`promptCostWeight` 只影响慢降级首字阈值，不改超时预算与路由优先级；相关状态纯内存、重启清零。
 
 ## ✅ 1.1.16 交付（2026-12-18 16:12）
 

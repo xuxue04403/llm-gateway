@@ -57,6 +57,55 @@ const SLOW_MIN_SAMPLES: usize = 3;
 const SLOW_BASE_COOLDOWN: Duration = Duration::from_secs(900);
 const SLOW_MAX_COOLDOWN: Duration = Duration::from_secs(3600);
 
+// ───────────────────────── P2-3：prompt 长度感知的显式成本权重 ─────────────────────────
+//
+// 为什么需要：25s 的固定「首字慢」阈值对 5k prompt 与 150k prompt 是同一个数，
+// 但上游预填充的时间本来就跟 prompt 长度近似成正比。prompt 越大，同样的首字等待
+// 越是正常成本；不区分就会把「只是上下文长」的健康供应商误降级。
+//
+// 口径：costFactor = 1 + (promptTokens / 100k) × promptCostWeight；
+//   · 只放宽「首字慢」的阈值（SLOW_TTFB_MS × costFactor），不改生成速度阈值；
+//   · 权重由配置 `promptCostWeight` 显式声明（缺省 0.5），不隐式自适应；
+//   · prompt = 上游真实看到的全部输入 token（含缓存读/写，见 usage::Record::prompt_tokens）。
+pub const PROMPT_COST_UNIT_TOK: f64 = 100_000.0;
+pub const DEFAULT_PROMPT_COST_WEIGHT: f64 = 0.5;
+pub const MAX_PROMPT_COST_WEIGHT: f64 = 5.0;
+
+static PROMPT_COST_WEIGHT_BITS: AtomicU64 =
+    AtomicU64::new(DEFAULT_PROMPT_COST_WEIGHT.to_bits());
+
+/// 设置进程级 prompt 成本权重（每 100k prompt token 对首字阈值放宽的倍数）。
+/// 非有限或 ≤0 视为 0（关闭，阈值固定 25s）；超过上限收敛到 `MAX_PROMPT_COST_WEIGHT`。
+pub fn set_prompt_cost_weight(w: f64) {
+    let w = if w.is_finite() && w > 0.0 {
+        w.min(MAX_PROMPT_COST_WEIGHT)
+    } else {
+        0.0
+    };
+    PROMPT_COST_WEIGHT_BITS.store(w.to_bits(), Ordering::Relaxed);
+}
+
+/// 当前生效的 prompt 成本权重。
+pub fn prompt_cost_weight() -> f64 {
+    f64::from_bits(PROMPT_COST_WEIGHT_BITS.load(Ordering::Relaxed))
+}
+
+/// 计算一次请求的显式成本权重：`1 + promptTokens/100k × weightPerUnit`。
+/// 只影响「首字慢」阈值；生成速度判定不乘这个系数。
+pub fn prompt_cost_factor(prompt_tokens: u64, weight_per_unit: f64) -> f64 {
+    let w = if weight_per_unit.is_finite() && weight_per_unit > 0.0 {
+        weight_per_unit.min(MAX_PROMPT_COST_WEIGHT)
+    } else {
+        0.0
+    };
+    1.0 + (prompt_tokens as f64 / PROMPT_COST_UNIT_TOK) * w
+}
+
+/// 首字慢阈值（毫秒）= 25s × 成本权重。
+pub fn slow_ttfb_limit_ms(cost_factor: f64) -> u64 {
+    (SLOW_TTFB_MS as f64 * cost_factor).round() as u64
+}
+
 /// 一个 `provider + model` 的慢状态。
 #[derive(Debug, Clone)]
 struct SlowEntry {
@@ -86,15 +135,24 @@ impl SlowEntry {
 }
 
 /// 判定一次样本是否算「慢」。`stall=true` 是请求中断/超时 → 最坏样本。
-fn slow_sample_reason(ttfb_ms: u64, out_tok: u64, dur_ms: u64, stall: bool) -> Option<String> {
+/// `cost_factor` 是 P2-3 的 prompt 长度感知成本权重：只放宽首字阈值 25s × cost_factor。
+fn slow_sample_reason(
+    ttfb_ms: u64,
+    out_tok: u64,
+    dur_ms: u64,
+    stall: bool,
+    cost_factor: f64,
+) -> Option<String> {
     if stall {
         return Some("请求中断/超时（中断越晚越糟）".to_string());
     }
-    if ttfb_ms >= SLOW_TTFB_MS {
+    let limit_ms = slow_ttfb_limit_ms(cost_factor);
+    if ttfb_ms >= limit_ms {
         return Some(format!(
-            "首字慢（{:.1}s ≥ {:.0}s）",
+            "首字慢（{:.1}s ≥ {:.1}s，成本权重 {:.2}）",
             ttfb_ms as f64 / 1000.0,
-            SLOW_TTFB_MS as f64 / 1000.0
+            limit_ms as f64 / 1000.0,
+            cost_factor
         ));
     }
     let gen_ms = dur_ms.saturating_sub(ttfb_ms);
@@ -338,11 +396,12 @@ impl State {
         out_tok: u64,
         dur_ms: u64,
         stall: bool,
+        cost_factor: f64,
     ) -> Option<String> {
         if provider.is_empty() || model.is_empty() {
             return None;
         }
-        let reason = slow_sample_reason(ttfb_ms, out_tok, dur_ms, stall);
+        let reason = slow_sample_reason(ttfb_ms, out_tok, dur_ms, stall, cost_factor);
         let mut g = match self.slow.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -409,7 +468,7 @@ impl State {
 
     /// 请求超时 / 流中断 / 读取失败：记一条最坏样本。
     pub fn slow_record_stall(&self, provider: &str, model: &str) -> Option<String> {
-        self.slow_record(provider, model, 0, 0, 0, true)
+        self.slow_record(provider, model, 0, 0, 0, true, 1.0)
     }
 
     /// 一键恢复：清空所有慢降级状态，返回清掉时仍在冷却中的条数。
@@ -664,10 +723,10 @@ mod tests {
     fn slow_three_slow_samples_demote_and_snapshot_reports_it() {
         let st = State::new();
         // 30s 首字 → 慢样本
-        assert!(st.slow_record("opencode", "m", 30_000, 10, 35_000, false).is_none());
-        assert!(st.slow_record("opencode", "m", 25_000, 10, 30_000, false).is_none());
+        assert!(st.slow_record("opencode", "m", 30_000, 10, 35_000, false, 1.0).is_none());
+        assert!(st.slow_record("opencode", "m", 25_000, 10, 30_000, false, 1.0).is_none());
         assert!(!st.slow_is_demoted("opencode", "m"), "两条慢样本还不能降级");
-        let reason = st.slow_record("opencode", "m", 28_000, 10, 30_000, false);
+        let reason = st.slow_record("opencode", "m", 28_000, 10, 30_000, false, 1.0);
         assert!(reason.is_some(), "第三条慢样本应触发降级");
         assert!(st.slow_is_demoted("opencode", "m"));
         let snap = st.slow_snapshot();
@@ -687,19 +746,19 @@ mod tests {
         let st = State::new();
         // 生成 12s、输出 100 tok → 8.3 tok/s < 30 → 慢
         for _ in 0..2 {
-            assert!(st.slow_record("p", "m", 5_000, 100, 17_000, false).is_none());
+            assert!(st.slow_record("p", "m", 5_000, 100, 17_000, false, 1.0).is_none());
         }
         // 生成只有 5s（< 8s 下限，测不准）→ 不算慢，且不会把前面样本的势头直接推成降级
-        assert!(st.slow_record("p", "m", 5_000, 100, 10_000, false).is_none());
+        assert!(st.slow_record("p", "m", 5_000, 100, 10_000, false, 1.0).is_none());
         assert!(!st.slow_is_demoted("p", "m"));
         // 再来一条真慢样本 → 5 条窗口里 3 条慢 → 降级
-        assert!(st.slow_record("p", "m", 5_000, 100, 17_000, false).is_some());
+        assert!(st.slow_record("p", "m", 5_000, 100, 17_000, false, 1.0).is_some());
         assert!(st.slow_is_demoted("p", "m"));
 
         // 另一组：正常快样本永远不该降级
         let st = State::new();
         for _ in 0..10 {
-            assert!(st.slow_record("p", "m", 2_000, 100, 4_000, false).is_none());
+            assert!(st.slow_record("p", "m", 2_000, 100, 4_000, false, 1.0).is_none());
         }
         assert!(!st.slow_is_demoted("p", "m"));
         assert!(st.slow_snapshot().is_empty());
@@ -723,9 +782,9 @@ mod tests {
         // 到期即半开：不再降级，允许一次探测。
         assert!(!st.slow_is_demoted("amd", "m"));
         // 探测仍慢 → 立即再次降级并翻倍冷却（strikes=2 → 1800s）。
-        let reason = st.slow_record("amd", "m", 40_000, 10, 41_000, false);
+        let reason = st.slow_record("amd", "m", 40_000, 10, 41_000, false, 1.0);
         assert!(reason.is_some());
-        assert!(reason.unwrap().contains("半开探测仍慢"));
+        assert!(reason.as_deref().unwrap().contains("半开探测仍慢"));
         let g = st.slow.lock().unwrap();
         let e = g.get(&State::key("amd", "m")).unwrap();
         assert_eq!(e.strikes, 2);
@@ -739,7 +798,7 @@ mod tests {
             e.cooldown_until = Some(Instant::now() - Duration::from_secs(1));
         }
         assert!(!st.slow_is_demoted("amd", "m"));
-        assert!(st.slow_record("amd", "m", 2_000, 200, 5_000, false).is_none());
+        assert!(st.slow_record("amd", "m", 2_000, 200, 5_000, false, 1.0).is_none());
         assert!(!st.slow_is_demoted("amd", "m"));
         let g = st.slow.lock().unwrap();
         assert_eq!(g.get(&State::key("amd", "m")).unwrap().strikes, 0);
@@ -749,12 +808,75 @@ mod tests {
     fn slow_reset_clears_demotions() {
         let st = State::new();
         for _ in 0..3 {
-            st.slow_record("p", "m", 40_000, 10, 41_000, false);
+            st.slow_record("p", "m", 40_000, 10, 41_000, false, 1.0);
         }
         assert!(st.slow_is_demoted("p", "m"));
         assert_eq!(st.slow_reset(), 1);
         assert!(!st.slow_is_demoted("p", "m"));
         assert!(st.slow_snapshot().is_empty());
+    }
+
+    #[test]
+    fn prompt_cost_factor_is_explicit_and_clamped() {
+        // 无 prompt → 无放宽
+        assert!((prompt_cost_factor(0, 0.5) - 1.0).abs() < 1e-9);
+        // 100k prompt、权重 0.5 → 1.5×（25s → 37.5s）
+        assert!((prompt_cost_factor(100_000, 0.5) - 1.5).abs() < 1e-9);
+        // 200k prompt、权重 0.5 → 2.0×
+        assert!((prompt_cost_factor(200_000, 0.5) - 2.0).abs() < 1e-9);
+        // 0 / 负数 / 非有限权重 → 当作 0（关闭）
+        assert!((prompt_cost_factor(200_000, 0.0) - 1.0).abs() < 1e-9);
+        assert!((prompt_cost_factor(200_000, -1.0) - 1.0).abs() < 1e-9);
+        assert!((prompt_cost_factor(200_000, f64::NAN) - 1.0).abs() < 1e-9);
+        // 上限 5×/100k
+        assert!((prompt_cost_factor(100_000, 1000.0) - 6.0).abs() < 1e-9);
+        assert_eq!(slow_ttfb_limit_ms(1.5), 37_500);
+        assert_eq!(slow_ttfb_limit_ms(1.0), 25_000);
+        // 全局权重：设置/读取 + 非法值收敛到 0、上限收敛到 5
+        set_prompt_cost_weight(0.5);
+        assert!((prompt_cost_weight() - 0.5).abs() < 1e-9);
+        set_prompt_cost_weight(-3.0);
+        assert_eq!(prompt_cost_weight(), 0.0);
+        set_prompt_cost_weight(f64::INFINITY);
+        assert_eq!(prompt_cost_weight(), 0.0);
+        set_prompt_cost_weight(100.0);
+        assert_eq!(prompt_cost_weight(), MAX_PROMPT_COST_WEIGHT);
+        // 复位，避免影响同进程其它测试
+        set_prompt_cost_weight(DEFAULT_PROMPT_COST_WEIGHT);
+    }
+
+    #[test]
+    fn long_prompt_relaxes_ttfb_threshold_but_not_generation_speed() {
+        let st = State::new();
+        // 100k prompt、权重 0.5 → 阈值 37.5s：30s 首字不再算慢。
+        let cost = prompt_cost_factor(100_000, 0.5);
+        for _ in 0..4 {
+            assert!(st.slow_record("p", "m", 30_000, 10, 31_000, false, cost).is_none());
+        }
+        assert!(!st.slow_is_demoted("p", "m"), "长 prompt 的 30s 首字不应触发慢降级");
+        // 超过放宽后的阈值（40s ≥ 37.5s）仍算慢；3 次才降级。
+        assert!(st.slow_record("p", "m", 40_000, 10, 41_000, false, cost).is_none());
+        assert!(st.slow_record("p", "m", 40_000, 10, 41_000, false, cost).is_none());
+        let r = st.slow_record("p", "m", 40_000, 10, 41_000, false, cost);
+        assert!(r.as_deref().unwrap().contains("成本权重 1.50"), "原因应带上成本权重：{r:?}");
+        assert!(st.slow_is_demoted("p", "m"));
+
+        // 权重 0（显式关闭）== 固定 25s：30s 首字 3 次即降级。
+        let st = State::new();
+        let cost0 = prompt_cost_factor(100_000, 0.0);
+        for _ in 0..2 {
+            assert!(st.slow_record("q", "m", 30_000, 10, 31_000, false, cost0).is_none());
+        }
+        assert!(st.slow_record("q", "m", 30_000, 10, 31_000, false, cost0).is_some());
+        assert!(st.slow_is_demoted("q", "m"));
+
+        // 生成速度阈值不乘成本权重：长 prompt 下 100 tok / 12s 仍算慢。
+        let st = State::new();
+        for _ in 0..2 {
+            assert!(st.slow_record("r", "m", 5_000, 100, 17_000, false, cost).is_none());
+        }
+        assert!(st.slow_record("r", "m", 5_000, 100, 17_000, false, cost).is_some());
+        assert!(st.slow_is_demoted("r", "m"));
     }
 }
 

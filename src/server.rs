@@ -749,6 +749,11 @@ fn slow_observer(app: &Shared) -> usage::Observer {
             return;
         }
         let demoted = if rec.status == "ok" {
+            // P2-3：首字慢阈值按 prompt 长度显式放宽（长 prompt 的预填充本来就更久）。
+            let cost_factor = crate::state::prompt_cost_factor(
+                rec.prompt_tokens(),
+                app.cfg.prompt_cost_weight(),
+            );
             app.state.slow_record(
                 &rec.provider,
                 &rec.model,
@@ -756,6 +761,7 @@ fn slow_observer(app: &Shared) -> usage::Observer {
                 rec.out_tok,
                 rec.dur_ms,
                 false,
+                cost_factor,
             )
         } else if rec.status == "fail" {
             // 流空闲超时 / 上游中途断开 / 读失败：最坏样本。
@@ -931,7 +937,13 @@ fn seed_slow_state(app: &Shared) {
             let ttfb = row.get("ttfbMs").and_then(Value::as_u64).unwrap_or(0);
             let out = row.get("outTok").and_then(Value::as_u64).unwrap_or(0);
             let dur = row.get("durMs").and_then(Value::as_u64).unwrap_or(0);
-            app.state.slow_record(provider, model, ttfb, out, dur, false);
+            // 落盘 inTok 是非缓存输入口径；总 prompt = inTok + cacheRead + cacheWrite。
+            let prompt = row.get("inTok").and_then(Value::as_u64).unwrap_or(0)
+                + row.get("cacheRead").and_then(Value::as_u64).unwrap_or(0)
+                + row.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+            let cost_factor =
+                crate::state::prompt_cost_factor(prompt, app.cfg.prompt_cost_weight());
+            app.state.slow_record(provider, model, ttfb, out, dur, false, cost_factor);
             ok_rows += 1;
         } else if status == "fail" && stream {
             app.state.slow_record_stall(provider, model);
@@ -1046,6 +1058,8 @@ async fn health(AxState(app): AxState<Shared>) -> Response {
             // 慢自适应降级：当前慢冷却中的 (provider, model) 条目与开关状态。
             "slow": app.state.slow_snapshot(),
             "slowDemote": app.cfg.slow_demote_enabled(),
+            // P2-3：prompt 长度感知的成本权重（缺省 0.5；0 = 关闭，首字阈值固定 25s）。
+            "promptCostWeight": app.cfg.prompt_cost_weight(),
             "proxy": proxy,
             "egress": egress,
             // 配了多个 baseURL 的供应商：地址数、可用数、当前用的、逐个状态。
@@ -2010,6 +2024,8 @@ async fn forward_anthropic_via_openai(
             .with_observer(slow_observer(app));
         rec.dur_ms = started.elapsed().as_millis() as u64;
         rec.ttfb_ms = header_ms;
+        // P2-2：非流式没有「后续 chunk」，末块时刻 = 整包读完时刻（= dur_ms）。
+        rec.last_chunk_ms = rec.dur_ms;
         // 记账要用**上游原始** usage：翻译成 Anthropic 形状后 `input_tokens` 已经含缓存，
         // 再按 Anthropic 语义（不减）记一遍，`cache_read` 会被重复计入，输入 token 虚高
         // （实测 158+128 记成 286，而上游 prompt_tokens 本来就是 158）。
@@ -2390,6 +2406,8 @@ async fn forward_anthropic_passthrough(
                 .with_observer(slow_observer(app));
         rec.dur_ms = started.elapsed().as_millis() as u64;
         rec.ttfb_ms = header_ms;
+        // P2-2：非流式末块时刻 = 整包读完时刻（= dur_ms）。
+        rec.last_chunk_ms = rec.dur_ms;
         if let Some(u) = v.get("usage") {
             rec.absorb_usage(u);
         }
@@ -2980,6 +2998,8 @@ async fn forward_openai(
             .with_observer(slow_observer(app));
         rec.dur_ms = started.elapsed().as_millis() as u64;
         rec.ttfb_ms = header_ms;
+        // P2-2：非流式末块时刻 = 整包读完时刻（= dur_ms）。
+        rec.last_chunk_ms = rec.dur_ms;
         if ctype.to_ascii_lowercase().contains("event-stream") || text.starts_with("data:") {
             let agg = crate::translate::aggregate_openai_sse(&text);
             match &agg {
@@ -3416,6 +3436,8 @@ mod tests {
         // P1-2：健康检查必须透出慢降级状态与开关（前端/脚本用它们判断是否降级）。
         assert!(v["slow"].is_array(), "/health.slow 必须是数组");
         assert_eq!(v["slowDemote"], json!(true), "慢降级默认开启");
+        // P2-3：暴露 prompt 成本权重的生效值（缺省 0.5）。
+        assert_eq!(v["promptCostWeight"], json!(0.5), "promptCostWeight 缺省应为 0.5");
     }
 
     /// 回归（WorkBuddy 5.13）：workbuddy 车道必须被判定为「只吃流式」。
@@ -3589,6 +3611,79 @@ mod tests {
         let kept3 = apply_slow_demotion(&app3, cands3, "m", "r-test");
         assert_eq!(kept3[0].provider_id, "a", "优先级 1 的慢家仍在优先级 2 之前");
         assert_eq!(kept3[1].provider_id, "c");
+    }
+
+    /// P2-3：prompt 越长，「首字慢」阈值越宽（显式权重 promptCostWeight）；
+    /// 只放宽首字阈值，不放松生成速度；权重 0 时回到固定 25s。
+    #[test]
+    fn slow_observer_relaxes_ttfb_threshold_for_long_prompts() {
+        let cfg: Config = serde_json::from_value(json!({
+            "providers": [
+                { "id": "a", "baseURL": "https://a.test", "apiKey": "k1", "priority": 1, "models": ["m"] }
+            ]
+        }))
+        .unwrap();
+        let app = build(cfg);
+        let obs = slow_observer(&app);
+        let mut rec = |ttfb: u64, dur: u64, out: u64, in_tok: u64| {
+            let mut r = usage::Record::new("m", "a", "/messages");
+            r.status = "ok".into();
+            r.ttfb_ms = ttfb;
+            r.out_tok = out;
+            r.dur_ms = dur;
+            r.in_tok = in_tok;
+            r.in_tok_includes_cache = false;
+            obs(&r);
+        };
+        // 100k prompt、缺省权重 0.5 → 阈值 37.5s：30s 首字 4 次都不算慢。
+        for _ in 0..4 {
+            rec(30_000, 31_000, 10, 100_000);
+        }
+        assert!(!app.state.slow_is_demoted("a", "m"), "长 prompt 的 30s 首字不应降级");
+        // 超过放宽后的阈值（40s ≥ 37.5s）仍算慢，3 次降级。
+        for _ in 0..3 {
+            rec(40_000, 41_000, 10, 100_000);
+        }
+        assert!(app.state.slow_is_demoted("a", "m"));
+        let reason = app.state.slow_snapshot()[0]["reason"].as_str().unwrap_or("").to_string();
+        assert!(reason.contains("成本权重 1.50"), "降级原因应带成本权重：{reason}");
+
+        // 同一条 30s 首字样本，在 promptCostWeight=0（关闭）时 3 次就降级 → 固定 25s 基线。
+        let cfg0: Config = serde_json::from_value(json!({
+            "promptCostWeight": 0,
+            "providers": [
+                { "id": "a", "baseURL": "https://a.test", "apiKey": "k1", "priority": 1, "models": ["m"] }
+            ]
+        }))
+        .unwrap();
+        let app0 = build(cfg0);
+        let obs0 = slow_observer(&app0);
+        for _ in 0..3 {
+            let mut r = usage::Record::new("m", "a", "/messages");
+            r.status = "ok".into();
+            r.ttfb_ms = 30_000;
+            r.out_tok = 10;
+            r.dur_ms = 31_000;
+            r.in_tok = 100_000;
+            r.in_tok_includes_cache = false;
+            obs0(&r);
+        }
+        assert!(app0.state.slow_is_demoted("a", "m"), "关闭权重时 30s 首字应按 25s 基线降级");
+
+        // 生成速度阈值不乘成本权重：100k prompt 下 100 tok / 12s（8.3 tok/s）仍算慢。
+        let app2 = build(app.cfg.clone());
+        let obs2 = slow_observer(&app2);
+        for _ in 0..3 {
+            let mut r = usage::Record::new("m", "a", "/messages");
+            r.status = "ok".into();
+            r.ttfb_ms = 5_000;
+            r.out_tok = 100;
+            r.dur_ms = 17_000;
+            r.in_tok = 100_000;
+            r.in_tok_includes_cache = false;
+            obs2(&r);
+        }
+        assert!(app2.state.slow_is_demoted("a", "m"), "慢生成不受 prompt 成本权重保护");
     }
 
     /// P1-1 流式空闲超时：持续有数据就不断；两段数据间隔超过 idle 就产出一个超时错误并结束。

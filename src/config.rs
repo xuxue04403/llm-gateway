@@ -44,6 +44,10 @@ pub struct Config {
     /// 慢自适应降级开关（缺省开）：把近期慢/中断的候选排到同优先级队尾，而不是删掉。
     #[serde(rename = "slowDemote", default)]
     pub slow_demote: Option<Value>,
+    /// P2-3：prompt 长度感知的显式成本权重（每 100k prompt token 对「首字慢」阈值
+    /// 放宽的倍数）。缺省 0.5；0 = 关闭（固定 25s）；负数/非有限回退缺省；上限 5。
+    #[serde(rename = "promptCostWeight", default)]
+    pub prompt_cost_weight: Option<f64>,
     /// 三项防护开关（缺省全开）。字段值可能是 true/false，也可能是 "on"/"off"/1/0，
     /// 故用 Value 承接，由 `guards::cfg_bool` 归一。
     #[serde(rename = "loopGuard", default)]
@@ -337,6 +341,30 @@ mod tests {
             assert!(!cfg.slow_demote_enabled());
         }
     }
+
+    #[test]
+    fn prompt_cost_weight_defaults_and_overrides() {
+        // 未配置 → 缺省 0.5
+        let cfg: Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(cfg.prompt_cost_weight(), crate::state::DEFAULT_PROMPT_COST_WEIGHT);
+        assert!((cfg.prompt_cost_weight() - 0.5).abs() < 1e-9);
+        // 显式值原样生效
+        let cfg: Config =
+            serde_json::from_value(serde_json::json!({"promptCostWeight": 1.25})).unwrap();
+        assert!((cfg.prompt_cost_weight() - 1.25).abs() < 1e-9);
+        // 0 表示关闭（固定 25s）
+        let cfg: Config =
+            serde_json::from_value(serde_json::json!({"promptCostWeight": 0})).unwrap();
+        assert_eq!(cfg.prompt_cost_weight(), 0.0);
+        // 负数 → 回退缺省（类型不对的字符串会直接解析失败，不做静默兜底）
+        let cfg: Config =
+            serde_json::from_value(serde_json::json!({"promptCostWeight": -1})).unwrap();
+        assert!((cfg.prompt_cost_weight() - 0.5).abs() < 1e-9);
+        // 超上限 → 收到 MAX
+        let cfg: Config =
+            serde_json::from_value(serde_json::json!({"promptCostWeight": 999})).unwrap();
+        assert_eq!(cfg.prompt_cost_weight(), crate::state::MAX_PROMPT_COST_WEIGHT);
+    }
 }
 
 impl Config {
@@ -382,6 +410,14 @@ impl Config {
         crate::guards::cfg_bool(env_v.as_ref(), true)
     }
 
+    /// P2-3：prompt 成本权重。缺省 0.5；显式 0 = 关闭；负数/非有限回退缺省；超上限收敛。
+    pub fn prompt_cost_weight(&self) -> f64 {
+        self.prompt_cost_weight
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.min(crate::state::MAX_PROMPT_COST_WEIGHT))
+            .unwrap_or(crate::state::DEFAULT_PROMPT_COST_WEIGHT)
+    }
+
     /// 启用的供应商，按 priority 升序、同级按数组顺序（稳定排序）。
     pub fn providers_for_model(&self) -> Vec<&Provider> {
         let mut list: Vec<(usize, &Provider)> = self
@@ -407,3 +443,4 @@ pub enum GuardKind {
     ToolLoop,
     Roomy,
 }
+

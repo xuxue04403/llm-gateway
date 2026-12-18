@@ -110,6 +110,9 @@ fn main() {
     let port = cfg.effective_port();
     let host = std::env::var("DSH_GATEWAY_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
 
+    // P2-3：把显式「prompt 长度感知成本权重」装进进程级全局（慢降级判定时读取）。
+    crate::state::set_prompt_cost_weight(cfg.prompt_cost_weight());
+
     usage::init(usage_path.clone());
     crate::log::log(&format!(
         "启动 llm-gateway-rust v{}｜配置 {}｜端口 {}｜供应商 {} 个",
@@ -117,6 +120,10 @@ fn main() {
         config_path.display(),
         port,
         cfg.providers_for_model().len()
+    ));
+    crate::log::log(&format!(
+        "P2：落账汇合点输出 [req.done]（ttfbMs/lastChunkMs/genMs/tps/costW）；promptCostWeight {:.2}/100k tok（首字慢阈值 = 25s × 权重）",
+        cfg.prompt_cost_weight()
     ));
     if cfg.api_key.as_deref().unwrap_or("").trim().len() < 16 {
         crate::log::log("⚠ 统一 Key 未配置或过短（<16 字符）→ 所有 /v1 请求都会 401");

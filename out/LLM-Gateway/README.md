@@ -1,4 +1,4 @@
-# LLM Gateway Rust 1.1.16 —— 免安装版说明
+# LLM Gateway Rust 1.1.17 —— 免安装版说明
 
 Rust 重写的桌面外壳（Tauri 2）+ Rust 网关引擎。**引擎已内嵌进主程序，单个 exe 即可运行。**
 
@@ -6,47 +6,43 @@ Rust 重写的桌面外壳（Tauri 2）+ Rust 网关引擎。**引擎已内嵌�
 
 | 文件 | 说明 |
 |---|---|
-| `LLM-Gateway-Rust.exe` | 免安装主程序（7,281,960 B，数字签名 Valid） |
-| `LLMGateway-Setup-1.1.16-rust-x64.exe` | NSIS 安装包（当前用户安装，无需管理员，签名 Valid） |
+| `LLM-Gateway-Rust.exe` | 免安装主程序（7,286,568 B，数字签名 Valid） |
+| `LLMGateway-Setup-1.1.17-rust-x64.exe` | NSIS 安装包（当前用户安装，无需管理员，签名 Valid） |
 | `data\` | 运行数据（配置、日志、用量、账号池），首次启动自动生成 |
 
-## 1.1.16 的变化（相对 1.1.15）
+## 1.1.17 的变化（相对 1.1.16）
 
-**引擎新增「首字超时 / 流空闲看门狗 / 非流式总预算」三段超时，以及慢供应商自适应降级（`slowDemote`）；外壳只同步版本号（1.1.16-rust）。旧配置直接可用，新字段全部可选、默认生效。**
+**收尾 P2 三项：结构化 `[req.done]` 落账日志、统一用量时间口径（lastChunk / ttfb / genMs / tps）、prompt 长度感知的显式成本权重 `promptCostWeight`。只动引擎，外壳仅同步版本号（1.1.17-rust）。旧配置直接可用，新字段可选。**
 
-### 1. 超时不再只看「请求有没有发出去」
+### 1. 结构化 `[req.done]` 落账日志
 
-以前 `timeoutMs` 只包住「发送请求、等响应头」；响应头回来之后，流式没有空闲检测、非流式读响应体也没有超时，慢流/卡流会一直占着请求。现在拆成三段（provider 级，顶层也支持默认）：
+- 在 `usage::record()` 这个唯一的落账汇合点输出一行机器可读的 `[req.done]`，流式/非流式、成功/失败都有（`key=value`，空格分隔）：
+  `req= model= provider= endpoint= status= stream= durMs= ttfbMs= lastChunkMs= genMs= in= prompt= out= cacheRead= cacheWrite= chunks= tps= costW=`
+- `prompt` 是总输入 token（= `in + cacheRead + cacheWrite`，抵消 OpenAI / Anthropic 两种 usage 口径差异）；`costW` 是该次请求的首字阈值成本权重系数。原 `[usage]` 行保留不变，兼容旧排查习惯/脚本。
+- `in` 仍按 provider 原始 usage 记账（非流式 OpenAI 的 `prompt_tokens` 已含缓存）。
 
-- `ttfbTimeoutMs`（首字/响应头超时）：显式值优先；否则沿用 `timeoutMs` 但**最多取 30s**（旧配置里 180s/600s 的 `timeoutMs` 对「等首字」太宽）；都没有则 30s。
-- `idleTimeoutMs`（流式空闲看门狗）：两次收到数据的间隔上限，缺省 **60s**；写 `0` 可关闭。超时则结束该流并记一次流中断（慢样本）。
-- `requestBudgetMs`（非流式总预算，顶层或 provider 级）：从发出到读完整个响应体的总时长上限；优先级：顶层 `requestBudgetMs` > provider `timeoutMs` > 缺省 **180s**。
-- 首字超时或非流式总预算超时 → 记该候选一条慢样本，并自动切下一个候选；对流式则空闲超时只中断该流。
+### 2. `lastChunk` 统一 TTFB / genMs / tps 口径
 
-### 2. 慢供应商自适应降级（`slowDemote`，默认开）
+- 新增 `lastChunkMs`：最后一个非空响应 chunk 到达的时刻 − 请求开始；非流式没有 chunk 流，直接等于 `durMs`。
+- `genMs = lastChunkMs − ttfbMs`（首字前不算生成）；流撞空闲超时等情况下 `lastChunkMs` 取当前时刻。`ttfbMs` 语义不变（仍为首字节/首块）。
+- `tps = out × 1000 / genMs`，仅当 `genMs ≥ 500ms` 且 `out > 0` 时计算，否则记 `0.0`（避免 1ms 生成算出几十万这类假速度）。`[req.done]` 与 JSONL 用量（新增 `lastChunkMs` 字段）同一口径。
 
-- 按 `provider#model` 实时观察：最近 **5** 次结果里，若 ≥3 次是慢样本且样本数 ≥3 → 降级 **900s**（15 分钟）。
-  - 慢样本判定：首字（TTFB）≥ **25s**；或生成长度 ≥100 tok、生成时长 ≥8s 且速度 < **30 tok/s**；或请求超时 / 流中断 / 读失败（`stall`）。
-- 冷却到期后的第一次结果是探测：快 → 立刻恢复清零；仍慢 → 冷却翻倍（1800s → 3600s 封顶）。
-- 降级**只在同一优先级组内**把慢候选排到队尾，不删除、不跨优先级：priority 1 的慢家仍排在 priority 2 的供应商之前；全组都慢时保持原顺序。
-- 状态纯内存，重启清零；`/reset-cooldowns` 也会一并清空。`/health` 新增 `slow`（当前降级列表）与 `slowDemote`（开关是否启用）。
-- 关闭方式：配置顶层写 `"slowDemote": false`。
-- 历史用量回放播种默认关闭（只有设环境变量 `DSH_GATEWAY_SLOW_SEED=1` 才在启动时按最近两日成功样本预置），避免拿过期数据一启动就把主力供应商改道。
+### 3. prompt 长度感知的显式成本权重 `promptCostWeight`
 
-详细见 `deliver\1.1.16-rust\README.md`。
+- 慢降级里首字阈值原为固定 25s；大 prompt 首字天然更慢。现改为 `首字阈值 = 25s × costFactor`，`costFactor = 1 + prompt/100k × promptCostWeight`。
+- 配置顶层可选 `"promptCostWeight"`，缺省 **0.5**（每 100k prompt token 放宽 0.5 倍：100k → 1.5 倍 = 37.5s；400k → 3 倍 = 75s；上限 5 倍 = 125s）；写 `0` 关闭长度感知（回到固定 25s）。只放宽首字阈值，**不**放宽生成速度阈值（≥100 tok、≥8s、<30 tok/s 仍判慢）；降级日志原因里带 `成本权重 x.xx`。`/health` 新增 `promptCostWeight` 数值字段。
 
 ## 验证
 
-- 引擎单测 **133 passed / 0 failed**；外壳单测 **97 passed / 0 failed**。
-- 本地 mock 上游端到端：`ttfbTimeoutMs=500` 的慢候选连续 3 次首字超时 → 自动切到正常候选返回 200；第 4 次日志出现 `慢降级 → slow 排到同优先级队尾（其余候选先行，不删除）` 且直接路由正常候选。
-- 本目录这份 release 构建实测：`/health` → `version=1.1.16-rust engine=rust providers=18 slowDemote=true`；
-  `/v1/messages` 真实上游 `deepseek-v4.1-flash` 返回「收到」（in=35 / out=13，4.9s，经 opencode key1）。
+- 引擎单测 **141 passed / 0 failed**；外壳单测 **97 passed / 0 failed**。
+- 本目录这份 release 构建实测：`/health` → `version=1.1.17-rust engine=rust providers=18 promptCostWeight=0.5 slowDemote=true slow=0`。
+- `/v1/messages` 真实上游 `deepseek-v4.1-flash` 两次调用均 200 并输出 `[req.done]`：非流式 9.5s（in=35 out=3 ttfbMs=9466 lastChunkMs=9467 genMs=1，tps=0.0）；流式 2.4s（in=35 out=17 chunks=7 ttfbMs=2157 lastChunkMs=2394 genMs=237，tps=0.0）。
 
 ## 日志
 
 网关日志在本目录 `data\logs\gateway.log`；外壳日志在同目录 `data\logs\app.log`。
-排查「取不到密钥」时搜索 `密钥探测`；排查慢降级时搜索 `[slow]`、`慢降级`、`首字超时`。
+排查每次请求直接搜 `[req.done]`（机器可读）；排查慢样本/降级搜 `[slow]`、`慢降级`、`首字超时`；排查「取不到密钥」搜 `密钥探测`。
 
 ## 回滚
 
-用 `deliver\1.1.15-rust\` 覆盖回来即可，配置格式未变，双向兼容。
+用 `deliver\1.1.16-rust\` 覆盖回来即可，配置格式完全兼容（新字段均可选）。

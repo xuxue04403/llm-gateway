@@ -58,6 +58,10 @@ pub struct Record {
     pub stream: bool,
     pub dur_ms: u64,
     pub ttfb_ms: u64,
+    /// P2-2：从请求入口到**最后一个上游数据块**到达的时长（毫秒）。
+    /// 流式 = 末个非空 chunk 到达时刻；非流式 = 整包读完时刻（= dur_ms）。
+    /// `gen_ms = last_chunk_ms − ttfb_ms`：TTFB 与生成窗口从此走同一个口径。
+    pub last_chunk_ms: u64,
     pub in_tok: u64,
     pub out_tok: u64,
     pub cache_read: u64,
@@ -100,6 +104,42 @@ impl Record {
     pub fn with_observer(mut self, observer: Observer) -> Self {
         self.observer = Some(observer);
         self
+    }
+
+    /// 总 prompt token（含缓存读写）。落盘口径 `inTok` 是非缓存输入，
+    /// 这里还原成上游真实看到的 prompt 长度，供 prompt 长度感知的成本权重使用。
+    pub fn prompt_tokens(&self) -> u64 {
+        if self.in_tok_includes_cache {
+            self.in_tok.saturating_add(self.cache_write)
+        } else {
+            self.in_tok
+                .saturating_add(self.cache_read)
+                .saturating_add(self.cache_write)
+        }
+    }
+
+    /// 末个上游数据块到达时刻（老记录没有该字段时回退到 dur_ms）。
+    pub fn last_chunk_effective_ms(&self) -> u64 {
+        if self.last_chunk_ms > 0 {
+            self.last_chunk_ms
+        } else {
+            self.dur_ms
+        }
+    }
+
+    /// 生成窗口（毫秒）= 末个数据块到达 − 首字/首包到达。单调不回绕。
+    pub fn gen_ms(&self) -> u64 {
+        self.last_chunk_effective_ms().saturating_sub(self.ttfb_ms)
+    }
+
+    /// 输出速度（tok/s）：只有生成窗口 ≥0.5s 且确实有输出才算，否则 0.0。
+    pub fn output_tps(&self) -> f64 {
+        let g = self.gen_ms();
+        if self.out_tok > 0 && g >= 500 {
+            self.out_tok as f64 * 1000.0 / g as f64
+        } else {
+            0.0
+        }
     }
 
     /// 从一份 `usage` 对象里吸取 token 数。同时认两家协议：
@@ -210,9 +250,45 @@ pub fn record(r: &Record) {
     }
     log_summary(r);
     log_to_dir(r, USAGE_DIR.lock().ok().and_then(|g| g.clone()));
+    crate::log::gwlog!("{}", done_line(r, crate::state::prompt_cost_weight()));
     if let Some(obs) = &r.observer {
         obs(r);
     }
+}
+
+/// P2-1：结构化 `[req.done]` 汇总行（key=value，便于 grep / 解析）。
+///
+/// 所有路径（流式嗅探、非流式、Anthropic 转换、本地守卫、全失败兜底、透传）都在
+/// `record()` 汇合，因此每个请求恰好一行，不会漏也不会重复。
+/// 时间口径（P2-2）统一取自本记录：`ttfbMs`（首字/首包）、`lastChunkMs`（末个数据块）、
+/// `genMs = lastChunkMs − ttfbMs`、`tps = outTok × 1000 / genMs`；
+/// `prompt` 是含缓存读写的总输入；`costW` 是 prompt 长度感知的显式成本权重。
+pub fn done_line(r: &Record, prompt_cost_weight: f64) -> String {
+    let req = if r.req_id.is_empty() {
+        "-".to_string()
+    } else {
+        r.req_id.clone()
+    };
+    let last = r.last_chunk_effective_ms();
+    let gen = r.gen_ms();
+    let prompt = r.prompt_tokens();
+    let cost = crate::state::prompt_cost_factor(prompt, prompt_cost_weight);
+    format!(
+        "[req.done] req={req} model={} provider={} endpoint={} status={} stream={} durMs={} ttfbMs={} lastChunkMs={last} genMs={gen} in={} prompt={prompt} out={} cacheRead={} cacheWrite={} chunks={} tps={:.1} costW={cost:.2}",
+        r.model,
+        r.provider,
+        r.endpoint,
+        r.status,
+        if r.stream { 1 } else { 0 },
+        r.dur_ms,
+        r.ttfb_ms,
+        r.in_tok,
+        r.out_tok,
+        r.cache_read,
+        r.cache_write,
+        r.stream_chunks,
+        r.output_tps(),
+    )
 }
 
 /// 读最近 `max_files` 个用量文件里的全部行（旧 → 新），供启动时给慢降级状态播种。
@@ -332,6 +408,8 @@ fn log_to_dir(r: &Record, dir: Option<PathBuf>) {
         "stream": if r.stream { 1 } else { 0 },
         "durMs": r.dur_ms,
         "ttfbMs": r.ttfb_ms,
+        // P2-2：增量字段（老消费方忽略未知键）；老记录没有该键时按 durMs 兜底。
+        "lastChunkMs": r.last_chunk_ms,
         "inTok": in_tok,
         "outTok": r.out_tok,
         "cacheRead": cache_read,
@@ -402,6 +480,8 @@ pub struct MeteredStream<S> {
     done: bool,
     started: std::time::Instant,
     ttfb_ms: u64,
+    /// P2-2：最近一个非空 chunk 到达的时刻（相对 `started` 的毫秒）。
+    last_chunk_ms: u64,
 }
 
 impl<S> MeteredStream<S> {
@@ -413,6 +493,7 @@ impl<S> MeteredStream<S> {
             done: false,
             started: std::time::Instant::now(),
             ttfb_ms: 0,
+            last_chunk_ms: 0,
         }
     }
 
@@ -506,6 +587,11 @@ impl<S> MeteredStream<S> {
         self.done = true;
         self.rec.dur_ms = self.started.elapsed().as_millis() as u64;
         self.rec.ttfb_ms = self.ttfb_ms;
+        self.rec.last_chunk_ms = if self.last_chunk_ms > 0 {
+            self.last_chunk_ms
+        } else {
+            self.rec.dur_ms
+        };
         record(&self.rec);
     }
 }
@@ -523,8 +609,13 @@ where
         let this = &mut *self;
         match std::pin::Pin::new(&mut this.inner).poll_next(cx) {
             std::task::Poll::Ready(Some(Ok(chunk))) => {
-                if this.ttfb_ms == 0 && !chunk.is_empty() {
-                    this.ttfb_ms = this.started.elapsed().as_millis() as u64;
+                if !chunk.is_empty() {
+                    let now_ms = this.started.elapsed().as_millis() as u64;
+                    if this.ttfb_ms == 0 {
+                        this.ttfb_ms = now_ms;
+                    }
+                    // P2-2：每个非空 chunk 都推进「末块时刻」，供 genMs/tps 统一口径。
+                    this.last_chunk_ms = now_ms;
                 }
                 // 逐行嗅探；只保留最后一段不完整行，其余消费掉
                 this.buf.extend_from_slice(&chunk);
@@ -760,5 +851,151 @@ mod tests {
         let chunks = ["data: {\"type\":\"error\",\"error\":{\"message\":\"boom\"}}\n\n"];
         let (_, rec) = drive(&chunks);
         assert_eq!(rec.status, "fail");
+    }
+
+    #[test]
+    fn prompt_tokens_is_total_input_across_usage_conventions() {
+        // OpenAI：in_tok 已含缓存读，总 prompt = in + cacheWrite
+        let mut oa = Record::new("m", "p", "/v1/chat/completions");
+        oa.absorb_usage(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 1,
+            "prompt_tokens_details": {"cached_tokens": 800}
+        }));
+        assert!(oa.in_tok_includes_cache);
+        assert_eq!(oa.in_tok, 1000);
+        assert_eq!(oa.prompt_tokens(), 1000);
+        // Anthropic：in_tok 是非缓存输入，总 prompt = in + cacheRead + cacheWrite
+        let mut an = Record::new("m", "p", "/v1/messages");
+        an.absorb_usage(&json!({
+            "input_tokens": 100,
+            "output_tokens": 1,
+            "cache_read_input_tokens": 900,
+            "cache_creation_input_tokens": 5
+        }));
+        assert!(!an.in_tok_includes_cache);
+        assert_eq!(an.prompt_tokens(), 1005);
+    }
+
+    #[test]
+    fn last_chunk_and_tps_share_the_ttfb_clock() {
+        // P2-2：genMs = lastChunkMs − ttfbMs；tps 只在生成窗口 ≥0.5s 且有输出时给出。
+        let mut r = Record::new("m", "p", "/v1/messages");
+        r.stream = true;
+        r.ttfb_ms = 5_000;
+        r.dur_ms = 20_000;
+        r.last_chunk_ms = 19_000;
+        r.out_tok = 140;
+        assert_eq!(r.last_chunk_effective_ms(), 19_000);
+        assert_eq!(r.gen_ms(), 14_000);
+        assert!((r.output_tps() - 10.0).abs() < 1e-9);
+        // 老记录没有 lastChunkMs → 回退 dur_ms
+        let mut old = Record::new("m", "p", "/x");
+        old.ttfb_ms = 2_000;
+        old.dur_ms = 12_000;
+        old.out_tok = 100;
+        assert_eq!(old.last_chunk_effective_ms(), 12_000);
+        assert_eq!(old.gen_ms(), 10_000);
+        assert!((old.output_tps() - 10.0).abs() < 1e-9);
+        // 生成窗口 < 0.5s 或没有输出 → tps = 0
+        let mut tiny = Record::new("m", "p", "/x");
+        tiny.ttfb_ms = 1_000;
+        tiny.dur_ms = 1_300;
+        tiny.last_chunk_ms = 1_300;
+        tiny.out_tok = 50;
+        assert_eq!(tiny.output_tps(), 0.0);
+        let mut no_out = Record::new("m", "p", "/x");
+        no_out.ttfb_ms = 1_000;
+        no_out.dur_ms = 5_000;
+        no_out.last_chunk_ms = 5_000;
+        assert_eq!(no_out.output_tps(), 0.0);
+    }
+
+    #[test]
+    fn metered_stream_records_last_chunk_after_ttfb() {
+        // 真实流：三个相隔 10ms 的 chunk → 首块记录 ttfb，末块记录 last_chunk，两者不同。
+        use futures_util::stream::{self, StreamExt};
+        let raw = stream::unfold(0u8, |i| async move {
+            if i >= 3 {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            Some((
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(b"data: {}\n\n")),
+                i + 1,
+            ))
+        });
+        let mut s = MeteredStream::new(Box::pin(raw), Record::new("m", "p", "/x"));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            while let Some(item) = s.next().await {
+                item.unwrap();
+            }
+        });
+        let rec = s.rec.clone();
+        assert!(rec.ttfb_ms > 0, "首块到达时间应被记录");
+        assert!(
+            rec.last_chunk_ms > rec.ttfb_ms,
+            "末块应晚于首块：ttfb={} last_chunk={}",
+            rec.ttfb_ms,
+            rec.last_chunk_ms
+        );
+        assert!(rec.dur_ms >= rec.last_chunk_ms);
+        assert!(rec.gen_ms() >= 1);
+    }
+
+    #[test]
+    fn done_line_is_single_structured_line_with_cost_weight() {
+        let mut r = Record::new("deepseek-v4.1-flash", "opencode", "/v1/messages");
+        r.req_id = "r000123".into();
+        r.status = "ok".into();
+        r.stream = true;
+        r.ttfb_ms = 1_000;
+        r.last_chunk_ms = 3_000;
+        r.dur_ms = 3_100;
+        r.in_tok = 100;
+        r.cache_read = 90_000;
+        r.cache_write = 9_900;
+        r.out_tok = 120;
+        r.stream_chunks = 7;
+        let line = done_line(&r, 0.5);
+        assert!(line.starts_with("[req.done] "), "{line}");
+        for key in [
+            "req=r000123",
+            "model=deepseek-v4.1-flash",
+            "provider=opencode",
+            "endpoint=/v1/messages",
+            "status=ok",
+            "stream=1",
+            "durMs=3100",
+            "ttfbMs=1000",
+            "lastChunkMs=3000",
+            "genMs=2000",
+            "in=100",
+            "prompt=100000",
+            "out=120",
+            "cacheRead=90000",
+            "cacheWrite=9900",
+            "chunks=7",
+            "tps=60.0",
+            "costW=1.50",
+        ] {
+            assert!(line.contains(key), "缺字段 {key}：{line}");
+        }
+        assert_eq!(line.lines().count(), 1, "必须恰好一行");
+        // 老记录没有 lastChunkMs → 用 durMs 兜底，genMs 不会变成 0
+        let mut old = Record::new("m", "p", "/x");
+        old.ttfb_ms = 500;
+        old.dur_ms = 2_500;
+        old.out_tok = 50;
+        let l2 = done_line(&old, 0.0);
+        assert!(l2.contains("lastChunkMs=2500"), "{l2}");
+        assert!(l2.contains("genMs=2000"), "{l2}");
+        assert!(l2.contains("tps=25.0"), "{l2}");
+        assert!(l2.contains("costW=1.00"), "{l2}");
+        assert!(l2.contains("req=-"), "无 req_id 时用 - 占位：{l2}");
     }
 }
