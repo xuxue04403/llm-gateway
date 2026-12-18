@@ -38,6 +38,82 @@ pub struct State {
     ///   · 熔断器的 key 是 `provider+model`，一个模型挂了不代表这家的**地址**挂了；
     ///   · 地址级状态要能独立于模型判断（换地址只跟"这个 URL 通不通"有关）。
     base_health: Mutex<HashMap<String, BaseHealth>>,
+    /// 慢自适应降级状态：key 同熔断器（`provider\u{1}model`）。
+    slow: Mutex<HashMap<String, SlowEntry>>,
+}
+
+/// 慢判定阈值（不是绝对标准，只抓「明显拖后腿」的）：
+/// 首字等多久 / 生成速度多慢算一次慢样本。
+const SLOW_WINDOW: usize = 5;
+const SLOW_TTFB_MS: u64 = 25_000;
+const SLOW_SPEED_TPS: f64 = 30.0;
+/// 生成太短（段时间/输出太少）时速度测不准，不参与速度判定。
+const SLOW_SPEED_MIN_GEN_MS: u64 = 8_000;
+const SLOW_SPEED_MIN_OUT_TOK: u64 = 100;
+/// 最近 `SLOW_WINDOW` 次成功里至少几次慢样本才降级。
+const SLOW_HITS_TO_DEMOTE: usize = 3;
+const SLOW_MIN_SAMPLES: usize = 3;
+/// 降级冷却：首次 15 分钟，之后每探测失败一次翻倍，最多 1 小时。
+const SLOW_BASE_COOLDOWN: Duration = Duration::from_secs(900);
+const SLOW_MAX_COOLDOWN: Duration = Duration::from_secs(3600);
+
+/// 一个 `provider + model` 的慢状态。
+#[derive(Debug, Clone)]
+struct SlowEntry {
+    /// 最近 `SLOW_WINDOW` 条成功样本（true = 慢）。
+    samples: Vec<bool>,
+    /// 连续降级次数（也是冷却翻倍的指数）；半开探测成功清零。
+    strikes: u32,
+    cooldown_until: Option<Instant>,
+    last_reason: String,
+    last_ttfb_ms: u64,
+    last_out_tok: u64,
+    last_dur_ms: u64,
+}
+
+impl SlowEntry {
+    fn fresh() -> Self {
+        Self {
+            samples: Vec::new(),
+            strikes: 0,
+            cooldown_until: None,
+            last_reason: String::new(),
+            last_ttfb_ms: 0,
+            last_out_tok: 0,
+            last_dur_ms: 0,
+        }
+    }
+}
+
+/// 判定一次样本是否算「慢」。`stall=true` 是请求中断/超时 → 最坏样本。
+fn slow_sample_reason(ttfb_ms: u64, out_tok: u64, dur_ms: u64, stall: bool) -> Option<String> {
+    if stall {
+        return Some("请求中断/超时（中断越晚越糟）".to_string());
+    }
+    if ttfb_ms >= SLOW_TTFB_MS {
+        return Some(format!(
+            "首字慢（{:.1}s ≥ {:.0}s）",
+            ttfb_ms as f64 / 1000.0,
+            SLOW_TTFB_MS as f64 / 1000.0
+        ));
+    }
+    let gen_ms = dur_ms.saturating_sub(ttfb_ms);
+    if gen_ms >= SLOW_SPEED_MIN_GEN_MS && out_tok >= SLOW_SPEED_MIN_OUT_TOK {
+        let tps = out_tok as f64 / (gen_ms as f64 / 1000.0);
+        if tps < SLOW_SPEED_TPS {
+            return Some(format!("生成慢（{:.1} tok/s < {:.0}）", tps, SLOW_SPEED_TPS));
+        }
+    }
+    None
+}
+
+fn slow_cooldown_for(strikes: u32) -> Duration {
+    let exp = strikes.saturating_sub(1).min(4);
+    let secs = SLOW_BASE_COOLDOWN
+        .as_secs()
+        .saturating_mul(1u64 << exp)
+        .min(SLOW_MAX_COOLDOWN.as_secs());
+    Duration::from_secs(secs)
 }
 
 /// 单个上游地址的健康状态。
@@ -76,6 +152,7 @@ impl State {
             guard_roomy: AtomicU64::new(0),
             loop_undetectable: Mutex::new(std::collections::HashSet::new()),
             base_health: Mutex::new(HashMap::new()),
+            slow: Mutex::new(HashMap::new()),
         }
     }
 
@@ -229,6 +306,171 @@ impl State {
         let n = g.values().filter(|e| e.cooldown_until.is_some()).count();
         g.clear();
         n
+    }
+
+    // ───────────────────────── 慢自适应降级 ─────────────────────────
+
+    /// 这家这个模型现在是否处于「慢降级」冷却中。
+    ///
+    /// 惰性恢复：冷却到期即返回 false（半开），让一次探测请求去判定它是否真的恢复。
+    pub fn slow_is_demoted(&self, provider: &str, model: &str) -> bool {
+        let g = match self.slow.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        match g.get(&Self::key(provider, model)) {
+            Some(e) => e.cooldown_until.map(|u| Instant::now() < u).unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// 记一次结果样本（成功或中断），返回 `Some(原因)` 表示这次触发了降级。
+    ///
+    /// `stall=true`：请求超时 / 流中断 / 读失败 —— 最坏样本。
+    /// 规则：
+    ///   · 正常：最近 5 次成功里 ≥3 次慢、且至少有 3 条样本 → 进冷却 15 分钟；
+    ///   · 冷却到期后的第一次结果是探测：快 → 立即恢复；慢 → 冷却翻倍（最多 1 小时）。
+    pub fn slow_record(
+        &self,
+        provider: &str,
+        model: &str,
+        ttfb_ms: u64,
+        out_tok: u64,
+        dur_ms: u64,
+        stall: bool,
+    ) -> Option<String> {
+        if provider.is_empty() || model.is_empty() {
+            return None;
+        }
+        let reason = slow_sample_reason(ttfb_ms, out_tok, dur_ms, stall);
+        let mut g = match self.slow.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if g.len() > 1000 {
+            let now = Instant::now();
+            g.retain(|_, v| v.cooldown_until.map(|u| u > now).unwrap_or(false) || v.strikes > 0);
+        }
+        let e = g
+            .entry(Self::key(provider, model))
+            .or_insert_with(SlowEntry::fresh);
+        let now = Instant::now();
+        let in_cooldown = e.cooldown_until.map(|u| now < u).unwrap_or(false);
+        e.samples.push(reason.is_some());
+        if e.samples.len() > SLOW_WINDOW {
+            let extra = e.samples.len() - SLOW_WINDOW;
+            e.samples.drain(0..extra);
+        }
+        e.last_ttfb_ms = ttfb_ms;
+        e.last_out_tok = out_tok;
+        e.last_dur_ms = dur_ms;
+        if in_cooldown {
+            return None;
+        }
+        let Some(reason) = reason else {
+            // 快样本：若之前在等半开探测结果，这次成功就是「确实恢复了」。
+            if e.strikes > 0 {
+                e.strikes = 0;
+                e.cooldown_until = None;
+                e.samples.clear();
+                e.last_reason.clear();
+            }
+            return None;
+        };
+        if e.strikes > 0 {
+            // 半开探测仍慢：不是重新数样本，而是立刻翻倍冷却。
+            e.strikes = e.strikes.saturating_add(1);
+            let cool = slow_cooldown_for(e.strikes);
+            e.cooldown_until = Some(now + cool);
+            e.last_reason = format!(
+                "{}（半开探测仍慢，第 {} 次降级，冷却 {}s）",
+                reason,
+                e.strikes,
+                cool.as_secs()
+            );
+            return Some(e.last_reason.clone());
+        }
+        let slow_n = e.samples.iter().filter(|x| **x).count();
+        if e.samples.len() >= SLOW_MIN_SAMPLES && slow_n >= SLOW_HITS_TO_DEMOTE {
+            e.strikes = 1;
+            let cool = slow_cooldown_for(1);
+            e.cooldown_until = Some(now + cool);
+            e.last_reason = format!(
+                "最近 {} 次里有 {} 次慢（{}），冷却 {}s",
+                e.samples.len(),
+                slow_n,
+                reason,
+                cool.as_secs()
+            );
+            return Some(e.last_reason.clone());
+        }
+        None
+    }
+
+    /// 请求超时 / 流中断 / 读取失败：记一条最坏样本。
+    pub fn slow_record_stall(&self, provider: &str, model: &str) -> Option<String> {
+        self.slow_record(provider, model, 0, 0, 0, true)
+    }
+
+    /// 一键恢复：清空所有慢降级状态，返回清掉时仍在冷却中的条数。
+    pub fn slow_reset(&self) -> usize {
+        let mut g = match self.slow.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let now = Instant::now();
+        let n = g
+            .values()
+            .filter(|e| e.cooldown_until.map(|u| u > now).unwrap_or(false))
+            .count();
+        g.clear();
+        n
+    }
+
+    /// 当前慢降级冷却中的条目（给 /health）。
+    pub fn slow_snapshot(&self) -> Vec<serde_json::Value> {
+        let g = match self.slow.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for (k, e) in g.iter() {
+            let Some(until) = e.cooldown_until else { continue };
+            if until <= now {
+                continue;
+            }
+            let mut parts = k.splitn(2, '\u{1}');
+            let provider = parts.next().unwrap_or("");
+            let model = parts.next().unwrap_or("");
+            let slow_n = e.samples.iter().filter(|x| **x).count();
+            out.push(serde_json::json!({
+                "provider": provider,
+                "model": model,
+                "cooldownSec": until.saturating_duration_since(now).as_secs(),
+                "strikes": e.strikes,
+                "samples": e.samples.len(),
+                "slowSamples": slow_n,
+                "lastTtfbMs": e.last_ttfb_ms,
+                "lastOutTok": e.last_out_tok,
+                "lastDurMs": e.last_dur_ms,
+                "reason": e.last_reason,
+            }));
+        }
+        out.sort_by(|a, b| {
+            a["provider"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["provider"].as_str().unwrap_or(""))
+                .then(
+                    a["model"]
+                        .as_str()
+                        .unwrap_or("")
+                        .cmp(b["model"].as_str().unwrap_or("")),
+                )
+        });
+        out.truncate(50);
+        out
     }
 
     pub fn breaker_is_open(&self, provider: &str, model: &str) -> bool {
@@ -416,6 +658,103 @@ mod tests {
         assert!(snap[0]["coolingSec"].as_u64().unwrap() > 0);
         assert_eq!(snap[1]["coolingSec"].as_u64().unwrap(), 0);
         assert_eq!(st.usable_base_count("prov", &urls), 1);
+    }
+
+    #[test]
+    fn slow_three_slow_samples_demote_and_snapshot_reports_it() {
+        let st = State::new();
+        // 30s 首字 → 慢样本
+        assert!(st.slow_record("opencode", "m", 30_000, 10, 35_000, false).is_none());
+        assert!(st.slow_record("opencode", "m", 25_000, 10, 30_000, false).is_none());
+        assert!(!st.slow_is_demoted("opencode", "m"), "两条慢样本还不能降级");
+        let reason = st.slow_record("opencode", "m", 28_000, 10, 30_000, false);
+        assert!(reason.is_some(), "第三条慢样本应触发降级");
+        assert!(st.slow_is_demoted("opencode", "m"));
+        let snap = st.slow_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0]["provider"], "opencode");
+        assert_eq!(snap[0]["model"], "m");
+        assert_eq!(snap[0]["strikes"], 1);
+        assert!(snap[0]["cooldownSec"].as_u64().unwrap() > 800);
+        assert!(snap[0]["reason"].as_str().unwrap().contains("首字慢"));
+        // 别家、别的模型不受影响
+        assert!(!st.slow_is_demoted("amd", "m"));
+        assert!(!st.slow_is_demoted("opencode", "m2"));
+    }
+
+    #[test]
+    fn slow_speed_rule_ignores_short_generations_and_fast_samples_reset() {
+        let st = State::new();
+        // 生成 12s、输出 100 tok → 8.3 tok/s < 30 → 慢
+        for _ in 0..2 {
+            assert!(st.slow_record("p", "m", 5_000, 100, 17_000, false).is_none());
+        }
+        // 生成只有 5s（< 8s 下限，测不准）→ 不算慢，且不会把前面样本的势头直接推成降级
+        assert!(st.slow_record("p", "m", 5_000, 100, 10_000, false).is_none());
+        assert!(!st.slow_is_demoted("p", "m"));
+        // 再来一条真慢样本 → 5 条窗口里 3 条慢 → 降级
+        assert!(st.slow_record("p", "m", 5_000, 100, 17_000, false).is_some());
+        assert!(st.slow_is_demoted("p", "m"));
+
+        // 另一组：正常快样本永远不该降级
+        let st = State::new();
+        for _ in 0..10 {
+            assert!(st.slow_record("p", "m", 2_000, 100, 4_000, false).is_none());
+        }
+        assert!(!st.slow_is_demoted("p", "m"));
+        assert!(st.slow_snapshot().is_empty());
+    }
+
+    #[test]
+    fn slow_stall_counts_as_slow_and_probe_failure_doubles_cooldown() {
+        let st = State::new();
+        for _ in 0..2 {
+            assert!(st.slow_record_stall("amd", "m").is_none());
+        }
+        assert!(st.slow_record_stall("amd", "m").is_some());
+        assert!(st.slow_is_demoted("amd", "m"));
+        {
+            // 把冷却拨到过去，模拟 15 分钟到期。
+            let mut g = st.slow.lock().unwrap();
+            let e = g.get_mut(&State::key("amd", "m")).unwrap();
+            assert_eq!(e.strikes, 1);
+            e.cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+        }
+        // 到期即半开：不再降级，允许一次探测。
+        assert!(!st.slow_is_demoted("amd", "m"));
+        // 探测仍慢 → 立即再次降级并翻倍冷却（strikes=2 → 1800s）。
+        let reason = st.slow_record("amd", "m", 40_000, 10, 41_000, false);
+        assert!(reason.is_some());
+        assert!(reason.unwrap().contains("半开探测仍慢"));
+        let g = st.slow.lock().unwrap();
+        let e = g.get(&State::key("amd", "m")).unwrap();
+        assert_eq!(e.strikes, 2);
+        let left = e.cooldown_until.unwrap().saturating_duration_since(Instant::now());
+        assert!(left.as_secs() > 1_700 && left.as_secs() <= 1_800, "冷却应翻倍到 1800s，实际 {left:?}");
+        drop(g);
+        // 再到期，一次快样本就恢复，并清掉 strikes。
+        {
+            let mut g = st.slow.lock().unwrap();
+            let e = g.get_mut(&State::key("amd", "m")).unwrap();
+            e.cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+        }
+        assert!(!st.slow_is_demoted("amd", "m"));
+        assert!(st.slow_record("amd", "m", 2_000, 200, 5_000, false).is_none());
+        assert!(!st.slow_is_demoted("amd", "m"));
+        let g = st.slow.lock().unwrap();
+        assert_eq!(g.get(&State::key("amd", "m")).unwrap().strikes, 0);
+    }
+
+    #[test]
+    fn slow_reset_clears_demotions() {
+        let st = State::new();
+        for _ in 0..3 {
+            st.slow_record("p", "m", 40_000, 10, 41_000, false);
+        }
+        assert!(st.slow_is_demoted("p", "m"));
+        assert_eq!(st.slow_reset(), 1);
+        assert!(!st.slow_is_demoted("p", "m"));
+        assert!(st.slow_snapshot().is_empty());
     }
 }
 

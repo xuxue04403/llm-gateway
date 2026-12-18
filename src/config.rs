@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// 首字等待超时缺省值（毫秒）：从发车到收到上游响应头。
+pub const DEFAULT_TTFB_TIMEOUT_MS: u64 = 30_000;
+/// 流式空闲超时缺省值（毫秒）：两次收到数据之间的最长间隔。
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 60_000;
+/// 非流式整包总预算缺省值（毫秒）：从发车到读完整个响应体。
+pub const DEFAULT_NONSTREAM_BUDGET_MS: u64 = 180_000;
+
 /// 顶层配置。字段全部可缺省（旧配置只写一部分）。
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Config {
@@ -34,6 +41,9 @@ pub struct Config {
     /// 整体请求预算（毫秒）
     #[serde(rename = "requestBudgetMs", default)]
     pub request_budget_ms: Option<u64>,
+    /// 慢自适应降级开关（缺省开）：把近期慢/中断的候选排到同优先级队尾，而不是删掉。
+    #[serde(rename = "slowDemote", default)]
+    pub slow_demote: Option<Value>,
     /// 三项防护开关（缺省全开）。字段值可能是 true/false，也可能是 "on"/"off"/1/0，
     /// 故用 Value 承接，由 `guards::cfg_bool` 归一。
     #[serde(rename = "loopGuard", default)]
@@ -120,6 +130,12 @@ pub struct Provider {
     pub client_profile: Option<String>,
     #[serde(rename = "timeoutMs", default)]
     pub timeout_ms: Option<u64>,
+    /// 首字超时（毫秒）：发车到收到上游响应头。缺省 30s；旧配置的 timeoutMs 会作为上限参考。
+    #[serde(rename = "ttfbTimeoutMs", default)]
+    pub ttfb_timeout_ms: Option<u64>,
+    /// 流式空闲超时（毫秒）：两次收到数据之间的最长间隔。缺省 60s；显式写 0 = 关闭检测。
+    #[serde(rename = "idleTimeoutMs", default)]
+    pub idle_timeout_ms: Option<u64>,
     #[serde(flatten, default)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -181,6 +197,36 @@ impl Provider {
     /// 只配了一个地址（或一个都没配）时不需要切换逻辑。
     pub fn has_multiple_bases(&self) -> bool {
         self.base_urls().len() > 1
+    }
+
+    /// 首字超时（毫秒）。显式 `ttfbTimeoutMs` 优先；否则沿用 `timeoutMs`，
+    /// 但最多用新缺省值 30s —— 旧配置里的 timeoutMs 往往是 180s/600s，那对「等首字」太宽了。
+    pub fn effective_ttfb_ms(&self) -> u64 {
+        match self.ttfb_timeout_ms.filter(|v| *v > 0) {
+            Some(v) => v,
+            None => self
+                .timeout_ms
+                .filter(|v| *v > 0)
+                .map(|v| v.min(DEFAULT_TTFB_TIMEOUT_MS))
+                .unwrap_or(DEFAULT_TTFB_TIMEOUT_MS),
+        }
+    }
+
+    /// 流式空闲超时（毫秒）。缺省 60s；显式写 0 表示关闭空闲检测。
+    pub fn effective_idle_ms(&self) -> u64 {
+        self.idle_timeout_ms
+            .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_MS)
+    }
+
+    /// 非流式请求的总预算（毫秒）：从发车到读完整个响应体。
+    /// 顶层 `requestBudgetMs` 优先，其次本家 `timeoutMs`，都没有用缺省 180s。
+    pub fn effective_budget_ms(&self, cfg: &Config) -> u64 {
+        if let Some(v) = cfg.request_budget_ms.filter(|v| *v > 0) {
+            return v;
+        }
+        self.timeout_ms
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_NONSTREAM_BUDGET_MS)
     }
 }
 
@@ -244,6 +290,53 @@ mod tests {
             assert_eq!(p.base_urls(), vec!["https://x.example.com"], "别名 {key} 未生效");
         }
     }
+
+    #[test]
+    fn stage_timeouts_default_and_overrides() {
+        let cfg: Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        let p = provider(serde_json::json!({ "id": "a", "models": ["m1"] }));
+        assert_eq!(p.effective_ttfb_ms(), 30_000);
+        assert_eq!(p.effective_idle_ms(), 60_000);
+        assert_eq!(p.effective_budget_ms(&cfg), 180_000);
+
+        // 旧 timeoutMs：首字被新缺省值 30s 收紧，总预算仍用 180s。
+        let p = provider(serde_json::json!({ "id": "a", "models": ["m1"], "timeoutMs": 180000 }));
+        assert_eq!(p.effective_ttfb_ms(), 30_000);
+        assert_eq!(p.effective_budget_ms(&cfg), 180_000);
+        // 小于缺省值时照旧收紧。
+        let p = provider(serde_json::json!({ "id": "a", "models": ["m1"], "timeoutMs": 10000 }));
+        assert_eq!(p.effective_ttfb_ms(), 10_000);
+        assert_eq!(p.effective_budget_ms(&cfg), 10_000);
+        // timeoutMs=600000 的老 opcode 配置：首字 30s，总预算 600s。
+        let p = provider(serde_json::json!({ "id": "a", "models": ["m1"], "timeoutMs": 600000 }));
+        assert_eq!(p.effective_ttfb_ms(), 30_000);
+        assert_eq!(p.effective_budget_ms(&cfg), 600_000);
+
+        // 显式配置优先。
+        let p = provider(serde_json::json!({
+            "id": "a", "models": ["m1"], "ttfbTimeoutMs": 12000, "idleTimeoutMs": 0
+        }));
+        assert_eq!(p.effective_ttfb_ms(), 12_000);
+        assert_eq!(p.effective_idle_ms(), 0);
+        // 顶层 requestBudgetMs 优先于 provider.timeoutMs。
+        let cfg: Config = serde_json::from_value(serde_json::json!({ "requestBudgetMs": 120000 })).unwrap();
+        let p = provider(serde_json::json!({ "id": "a", "models": ["m1"], "timeoutMs": 600000 }));
+        assert_eq!(p.effective_budget_ms(&cfg), 120_000);
+        // 0 视为未配置，不把首字超时变成「立即超时」。
+        let p = provider(serde_json::json!({ "id": "a", "models": ["m1"], "ttfbTimeoutMs": 0 }));
+        assert_eq!(p.effective_ttfb_ms(), 30_000);
+    }
+
+    #[test]
+    fn slow_demote_defaults_on_and_can_be_disabled() {
+        let cfg: Config = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(cfg.slow_demote_enabled());
+        for v in [serde_json::json!(false), serde_json::json!("off"), serde_json::json!(0)] {
+            let cfg: Config =
+                serde_json::from_value(serde_json::json!({ "slowDemote": v })).unwrap();
+            assert!(!cfg.slow_demote_enabled());
+        }
+    }
 }
 
 impl Config {
@@ -278,6 +371,15 @@ impl Config {
         // 释放 String，返回的引用指向已销毁的数据（E0515）。
         let env_v = std::env::var("DSH_GATEWAY_ROOMY_LEARN").ok().map(Value::String);
         crate::guards::cfg_bool(env_v.as_ref(), false)
+    }
+
+    /// `slowDemote`：慢自适应降级（默认开）。
+    pub fn slow_demote_enabled(&self) -> bool {
+        if let Some(v) = self.slow_demote.as_ref() {
+            return crate::guards::cfg_bool(Some(v), true);
+        }
+        let env_v = std::env::var("DSH_GATEWAY_SLOW_DEMOTE").ok().map(Value::String);
+        crate::guards::cfg_bool(env_v.as_ref(), true)
     }
 
     /// 启用的供应商，按 priority 升序、同级按数组顺序（稳定排序）。

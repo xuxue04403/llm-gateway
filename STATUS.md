@@ -1,9 +1,9 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.15-rust**。
+> 产出可运行的 **1.1.16-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-17 15:55
+> 最后更新：2026-12-18 16:12
 
 ## 📦 目录与发布约定
 
@@ -11,12 +11,39 @@
 |---|---|
 | `out\LLM-Gateway\` | **打包前验证位**：最新免安装程序 + 真实数据；验完才发 `deliver\` |
 | `deliver\<版本>\` | 发布位，**只留当前版本**；发新版时删掉上一版目录 |
-| `deliver\1.1.15-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.15-rust-x64.exe` + `README.md`；`1.1.14-rust\` 留作回滚 |
+| `deliver\1.1.16-rust\` | 当前交付：`LLM-Gateway-Rust.exe` + `LLMGateway-Setup-1.1.16-rust-x64.exe` + `README.md`；`1.1.15-rust\` 留作回滚 |
 
 发布流程：`cargo build --release`（引擎）→ `cd shell; cargo build --release` → `npx --yes @tauri-apps/cli@2 build`
 → 主程序若被 tauri 重写导致丢签名，用 `shell\scripts\sign-one.ps1 -File <exe>` 补签 → 覆盖 `out\LLM-Gateway\`
 → 启动验证 → 复制到 `deliver\<版本>\`。
 验证只用 `out\LLM-Gateway\` 的免安装版，**禁止直接跑安装包测试**（用户 2026-12-08 明确要求）。
+
+## ✅ 1.1.16 交付（2026-12-18 16:12）
+
+**用户诉求**（m01398）：「按照建议方案，逐步推进」—— 按 1.1.16 优化方案先落地 P1-1（超时拆三段）与 P1-2（慢供应商自适应降级）；均为引擎改动，外壳仅同步版本号。配置向后兼容，未改用户 `out\LLM-Gateway\data\gateway.config.json`。
+
+### 根因与思路（承接 12-17/12-18 的慢排查）
+
+- 老 `timeoutMs` 只包住 `send_resilient`（发送请求→响应头）；响应头回来后流式没有空闲检测、非流式 `resp.text()` 无超时，慢流/卡流会长时间占着请求（用量里出现过 dur 十几分钟、status=aborted 的记录）。
+- 当时日志下 `/v1/chat/completions` 首选 opencode，>110k prompt 时 TTFB 中位 10s+；大 prompt（70 万 tok）TTFB 80s+，而生成本身很快。旧配置/代码没有首字预算、流空闲、非流式总预算，也没有慢供应商降级。
+- 方案还会做的后续项（未在本版落地）：结构化请求日志 `[req.done]`、用 `last_chunk` 统一 TTFB 口径、prompt 长度感知的显式成本权重（P2）；本版先落地 P1-1/P1-2。
+
+### 改动
+
+- `src/config.rs`：顶层新字段 `requestBudgetMs: Option<u64>`、`slowDemote: bool`（默认 true）；Provider 新字段 `ttfbTimeoutMs` / `idleTimeoutMs` / `requestBudgetMs: Option<u64>`；方法 `effective_ttfb_ms()`（显式 `ttfbTimeoutMs>0` 优先，否则 `min(timeoutMs, 30000)`，缺省 30s）、`effective_idle_ms()`（缺省 60s，显式 0 = 关闭）、`effective_budget_ms(cfg)`（顶层 `requestBudgetMs>0` > provider `timeoutMs>0` > 180s）、`slow_demote_enabled()`；新单测。
+- `src/state.rs`：慢降级状态 `SlowEntry`/`slow`；`SLOW_WINDOW=5`、`SLOW_TTFB_MS=25_000`、`SLOW_SPEED_TPS=30.0`、`SLOW_SPEED_MIN_GEN_MS=8_000`、`SLOW_SPEED_MIN_OUT_TOK=100`、`SLOW_HITS_TO_DEMOTE=3`、`SLOW_MIN_SAMPLES=3`、`SLOW_BASE_COOLDOWN=900s`、`SLOW_MAX_COOLDOWN=3600s`；`slow_record()` / `slow_record_stall()` / `slow_is_demoted()` / `slow_snapshot()` / `slow_reset()`；冷却到期后首个结果是探测（快→清零恢复；慢→strikes+1、冷却翻倍至最多 3600s）。`reset_all()` 联动清空。
+- `src/usage.rs`：`MeteredStream` 的 `ttfb_ms` 记录（首字节到达时刻 - 请求开始）与 `Record::with_observer()` 回调；`idle_timeout_stream()` 适配器（两次数据间隔超过 `idleTimeoutMs` 则结束该流）；单测覆盖正常结束与无数据超时。
+- `src/server.rs`：`forward_anthropic_via_openai`、`forward_anthropic_passthrough`、`forward_openai`（含 `/v1/messages`、`/v1/chat/completions`、`/v1/responses`）接入三段超时：TTFB 用 `effective_ttfb_ms()`；流式用 `idle_timeout_stream(..., effective_idle_ms())`；非流式读体用 `effective_budget_ms()` 的总预算（tokio::time::timeout 包住 `resp.text()`）。超时/中断记 `slow_record_stall()` 并（首字超时/总预算超时）记 `base_record_failure` + `record_failure` 后自动切下一候选；流空闲超时结束该流（客户端收到流错误，用量记 `fail`）并记慢样本（stall）。`apply_slow_demotion()` 在 candidates 分段（priority 升序）中**只在同优先级组内**把慢候选稳定后移（保留全部、不跨优先级），`/v1/messages` 与 chat 路径都调用（在会话亲和之后、breaker 循环之前），并打印 `[route] {req_id} {model}: 慢降级 → {names} 排到同优先级队尾（其余候选先行，不删除）`；`slow_record` 在成功返回后调用（stall 时记）；`/health` 增加 `slow` 与 `slowDemote`；`/reset-cooldowns` 联动 `slow_reset()`；环境变量 `DSH_GATEWAY_SLOW_SEED=1` 才在启动时用历史成功记录播种（默认关闭）。
+- 版本四处齐改：`Cargo.toml`/`Cargo.lock` `1.1.16-rust`、`shell/Cargo.toml`/`shell/Cargo.lock` `1.1.16`、`shell/tauri.conf.json` `1.1.16`、`shell/src/ipc.rs` `1.1.16-rust`。
+
+### 验证与交付
+
+- 引擎 `cargo test --release` → **133 passed / 0 failed**；外壳 `cargo test --release` → **97 passed / 0 failed**。新增单测：`config` 超时预算计算、`state` 慢降级（3 慢样本降级/半开探测翻倍/stall/同组重排）、`server::tests::slow_records_demote_candidate_to_tail_and_keep_all`（含不同 priority 不跨组）、`idle_timeout_stream` 超时、`health` 含 port/accounts/slowDemote。
+- 本地 mock 端到端（`.tmp\e2e_slow.py`，慢上游 ttfb 1.5s，`ttfbTimeoutMs=500`）：req1-3 先路由 `slow`，约 0.51s 首字超时切 `fast` 返回 200；第 3 次日志 `[slow] slow / m 进入慢降级…冷却 900s`；req4 日志 `[route] r000004 m: 慢降级 → slow 排到同优先级队尾（其余候选先行，不删除）` 后直接 `fast` 返回 200（0.02s）。踩坑：用 `target\release\llm-gateway-rust.exe` 直接起临时实例无法写日志（os error 5），复制到 `out\...\data\engine\` 后可写；测试产物已清理。
+- 产物（均 `Valid`）：主程序 `shell\target\release\LLM-Gateway-Rust.exe` **7,281,960 B**，sha256 `F093655768AD109B465E3F32EE6E55EE4841FD90A77C974A235CA2AB564A1E0E`；安装包 `shell\target\release\bundle\nsis\LLM Gateway Rust_1.1.16_x64-setup.exe` **2,442,416 B**，sha256 `2B3281A5E8E5B274E5963D4840C6B99A646645C1DE08E673ADF39DFEEC3C2861`；引擎 `target\release\llm-gateway-rust.exe` **2,397,696 B**，sha256 `FE5FE01F2B6199ABC491A347633953463C434BCFD4B10C125DC04A36901C74D7`。
+- 部署：旧 out 备份到 `.tmp\backup-out-1.1.15\`；停旧 shell 11076/engine 22048；替换 `out\LLM-Gateway\LLM-Gateway-Rust.exe`（哈希与产物一致）、安装包改名为 `LLMGateway-Setup-1.1.16-rust-x64.exe`、删旧 1.1.15 安装包；启动新外壳（shell pid **2080** / engine pid **9980**）。`/health` → `version=1.1.16-rust engine=rust providers=18 accounts=28 slowDemote=true slow=0`；提取的 `data\engine\llm-gateway-rust.exe` 2,397,696 B 哈希与 `target\release` 一致（`.engine.json` releasedAt `2026-12-18T16:09:49.508415100+08:00`）。真实 `/v1/messages` `deepseek-v4.1-flash` 返回「收到」（in=35 / out=13，4.9s，opencode key1；日志 `ttfb=4812ms dur=4869ms`）。
+- 交付：`out\LLM-Gateway\README.md`、`deliver\1.1.16-rust\`（exe + setup + README）、`deliver\README.md`、本文件已同步；按约定删除 `deliver\1.1.14-rust\`，保留 `1.1.15-rust\` 作回滚。
+- 已知限制：慢降级为进程内状态，重启清零；历史播种默认关闭（模拟显示最近两日 opencode/amd 在该模型会立刻判慢，部署即改道风险高）；流内无 usage 时若流正常结束可保留，空闲超时记为 `fail` 并计慢样本（stall）。
 
 ## ✅ 1.1.15 交付（2026-12-17 15:55）
 

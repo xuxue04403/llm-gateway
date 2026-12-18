@@ -20,6 +20,7 @@ use axum::Router;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use serde_json::{json, Value};
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -232,7 +233,7 @@ pub fn build(cfg: Config) -> Shared {
     // 规则 1 用的直连客户端：不带 proxy，其它设置与主客户端一致（同一套超时/连接池参数，
     // 只是不复用连接池 —— 走代理和直连本来就是两条链路）。
     let http_direct = client_builder().build().unwrap_or_default();
-    Arc::new(App {
+    let app = Arc::new(App {
         cfg,
         state: State::new(),
         accounts: AccountPool::new(),
@@ -244,7 +245,14 @@ pub fn build(cfg: Config) -> Shared {
         direct: std::sync::Mutex::new(DirectState::default()),
         wb_retried_after_block: std::sync::Mutex::new(std::collections::HashSet::new()),
         wb_blocked: std::sync::Mutex::new(std::collections::HashMap::new()),
-    })
+    });
+    // 慢降级播种默认关闭：实测今日用量回放会在部署/重启瞬间把 opencode、amd 两个主力
+    // 同时判慢并整体改道（而且用量里可能混有压测/超大 prompt 的样本）；先按运行中的
+    // 实时样本渐进降级更稳。排障时可用 DSH_GATEWAY_SLOW_SEED=1 显式开启回放。
+    if app.cfg.slow_demote_enabled() && std::env::var("DSH_GATEWAY_SLOW_SEED").is_ok() {
+        seed_slow_state(&app);
+    }
+    app
 }
 
 /// 从 URL 里取出 `(host, port)`；没有端口时按 scheme 补默认值。
@@ -724,6 +732,232 @@ fn inbound_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, St
     out
 }
 
+// ---------------- 慢自适应降级 / 分阶段超时 辅助 ----------------
+
+/// 建一个落账后的慢降级观察者。
+///
+/// `State` 本身不 Clone，闭包把整个 `App` 的 Arc 搬进去；`record()` 是所有
+/// 上游 attempt 的唯一落账汇合点，在这里拿到的 `dur_ms / ttfb_ms / out_tok`
+/// 与用量页显示的是同一份数。`provider == "-"` / `"(local)"` 的本地记录不挂它。
+fn slow_observer(app: &Shared) -> usage::Observer {
+    let app = app.clone();
+    Arc::new(move |rec: &usage::Record| {
+        if rec.provider.is_empty() || rec.provider == "-" || rec.provider == "(local)" {
+            return;
+        }
+        if rec.model.is_empty() {
+            return;
+        }
+        let demoted = if rec.status == "ok" {
+            app.state.slow_record(
+                &rec.provider,
+                &rec.model,
+                rec.ttfb_ms,
+                rec.out_tok,
+                rec.dur_ms,
+                false,
+            )
+        } else if rec.status == "fail" {
+            // 流空闲超时 / 上游中途断开 / 读失败：最坏样本。
+            app.state.slow_record_stall(&rec.provider, &rec.model)
+        } else {
+            None
+        };
+        if let Some(reason) = demoted {
+            gwlog!(
+                "[slow] {} / {} 进入慢降级：{} → 后续请求排到同优先级队尾",
+                rec.provider,
+                rec.model,
+                reason
+            );
+        }
+    })
+}
+
+/// P1-2 慢自适应降级：把同一优先级里正在慢冷却的候选挪到**该优先级组的末尾**（**不删除**）。
+///
+/// 放在亲和（sticky）之后、熔断循环之前：慢家仍会排在最后被尝试；
+/// 全慢时保持原顺序（反正都要试一遍，没必要打乱配置优先级）。
+/// 只在本优先级组内后移 —— 不能让高优先级的慢家被压到低优先级供应商后面去。
+fn apply_slow_demotion(
+    app: &Shared,
+    candidates: Vec<crate::router::Candidate>,
+    model: &str,
+    req_id: &str,
+) -> Vec<crate::router::Candidate> {
+    if candidates.len() < 2 || !app.cfg.slow_demote_enabled() {
+        return candidates;
+    }
+    let mut out: Vec<crate::router::Candidate> = Vec::with_capacity(candidates.len());
+    let mut slow_names: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < candidates.len() {
+        // candidates 已按 priority 升序排好，同一优先级的是一段连续区间。
+        let mut j = i + 1;
+        while j < candidates.len() && candidates[j].priority == candidates[i].priority {
+            j += 1;
+        }
+        let mut fast_g = Vec::new();
+        let mut slow_g = Vec::new();
+        for c in &candidates[i..j] {
+            if app.state.slow_is_demoted(&c.provider_id, model) {
+                slow_g.push(c.clone());
+            } else {
+                fast_g.push(c.clone());
+            }
+        }
+        if !slow_g.is_empty() && !fast_g.is_empty() {
+            for c in &slow_g {
+                if !slow_names.iter().any(|x| x == &c.provider_id) {
+                    slow_names.push(c.provider_id.clone());
+                }
+            }
+        }
+        out.extend(fast_g);
+        out.extend(slow_g);
+        i = j;
+    }
+    if !slow_names.is_empty() {
+        gwlog!(
+            "[route] {req_id} {model}: 慢降级 → {} 排到同优先级队尾（其余候选先行，不删除）",
+            slow_names.join("、")
+        );
+    }
+    out
+}
+
+/// 流式空闲超时：两次收到上游数据之间的间隔超过 `idle` 就切断流并返回错误。
+///
+/// 必须放在 `MeteredStream` 之内：错误会变成 `Err` 样本，记账那边记成 `fail`，
+/// `slow_observer` 随即拿到一条 stall 样本。`idle == 0` 时不包它。
+struct IdleTimeoutStream<S> {
+    inner: S,
+    idle: Duration,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    done: bool,
+}
+
+impl<S> IdleTimeoutStream<S> {
+    fn new(inner: S, idle: Duration) -> Self {
+        Self {
+            inner,
+            idle,
+            sleep: Box::pin(tokio::time::sleep(idle)),
+            done: false,
+        }
+    }
+}
+
+impl<S> Stream for IdleTimeoutStream<S>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+{
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        if self.done {
+            return Poll::Ready(None);
+        }
+        match Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                let idle = self.idle;
+                self.sleep.as_mut().reset(tokio::time::Instant::now() + idle);
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                self.done = true;
+                Poll::Ready(Some(Err(std::io::Error::other(format!("上游流错误：{e}")))))
+            }
+            Poll::Ready(None) => {
+                self.done = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                if self.sleep.as_mut().poll(cx).is_ready() {
+                    self.done = true;
+                    Poll::Ready(Some(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("上游流空闲超过 {:.1}s 未收到数据", self.idle.as_secs_f64()),
+                    ))))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+/// 给上游字节流套上空闲超时（`idle_ms == 0` 表示关闭检测）。
+fn idle_timeout_stream(
+    resp: reqwest::Response,
+    idle_ms: u64,
+) -> Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
+    if idle_ms == 0 {
+        Box::pin(
+            resp.bytes_stream()
+                .map(|r| r.map_err(|e| std::io::Error::other(format!("上游流错误：{e}")))),
+        )
+    } else {
+        Box::pin(IdleTimeoutStream::new(
+            resp.bytes_stream(),
+            Duration::from_millis(idle_ms),
+        ))
+    }
+}
+
+/// 启动时用最近两天的用量记录给慢降级播种（仅当设置 `DSH_GATEWAY_SLOW_SEED` 才启用）。
+///
+/// 默认不走这里：历史数据可能已经过期或混入压测样本，回放会立刻把主力供应商排到队尾
+/// 改道到久未验证的候选；按实时样本渐进降级更可控。
+/// 只认 `status=ok` 的（读 ttfbMs/durMs/outTok）与 `stream=1 && status=fail` 的（按 stall）：
+/// `aborted` 多为客户端提前断开，不播种，免得把用户取消错怪到供应商头上。
+fn seed_slow_state(app: &Shared) {
+    let rows = usage::recent_rows(2);
+    let mut ok_rows = 0usize;
+    let mut stall_rows = 0usize;
+    for row in &rows {
+        let provider = row.get("provider").and_then(Value::as_str).unwrap_or("");
+        let model = row.get("model").and_then(Value::as_str).unwrap_or("");
+        if provider.is_empty() || provider == "-" || provider == "(local)" || model.is_empty() {
+            continue;
+        }
+        let status = row.get("status").and_then(Value::as_str).unwrap_or("");
+        let stream = row.get("stream").and_then(Value::as_u64).unwrap_or(0) == 1;
+        if status == "ok" {
+            let ttfb = row.get("ttfbMs").and_then(Value::as_u64).unwrap_or(0);
+            let out = row.get("outTok").and_then(Value::as_u64).unwrap_or(0);
+            let dur = row.get("durMs").and_then(Value::as_u64).unwrap_or(0);
+            app.state.slow_record(provider, model, ttfb, out, dur, false);
+            ok_rows += 1;
+        } else if status == "fail" && stream {
+            app.state.slow_record_stall(provider, model);
+            stall_rows += 1;
+        }
+    }
+    let snap = app.state.slow_snapshot();
+    if !snap.is_empty() {
+        let names: Vec<String> = snap
+            .iter()
+            .filter_map(|s| {
+                Some(format!(
+                    "{} / {}（{}s）",
+                    s["provider"].as_str()?,
+                    s["model"].as_str()?,
+                    s["cooldownSec"].as_u64()?
+                ))
+            })
+            .collect();
+        gwlog!(
+            "[slow] 启动播种：读最近两日用量 {ok_rows} 条 ok、{stall_rows} 条流中断 → 当前慢降级 {}",
+            names.join("、")
+        );
+    }
+}
+
 // ---------------- handlers ----------------
 
 async fn health(AxState(app): AxState<Shared>) -> Response {
@@ -809,6 +1043,9 @@ async fn health(AxState(app): AxState<Shared>) -> Response {
             "providers": app.cfg.providers_for_model().len(),
             "accounts": accounts,
             "modelBreaker": app.state.breaker_snapshot(),
+            // 慢自适应降级：当前慢冷却中的 (provider, model) 条目与开关状态。
+            "slow": app.state.slow_snapshot(),
+            "slowDemote": app.cfg.slow_demote_enabled(),
             "proxy": proxy,
             "egress": egress,
             // 配了多个 baseURL 的供应商：地址数、可用数、当前用的、逐个状态。
@@ -844,8 +1081,10 @@ async fn reset_cooldowns(AxState(app): AxState<Shared>, headers: HeaderMap) -> R
     let breakers = app.state.reset_all();
     // 地址级冷却单独统计：界面把它显示在「出口」那一栏，混进「模型」会报出对不上的数字。
     let egress = app.state.reset_bases();
+    // 慢降级也要一起清，否则界面上「恢复」了但候选仍被排到队尾。
+    let slow = app.state.slow_reset();
     gwlog!(
-        "[reset] 一键恢复：清空账户冷却 {accounts} 条、模型熔断 {breakers} 个、地址冷却 {egress} 条"
+        "[reset] 一键恢复：清空账户冷却 {accounts} 条、模型熔断 {breakers} 个、地址冷却 {egress} 条、慢降级 {slow} 条"
     );
     json_resp(
         StatusCode::OK,
@@ -860,7 +1099,8 @@ async fn reset_cooldowns(AxState(app): AxState<Shared>, headers: HeaderMap) -> R
                 "providers": 0,
                 "models": breakers,
                 "notOffered": 0,
-                "egress": egress
+                "egress": egress,
+                "slow": slow
             }
         }),
     )
@@ -1132,6 +1372,8 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
             }
         }
     }
+    // ④.5 P1-2 慢自适应降级：近期慢的候选挪到队尾（不删除 —— 其余全失败时仍会轮到它们）。
+    candidates = apply_slow_demotion(&app, candidates, &model, &req_id);
     // ② toolLoop：Anthropic 协议进来了同样的死循环也要拦。
     //   这里用 "anthropic-messages" 口径 —— 调用/结果藏在 content 的 tool_use/tool_result 块里。
     if app.cfg.guard_enabled(crate::config::GuardKind::ToolLoop) {
@@ -1626,7 +1868,11 @@ async fn forward_anthropic_via_openai(
         (oa.clone(), hs)
     };
 
-    let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
+    // P1-1 分阶段超时：这里只等「首字」（拿到上游响应头 2xx/4xx/5xx 都算到）。
+    // 旧逻辑把整次调用（含长时间生成与读完整响应体）都压在一个 timeout 下，
+    // 正常但慢的生成会被误杀成「超时」，再被熔断放大成整家不可用。
+    let ttfb = Duration::from_millis(provider.effective_ttfb_ms());
+    let budget = Duration::from_millis(provider.effective_budget_ms(&app.cfg));
     if std::env::var("DSH_GATEWAY_DEBUG_BODY").is_ok() {
         gwlog!(
             "[debug] {} POST {} body={}",
@@ -1636,7 +1882,7 @@ async fn forward_anthropic_via_openai(
         );
     }
     let resp = tokio::time::timeout(
-        timeout,
+        ttfb,
         app.send_resilient(&provider.id, &url, |c| {
             let b = c.post(&url).json(&payload);
             apply_upstream_headers(b, hdrs.clone())
@@ -1644,10 +1890,19 @@ async fn forward_anthropic_via_openai(
     )
     .await
     .map_err(|_| {
-        // 800/超时：这条地址大概率不通，记一次地址级失败（连续 2 次才进冷却）。
+        // 首字超时：这条地址大概率不通，记一次地址级失败（连续 2 次才进冷却）。
+        let msg = format!("{} 首字超时（>{:.1}s）", provider.id, ttfb.as_secs_f64());
         app.state
             .base_record_failure(&provider.id, &picked, "超时", false);
-        (StatusCode::GATEWAY_TIMEOUT, format!("{} 超时", provider.id))
+        if let Some(reason) = app.state.slow_record_stall(&provider.id, logical_model) {
+            gwlog!(
+                "[slow] {} / {} 进入慢降级：{} → 后续请求排到同优先级队尾",
+                provider.id,
+                logical_model,
+                reason
+            );
+        }
+        (StatusCode::GATEWAY_TIMEOUT, msg)
     })?
     .map_err(|e| {
         app.state
@@ -1680,7 +1935,8 @@ async fn forward_anthropic_via_openai(
             provider.id.clone(),
             "/messages",
         )
-        .with_req(req_id);
+        .with_req(req_id)
+        .with_observer(slow_observer(app));
         // 「方式」列读的就是这个字段：不置 true，流式请求会全部显示成非流式。
         meter.stream = true;
         Ok(anthropic_stream_response(
@@ -1697,10 +1953,33 @@ async fn forward_anthropic_via_openai(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("读上游响应失败：{e}")))?;
+        let header_ms = started.elapsed().as_millis() as u64;
+        // 非流式整包总预算：从发车到读完整个响应体（流式则由空闲超时兜底）。
+        let remaining = budget.saturating_sub(started.elapsed());
+        let text = match tokio::time::timeout(remaining, resp.text()).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                return Err((StatusCode::BAD_GATEWAY, format!("读上游响应失败：{e}")));
+            }
+            Err(_) => {
+                let msg = format!(
+                    "{} 非流式总时长超时（>{}s）",
+                    provider.id,
+                    budget.as_secs()
+                );
+                app.state
+                    .base_record_failure(&provider.id, &picked, "超时", false);
+                if let Some(reason) = app.state.slow_record_stall(&provider.id, logical_model) {
+                    gwlog!(
+                        "[slow] {} / {} 进入慢降级：{} → 后续请求排到同优先级队尾",
+                        provider.id,
+                        logical_model,
+                        reason
+                    );
+                }
+                return Err((StatusCode::GATEWAY_TIMEOUT, msg));
+            }
+        };
         // 上游只给 SSE（freebuff 恒为流式）：先聚合回一条 chat.completion 再翻译。
         // 直接 serde 解析 SSE 文本会失败，客户端拿到 502 而日志只写"非 JSON"。
         let json_in: Value = if ctype.to_ascii_lowercase().contains("event-stream")
@@ -1727,8 +2006,10 @@ async fn forward_anthropic_via_openai(
             .unwrap_or(0);
         let out = translate::openai_to_anthropic_message(&json_in, logical_model, fallback_in);
         let mut rec = usage::Record::new(logical_model.to_string(), provider.id.clone(), "/messages")
-            .with_req(req_id);
+            .with_req(req_id)
+            .with_observer(slow_observer(app));
         rec.dur_ms = started.elapsed().as_millis() as u64;
+        rec.ttfb_ms = header_ms;
         // 记账要用**上游原始** usage：翻译成 Anthropic 形状后 `input_tokens` 已经含缓存，
         // 再按 Anthropic 语义（不减）记一遍，`cache_read` 会被重复计入，输入 token 虚高
         // （实测 158+128 记成 286，而上游 prompt_tokens 本来就是 158）。
@@ -2005,9 +2286,11 @@ async fn forward_anthropic_passthrough(
     for (k, v) in &wb_headers {
         hdrs.insert(k.to_ascii_lowercase(), v.clone());
     }
-    let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
+    // P1-1 分阶段超时：这里只等「首字」（拿到上游响应头），整包/生成时长另有预算。
+    let ttfb = Duration::from_millis(provider.effective_ttfb_ms());
+    let budget = Duration::from_millis(provider.effective_budget_ms(&app.cfg));
     let resp = tokio::time::timeout(
-        timeout,
+        ttfb,
         app.send_resilient(&provider.id, &url, |c| {
             let b = c.post(&url).json(&out);
             apply_upstream_headers(b, hdrs.clone())
@@ -2015,9 +2298,18 @@ async fn forward_anthropic_passthrough(
     )
     .await
     .map_err(|_| {
+        let msg = format!("{} 首字超时（>{:.1}s）", provider.id, ttfb.as_secs_f64());
         app.state
             .base_record_failure(&provider.id, &picked, "超时", false);
-        (StatusCode::GATEWAY_TIMEOUT, format!("{} 超时", provider.id))
+        if let Some(reason) = app.state.slow_record_stall(&provider.id, logical_model) {
+            gwlog!(
+                "[slow] {} / {} 进入慢降级：{} → 后续请求排到同优先级队尾",
+                provider.id,
+                logical_model,
+                reason
+            );
+        }
+        (StatusCode::GATEWAY_TIMEOUT, msg)
     })?
     .map_err(|e| {
         app.state
@@ -2049,11 +2341,14 @@ async fn forward_anthropic_passthrough(
         shape.render()
     );
     if want_stream {
-        let meter = usage::Record::new(logical_model.to_string(), provider.id.clone(), "/messages")
-            .with_req(req_id);
-        let mut meter = meter;
+        let mut meter =
+            usage::Record::new(logical_model.to_string(), provider.id.clone(), "/messages")
+                .with_req(req_id)
+                .with_observer(slow_observer(app));
         meter.stream = true;
-        let stream = usage::MeteredStream::new(resp.bytes_stream(), meter).with_start(started);
+        // 流式：空闲超时（任意两次收到数据之间不得超过 idleTimeoutMs），不再用总时长卡死长回答。
+        let raw = idle_timeout_stream(resp, provider.effective_idle_ms());
+        let stream = usage::MeteredStream::new(raw, meter).with_start(started);
         Ok(Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -2062,13 +2357,39 @@ async fn forward_anthropic_passthrough(
             .body(Body::from_stream(stream))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
     } else {
-        let text = resp.text().await.unwrap_or_default();
+        let header_ms = started.elapsed().as_millis() as u64;
+        let remaining = budget.saturating_sub(started.elapsed());
+        let text = match tokio::time::timeout(remaining, resp.text()).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(_)) => String::new(),
+            Err(_) => {
+                let msg = format!(
+                    "{} 非流式总时长超时（>{}s）",
+                    provider.id,
+                    budget.as_secs()
+                );
+                app.state
+                    .base_record_failure(&provider.id, &picked, "超时", false);
+                if let Some(reason) = app.state.slow_record_stall(&provider.id, logical_model) {
+                    gwlog!(
+                        "[slow] {} / {} 进入慢降级：{} → 后续请求排到同优先级队尾",
+                        provider.id,
+                        logical_model,
+                        reason
+                    );
+                }
+                return Err((StatusCode::GATEWAY_TIMEOUT, msg));
+            }
+        };
         let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         // 非流式透传同样要把 usage 记下来 —— 以前这里只把 JSON 回给客户端，
         // 用量页因此看不到走 Anthropic 原生协议的调用。
         let mut rec =
             usage::Record::new(logical_model.to_string(), provider.id.clone(), "/messages")
-                .with_req(req_id);
+                .with_req(req_id)
+                .with_observer(slow_observer(app));
+        rec.dur_ms = started.elapsed().as_millis() as u64;
+        rec.ttfb_ms = header_ms;
         if let Some(u) = v.get("usage") {
             rec.absorb_usage(u);
         }
@@ -2154,6 +2475,9 @@ async fn forward_openai(
             }
         }
     }
+
+    // ④.5 P1-2 慢自适应降级：近期慢的候选挪到队尾（不删除 —— 其余全失败时仍会轮到它们）。
+    candidates = apply_slow_demotion(app, candidates, &model, &req_id);
 
     // ② toolLoop：同一批工具调用连着重复 N 轮、结果也一样 → 本地作答，不发给任何上游。
     //   必须在候选循环之前判 —— 目的就是"一次都不发给上游"。
@@ -2261,7 +2585,9 @@ async fn forward_openai(
             });
         }
 
-        let timeout = Duration::from_millis(provider.timeout_ms.unwrap_or(180_000));
+        // P1-1 分阶段超时：ttfb 只等上游响应头（首字）；读响应体/生成另算预算。
+        let ttfb = Duration::from_millis(provider.effective_ttfb_ms());
+        let budget = Duration::from_millis(provider.effective_budget_ms(&app.cfg));
         let mut resp_opt: Option<reqwest::Response> = None;
         let mut account_err: Option<(StatusCode, String)> = None;
         for (bi, base_try) in base_tries.iter().enumerate() {
@@ -2337,7 +2663,7 @@ async fn forward_openai(
             };
 
             let send = tokio::time::timeout(
-                timeout,
+                ttfb,
                 app.send_resilient(&provider.id, &url, |c| {
                     let b = c.post(&url).json(&payload);
                     apply_upstream_headers(b, hdrs.clone())
@@ -2346,7 +2672,11 @@ async fn forward_openai(
             .await;
             let resp = match send {
                 Err(_) => {
-                    let msg = format!("{} 超时", provider.id);
+                    let msg = format!(
+                        "{} 首字超时（>{:.1}s）",
+                        provider.id,
+                        ttfb.as_secs_f64()
+                    );
                     // 供应商级熔断只在**最后一个接入点**失败时记：一家配了 3 个地址，
                     // 一次请求里挨个失败 3 次就记 3 条，会让熔断阈值凭空快 3 倍触发。
                     if is_last_base {
@@ -2354,6 +2684,14 @@ async fn forward_openai(
                     }
                     app.state
                         .base_record_failure(&provider.id, &picked, "超时", false);
+                    if let Some(reason) = app.state.slow_record_stall(&provider.id, &model) {
+                        gwlog!(
+                            "[slow] {} / {} 进入慢降级：{} → 后续请求排到同优先级队尾",
+                            provider.id,
+                            model,
+                            reason
+                        );
+                    }
                     last = Some((StatusCode::GATEWAY_TIMEOUT, msg));
                     break;
                 }
@@ -2396,7 +2734,7 @@ async fn forward_openai(
                         );
                         if replaced {
                             let retry = tokio::time::timeout(
-                                timeout,
+                                ttfb,
                                 app.send_resilient(&provider.id, &url, |c| {
                                     apply_upstream_headers(c.post(&url).json(&p2), hdrs.clone())
                                 }),
@@ -2544,10 +2882,13 @@ async fn forward_openai(
         //   · 非流式 —— 拿到完整 body 后再记，能带上真实 usage。
         if stream {
             let mut rec = usage::Record::new(model.clone(), provider.id.clone(), upstream_path)
-                .with_req(&req_id);
+                .with_req(&req_id)
+                .with_observer(slow_observer(app));
             // 同上：流式标记必须显式置位，否则「方式」列全部显示非流式。
             rec.stream = true;
-            let meter = usage::MeteredStream::new(resp.bytes_stream(), rec).with_start(started);
+            // P1-1 流式：空闲超时（任意两次收到数据之间）替代旧的「整次调用总时长」。
+            let raw = idle_timeout_stream(resp, provider.effective_idle_ms());
+            let meter = usage::MeteredStream::new(raw, rec).with_start(started);
             // ① loopGuard：边转发边嗅探正文增量，判出循环就停止拉上游并在流尾补错误帧。
             //   ⚠ 必须在 MeteredStream 之外再包一层 —— 内层负责记账（靠 Drop 收尾），
             //     外层负责"提前停止拉取"；顺序反了就会先记完账再切断，账目与实际不符。
@@ -2585,10 +2926,60 @@ async fn forward_openai(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let text = resp.text().await.unwrap_or_default();
+        let header_ms = started.elapsed().as_millis() as u64;
+        // 非流式整包总预算：从发车到读完整个响应体。超时按失败处理并尝试下一候选，
+        // 不能像旧代码那样 `unwrap_or_default()` 静默变成「上游返回非 JSON」。
+        let remaining = budget.saturating_sub(started.elapsed());
+        let text = match tokio::time::timeout(remaining, resp.text()).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                let msg = format!("读上游响应失败：{e}");
+                app.state.record_failure(&provider.id, &model, &msg, false);
+                app.state
+                    .base_record_failure(&provider.id, &picked, "读失败", false);
+                if let Some(reason) = app.state.slow_record_stall(&provider.id, &model) {
+                    gwlog!(
+                        "[slow] {} / {} 进入慢降级：{} → 后续请求排到同优先级队尾",
+                        provider.id,
+                        model,
+                        reason
+                    );
+                }
+                last = Some((StatusCode::BAD_GATEWAY, msg));
+                if !conv_key.is_empty() {
+                    app.affinity.unbind(&conv_key, &provider.id);
+                }
+                continue;
+            }
+            Err(_) => {
+                let msg = format!(
+                    "{} 非流式总时长超时（>{}s）",
+                    provider.id,
+                    budget.as_secs()
+                );
+                app.state.record_failure(&provider.id, &model, &msg, false);
+                app.state
+                    .base_record_failure(&provider.id, &picked, "超时", false);
+                if let Some(reason) = app.state.slow_record_stall(&provider.id, &model) {
+                    gwlog!(
+                        "[slow] {} / {} 进入慢降级：{} → 后续请求排到同优先级队尾",
+                        provider.id,
+                        model,
+                        reason
+                    );
+                }
+                last = Some((StatusCode::GATEWAY_TIMEOUT, msg));
+                if !conv_key.is_empty() {
+                    app.affinity.unbind(&conv_key, &provider.id);
+                }
+                continue;
+            }
+        };
         let mut rec = usage::Record::new(model.clone(), provider.id.clone(), upstream_path)
-            .with_req(&req_id);
+            .with_req(&req_id)
+            .with_observer(slow_observer(app));
         rec.dur_ms = started.elapsed().as_millis() as u64;
+        rec.ttfb_ms = header_ms;
         if ctype.to_ascii_lowercase().contains("event-stream") || text.starts_with("data:") {
             let agg = crate::translate::aggregate_openai_sse(&text);
             match &agg {
@@ -3022,6 +3413,9 @@ mod tests {
         assert!(v["accounts"].is_array(), "/health.accounts 必须是数组");
         // 空的账户池也要是 `[]`，而不是 null —— 界面用 Array.isArray 判定"读到了没"
         assert_eq!(v["accounts"], json!([]));
+        // P1-2：健康检查必须透出慢降级状态与开关（前端/脚本用它们判断是否降级）。
+        assert!(v["slow"].is_array(), "/health.slow 必须是数组");
+        assert_eq!(v["slowDemote"], json!(true), "慢降级默认开启");
     }
 
     /// 回归（WorkBuddy 5.13）：workbuddy 车道必须被判定为「只吃流式」。
@@ -3129,5 +3523,97 @@ mod tests {
         assert!(origin_is_loopback(&h));
         h.insert(header::ORIGIN, "https://evil.com".parse().unwrap());
         assert!(!origin_is_loopback(&h));
+    }
+
+    /// P1-2 慢降级：同一逻辑模型 3 次慢样本 → 该家排到候选队尾，但**不删除**
+    /// （其余全失败时仍会轮到它）；关掉开关后恢复原顺序。
+    #[test]
+    fn slow_records_demote_candidate_to_tail_and_keep_all() {
+        let cfg: Config = serde_json::from_value(json!({
+            "providers": [
+                { "id": "a", "baseURL": "https://a.test", "apiKey": "k1", "priority": 1, "models": ["m"] },
+                { "id": "b", "baseURL": "https://b.test", "apiKey": "k2", "priority": 1, "models": ["m"] }
+            ]
+        }))
+        .unwrap();
+        let app = build(cfg);
+        let cands = candidates_for(&app.cfg, "m", false);
+        assert_eq!(cands[0].provider_id, "a");
+        assert!(!app.state.slow_is_demoted("a", "m"));
+
+        // 观察者只在「记账」时被调用：模拟 3 次 ok 但首字慢的记录。
+        let obs = slow_observer(&app);
+        for _ in 0..3 {
+            let mut r = usage::Record::new("m", "a", "/messages");
+            r.status = "ok".into();
+            r.ttfb_ms = 30_000;
+            r.out_tok = 10;
+            r.dur_ms = 31_000;
+            obs(&r);
+        }
+        assert!(app.state.slow_is_demoted("a", "m"), "3 次慢样本后 a 应被慢降级");
+
+        let moved = apply_slow_demotion(&app, cands.clone(), "m", "r-test");
+        assert_eq!(moved.len(), 2, "慢降级只重排不删除");
+        assert_eq!(moved[0].provider_id, "b");
+        assert_eq!(moved[1].provider_id, "a");
+
+        // 关掉 slowDemote 后不降级：顺序保持原样。
+        let mut cfg2 = app.cfg.clone();
+        cfg2.slow_demote = Some(json!(false));
+        let app2 = build(cfg2);
+        let cands2 = candidates_for(&app2.cfg, "m", false);
+        let kept = apply_slow_demotion(&app2, cands2, "m", "r-test");
+        assert_eq!(kept[0].provider_id, "a");
+
+        // 高优先级的慢家不能被压到低优先级供应商后面：只在同优先级组内后移。
+        let cfg3: Config = serde_json::from_value(json!({
+            "providers": [
+                { "id": "a", "baseURL": "https://a.test", "apiKey": "k1", "priority": 1, "models": ["m"] },
+                { "id": "c", "baseURL": "https://c.test", "apiKey": "k3", "priority": 2, "models": ["m"] }
+            ]
+        }))
+        .unwrap();
+        let app3 = build(cfg3);
+        let obs3 = slow_observer(&app3);
+        for _ in 0..3 {
+            let mut r = usage::Record::new("m", "a", "/messages");
+            r.status = "ok".into();
+            r.ttfb_ms = 30_000;
+            r.out_tok = 10;
+            r.dur_ms = 31_000;
+            obs3(&r);
+        }
+        assert!(app3.state.slow_is_demoted("a", "m"));
+        let cands3 = candidates_for(&app3.cfg, "m", false);
+        let kept3 = apply_slow_demotion(&app3, cands3, "m", "r-test");
+        assert_eq!(kept3[0].provider_id, "a", "优先级 1 的慢家仍在优先级 2 之前");
+        assert_eq!(kept3[1].provider_id, "c");
+    }
+
+    /// P1-1 流式空闲超时：持续有数据就不断；两段数据间隔超过 idle 就产出一个超时错误并结束。
+    #[tokio::test]
+    async fn idle_timeout_stream_times_out_when_no_data_arrives() {
+        use futures_util::StreamExt;
+        let inner = futures_util::stream::iter(vec![
+            Ok::<Bytes, reqwest::Error>(Bytes::from_static(b"a")),
+            Ok(Bytes::from_static(b"b")),
+        ]);
+        let mut s = IdleTimeoutStream::new(inner, Duration::from_millis(40));
+        let first = s.next().await.expect("first").expect("ok chunk");
+        assert_eq!(first, Bytes::from_static(b"a"));
+        let second = s.next().await.expect("second").expect("ok chunk");
+        assert_eq!(second, Bytes::from_static(b"b"));
+        // 数据源已结束 → 正常结束，不误报超时
+        assert!(s.next().await.is_none(), "上游正常结束时不应报空闲超时");
+
+        // 数据源挂起不结束 → 到 idle 必须产出 TimedOut 错误，随后流结束。
+        let pending = futures_util::stream::pending::<Result<Bytes, reqwest::Error>>();
+        let mut s2 = IdleTimeoutStream::new(pending, Duration::from_millis(30));
+        let began = std::time::Instant::now();
+        let err = s2.next().await.expect("应有错误项").expect_err("应是超时错误");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(began.elapsed() >= Duration::from_millis(25));
+        assert!(s2.next().await.is_none(), "超时后流应结束");
     }
 }

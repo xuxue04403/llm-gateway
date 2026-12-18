@@ -42,6 +42,12 @@ pub struct Totals {
 ///
 /// 字段用 `String` 而非 `&str`：流式请求要在流结束（`Drop`）时才记账，
 /// 那时已经离开了借用作用域，只能靠所有权带出去。
+/// 记账完成后的观察者：`record()` 落账后调用（每条记录至多一次）。
+///
+/// 不把慢降级的判定硬编码进记账：`record()` 是六条路径唯一的汇合点，
+/// 挂一个回调就能在不改各路径记账逻辑的前提下拿到「每次都到底花了多久、多少 token」。
+pub type Observer = std::sync::Arc<dyn Fn(&Record) + Send + Sync>;
+
 #[derive(Default, Clone)]
 pub struct Record {
     pub model: String,
@@ -69,6 +75,8 @@ pub struct Record {
     /// 个 chunk，tps 随之是 205 / 294 / 256，而真实生成速度稳定在 ~240–290 tok/s。
     /// 这不是网关算出来的数，记下来只为以后把「tps 偏高」和「上游合批」对上号。
     pub stream_chunks: u32,
+    /// 落账后的观察者（仅上游 attempt 的 Record 会挂；本地守卫/全失败不挂）。
+    pub observer: Option<Observer>,
 }
 
 impl Record {
@@ -85,6 +93,12 @@ impl Record {
     /// 带上请求编号（链式写法，六处记账点都靠它把用量行和 [call] 行串起来）。
     pub fn with_req(mut self, req_id: impl Into<String>) -> Self {
         self.req_id = req_id.into();
+        self
+    }
+
+    /// 挂一个落账后的观察者（链式）。
+    pub fn with_observer(mut self, observer: Observer) -> Self {
+        self.observer = Some(observer);
         self
     }
 
@@ -196,6 +210,48 @@ pub fn record(r: &Record) {
     }
     log_summary(r);
     log_to_dir(r, USAGE_DIR.lock().ok().and_then(|g| g.clone()));
+    if let Some(obs) = &r.observer {
+        obs(r);
+    }
+}
+
+/// 读最近 `max_files` 个用量文件里的全部行（旧 → 新），供启动时给慢降级状态播种。
+///
+/// 只认 `YYYY-MM-DD.jsonl`；坏行跳过，不因一行脏数据放弃整个文件。
+pub fn recent_rows(max_files: usize) -> Vec<Value> {
+    let dir = match USAGE_DIR.lock() {
+        Ok(g) => g.clone(),
+        Err(p) => p.into_inner().clone(),
+    };
+    let Some(dir) = dir else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut files: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let stem = name.strip_suffix(".jsonl")?;
+            chrono::NaiveDate::parse_from_str(stem, "%Y-%m-%d").ok()?;
+            Some((name, e.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if files.len() > max_files {
+        files.drain(0..files.len() - max_files);
+    }
+    let mut rows = Vec::new();
+    for (_, path) in files {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                rows.push(v);
+            }
+        }
+    }
+    rows
 }
 
 /// 把一次调用摊成人能读的一行，写进网关日志。
