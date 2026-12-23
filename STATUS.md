@@ -28,7 +28,7 @@
 - `cargo build --release`（引擎）成功；`npx @tauri-apps/cli@2 build` 成功；因 Tauri 重写主程序丢签名，按流程 `shell\scripts\bundle-signed.ps1` 补签主程序、重新 makensis、签安装包：最终主程序 7,289,640 B、SHA256 `8F20A02628623DB9165091960C5885C4A404F3E863F6121DD8A014F0AC648E74`，安装包 2,443,592 B、SHA256 `F34B5D27D87420BDADB2D3B8CCBF9B5728F5499FC5D560E070219EC8E4A31AA0`，二者 Authenticode 均 `Valid`；引擎 `target\release\llm-gateway-rust.exe` 2,404,864 B、SHA256 `E1793AC8F5E1FB873CB9669B5A91B2987820B1474CA206688E4AFA6A56024B78`。
 - 部署：旧 out 三个文件移入 `.tmp\backup-out-1.1.17\`；新主程序 + 新安装包覆盖 `out\LLM-Gateway\`；`deliver\1.1.18-rust\` 三个文件（exe/setup/README）与原产物哈希一致；已删除 `deliver\1.1.16-rust\`。启动新外壳（shell pid **19216** / engine pid **26560**）后 `/health` → `ok=true version=1.1.18-rust engine=rust port=3091 providers=18 slowDemote=true promptCostWeight=0.5 slow=[]`；`.engine.json` 的 sha256/size 与新引擎一致（`e1793ac8…` / 2,404,864 B）。用户配置 `out\LLM-Gateway\data\gateway.config.json` 未改（sha256 `1A7FDA2BC521DFD35671D479C198889AF987BDF6C90378F4C86537A97D9EEE7B`）。
 - 已知限制：主供应商被熔断期间每个请求仍会先看主候选（breaker open 直接跳过、不花网络等待），再走临时兜底；兜底只保留最近一个成功通道；已有会话在部署新版本后首次请求重新建立主绑定。
-- 推送：提交 `2ed0092`（14 files changed），已推送至 GitHub `xuxue04403/llm-gateway` 的 **`rust` 分支**并建标签 `v1.1.18-rust`（指向 `2ed0092`；与现存的 Node 版 `main` 无共同历史，故未覆盖 `main`）。`docs/AUDIT-1.1.17.md` 为未跟踪的本地审计稿，未纳入本次提交。
+- 推送：提交 `2ed0092`（14 files changed），已推送至 GitHub `xuxue04403/llm-gateway` 的 **`rust` 分支**并建标签 `v1.1.18-rust`（指向 `2ed0092`；与现存的 Node 版 `main` 无共同历史，故未覆盖 `main`；随后补推送文档提交 `5ac1dba`，且按要求将仓库默认分支设为 `rust`，`main` 保留原样）。`docs/AUDIT-1.1.17.md` 为未跟踪的本地审计稿，未纳入本次提交。
 
 ## 📦 目录与发布约定
 
