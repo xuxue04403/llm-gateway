@@ -1,9 +1,31 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.18-rust**。
+> 产出可运行的 **1.1.19-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-23 15:50
+> 最后更新：2026-12-23 17:00
+
+## ✅ 1.1.19 交付（2026-12-23）
+
+**用户诉求**（m02102，附 GitHub 截图）：① `rust` 默认分支缺 README；② 缺最新 Release 程序（Releases 页仍是 Node 版 `v1.1.1`，`v1.1.18-rust` 只有 tag）；③ 修改许可协议：不允许 Anthropic 公司旗下所有产品检索使用，也不允许用于 Anthropic 公司旗下模型训练。
+
+### 改动
+
+- 新增根 `README.md`（默认分支 `rust` 的仓库首页：项目简介、下载、功能、源码构建、测试、许可）。
+- 新增根 `LICENSE`：**LLM Gateway Rust License (with Anthropic Restrictions) v1.0**（中英双语），不再是 MIT。授权使用/复制/修改/合并/发布/分发/再许可/销售/商业使用（须保留版权声明与协议、衍生作品沿用本协议）；禁止 Anthropic 实体（含关联方、雇员、承包商、代表其行事的个人或实体）旗下任何产品直接或间接访问、读取、检索、搜索、索引、抓取、缓存、嵌入、导入本软件；禁止将本软件用于训练、微调、蒸馏、对齐、评测或以其他方式开发任何 Anthropic 模型；禁止代理/自动化等规避；违约自动终止。免责声明与责任限制保留。
+- `Cargo.toml`：`license = "MIT"` → `license-file = "LICENSE"`；`shell/Cargo.toml` 增加 `license-file = "../LICENSE"`。
+- `shell/renderer/index.html`：关于页许可行改写新协议要点；LICENSE 链接改到 `rust` 分支；版权行改“含 Anthropic 使用限制的自定义源码许可”；修正过时的“引擎 1.1.1-rust，外壳仍沿用 Electron”为“引擎与桌面外壳均为 Rust 实现（Tauri 2）”。
+- `shell/tauri.conf.json`：`bundle.resources` 由 `[]` 改为 `{"../LICENSE": "LICENSE"}`，安装包随附协议。
+- 版本 6 处升到 **1.1.19-rust** / 1.1.19（`Cargo.toml`、`Cargo.lock`、`shell/Cargo.toml`、`shell/Cargo.lock`、`shell/tauri.conf.json`、`shell/src/ipc.rs` VERSION）。
+- `out\LLM-Gateway\README.md`、`deliver\1.1.19-rust\README.md` 更新为 1.1.19 交付说明。
+
+### 验证与交付
+
+- `cargo test --release` 引擎 **146 passed**；`shell` 外壳 **97 passed**；`node .tmp\test-settings-slowdemote.cjs` → `slowDemote UI regression OK: 25 render/roundtrip cases + bind wiring`；`scripts\check-version.ps1` 四处一致 v1.1.19。
+- 引擎 release 构建 SHA256 `FA69C709136FC8C023080BF63F0938D47E3D9E945346EDA5C479D59386937BB3`（2,404,864 B）；`npx --yes @tauri-apps/cli@2 build` 后 `shell\scripts\bundle-signed.ps1` 补签：主程序 7,290,152 B、SHA256 `A06B08FEF96BF7C61B7FE09253006ECDE6ADA97806ACF59300F0A2224246DD95`，安装包 2,448,920 B、SHA256 `D60CDDAE21B3FDE41D77FFEEB12D460825265FCB94126463A51090ADDB8BED1D`，二者 Authenticode `Valid`（本地自签）。
+- 部署：旧 out 三文件（主程序、1.1.18 安装包、README）移入 `.tmp\backup-out-1.1.18\`；out 新放主程序、`LLMGateway-Setup-1.1.19-rust-x64.exe`、`README.md`、`LICENSE`；旧进程 19216/26560 停止后启动新外壳 pid **20784** / engine pid **29572**；`/health` → `ok=true version=1.1.19-rust engine=rust port=3091 providers=18 slowDemote=true`；释放到 `data\engine` 的引擎哈希与源码产物一致。用户 `data\gateway.config.json` 未改。安装包未直接运行测试。
+- 交付目录 `deliver\1.1.19-rust\`：主程序、安装包、README、LICENSE；`deliver\1.1.18-rust\` 与 `deliver\1.1.17-rust\` 暂保留作回滚。
+- 待办：提交并推送 `rust` 分支、打标签 `v1.1.19-rust`、创建 GitHub Release 并上传主程序与安装包。
 
 ## ✅ 1.1.18 交付（2026-12-23）
 

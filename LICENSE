@@ -1,0 +1,85 @@
+LLM Gateway Rust License (with Anthropic Restrictions) v1.0
+LLM Gateway Rust 许可协议（含 Anthropic 使用限制）v1.0
+
+Copyright (c) 2026 LLM Gateway contributors
+版权所有 (c) 2026 LLM Gateway contributors
+
+────────────────────────────────────────────────────────────────────────
+中文文本（与下方英文文本含义一致；如有歧义，以中文文本为准）
+────────────────────────────────────────────────────────────────────────
+
+一、定义
+
+1. “本软件”指 LLM Gateway Rust 项目的源代码、目标代码、安装包、文档及相关衍生作品。
+2. “Anthropic 实体”指 Anthropic PBC 及其母公司、子公司、关联公司、雇员、承包商，以及代表其行事的任何个人或实体。
+3. “Anthropic 产品”指由 Anthropic 实体提供、运营或控制的任何产品、服务、平台、网站或开发工具，包括但不限于 Claude、Claude Code、Claude API 及其相关应用。
+4. “Anthropic 模型”指由 Anthropic 实体开发、训练、运营或控制的任何模型（包括权重、参数及接口）。
+5. “版权持有人”指 LLM Gateway contributors。
+
+二、授权
+
+在遵守本协议全部条款的前提下，版权持有人授予任何个人或实体一项非独占、全球范围、免许可费的许可，允许其使用、复制、修改、合并、发布、分发、再许可和/或销售本软件的副本，并允许商业使用。除本协议明确规定的条件与限制外，本软件可按任何目的使用。
+
+三、Anthropic 使用限制
+
+尽管有第二条，未经版权持有人事先书面许可：
+
+1. 任何 Anthropic 实体不得直接或间接访问、读取、检索、搜索、索引、抓取、缓存、嵌入、导入或以其他方式利用本软件（包括源代码、文档、安装包及其衍生作品），也不得使本软件成为任何 Anthropic 产品检索、知识库、代码索引、上下文注入或问答流程的一部分。
+2. 任何个人或实体不得将本软件（包括源代码、文档、数据、安装包及其衍生作品）用于训练、微调、蒸馏、对齐、评测或以其他方式开发任何 Anthropic 模型，也不得为上述目的向 Anthropic 实体提供本软件或使其能够访问本软件。
+3. 不得通过代理、分包、自动化工具、第三方渠道或其他方式规避本条限制。
+
+四、再分发条件
+
+分发本软件或其衍生作品时，必须随附本协议的完整副本及版权声明，不得删除或弱化本协议的限制条款；衍生作品须继续按本协议提供。本协议不授予任何商标使用权。
+
+五、终止
+
+违反本协议任一条款，本协议授予的许可立即自动终止。版权持有人可另行书面授权。许可终止后，使用者须停止使用并销毁其持有的本软件副本。
+
+六、免责声明与责任限制
+
+本软件按“现状”（AS IS）提供，不附带任何明示或默示的担保，包括但不限于适销性、特定用途适用性及非侵权担保。在适用法律允许的最大范围内，作者及版权持有人不对使用或无法使用本软件造成的任何直接或间接损失承担责任。
+
+七、其他
+
+若本协议任何条款被认定为无效或不可执行，不影响其余条款的效力。本协议构成双方就本软件授权达成的完整约定。
+
+────────────────────────────────────────────────────────────────────────
+English text
+────────────────────────────────────────────────────────────────────────
+
+1. Definitions
+
+"Software" means the LLM Gateway Rust project, including its source code, object code, installers, documentation, and derivative works.
+"Anthropic Entity" means Anthropic PBC and its parent, subsidiaries, affiliates, employees, contractors, and any person or entity acting on its behalf.
+"Anthropic Product" means any product, service, platform, website, or developer tool offered, operated, or controlled by an Anthropic Entity, including Claude, Claude Code, and the Claude API.
+"Anthropic Model" means any model developed, trained, operated, or controlled by an Anthropic Entity, including its weights, parameters, and interfaces.
+"Copyright Holder" means LLM Gateway contributors.
+
+2. Grant of License
+
+Subject to all terms of this License, the Copyright Holder grants any person or entity a non-exclusive, worldwide, royalty-free license to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, including for commercial purposes. Except for the conditions and restrictions stated in this License, the Software may be used for any purpose.
+
+3. Anthropic Restrictions
+
+Notwithstanding Section 2, without the prior written permission of the Copyright Holder:
+
+a. No Anthropic Entity may directly or indirectly access, read, retrieve, search, index, crawl, cache, embed, ingest, or otherwise exploit the Software (including source code, documentation, installers, and derivative works), or make the Software part of any retrieval, knowledge base, code index, context injection, or question-answering pipeline of any Anthropic Product.
+b. No person or entity may use the Software (including source code, documentation, data, installers, and derivative works) to train, fine-tune, distill, align, evaluate, or otherwise develop any Anthropic Model, or provide the Software to or enable access by an Anthropic Entity for those purposes.
+c. These restrictions may not be circumvented through agents, subcontractors, automated tools, third-party channels, or otherwise.
+
+4. Redistribution Conditions
+
+Any redistribution of the Software or derivative works must include a complete copy of this License and the copyright notice, must not remove or weaken its restrictions, and derivative works must continue to be provided under this License. No trademark rights are granted.
+
+5. Termination
+
+Any breach of this License automatically terminates the license granted herein. The Copyright Holder may grant separate written permission. Upon termination, the user must cease using and destroy all copies of the Software in its possession.
+
+6. Disclaimer and Limitation of Liability
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE AUTHORS AND COPYRIGHT HOLDER SHALL NOT BE LIABLE FOR ANY DIRECT OR INDIRECT DAMAGES ARISING FROM THE USE OR INABILITY TO USE THE SOFTWARE.
+
+7. Miscellaneous
+
+If any provision of this License is held invalid or unenforceable, the remaining provisions remain in effect. This License is the entire agreement between the parties regarding the licensing of the Software.
