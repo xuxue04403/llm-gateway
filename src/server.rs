@@ -785,11 +785,25 @@ fn slow_observer(app: &Shared) -> usage::Observer {
 /// 放在亲和（sticky）之后、熔断循环之前：慢家仍会排在最后被尝试；
 /// 全慢时保持原顺序（反正都要试一遍，没必要打乱配置优先级）。
 /// 只在本优先级组内后移 —— 不能让高优先级的慢家被压到低优先级供应商后面去。
+#[cfg(test)]
 fn apply_slow_demotion(
     app: &Shared,
     candidates: Vec<crate::router::Candidate>,
     model: &str,
     req_id: &str,
+) -> Vec<crate::router::Candidate> {
+    apply_slow_demotion_ex(app, candidates, model, req_id, None)
+}
+
+/// `protected`：已有会话亲和的**热主供应商**。慢降级只用于新会话/未绑定会话；
+/// 已经绑定的主供应商即使带慢标记也留在原位，不能因为 3 条慢样本就把热缓存会话迁走。
+/// 如果它真的不可用，会在候选循环里按熔断/失败路径走，由临时兜底顶上。
+fn apply_slow_demotion_ex(
+    app: &Shared,
+    candidates: Vec<crate::router::Candidate>,
+    model: &str,
+    req_id: &str,
+    protected: Option<&str>,
 ) -> Vec<crate::router::Candidate> {
     if candidates.len() < 2 || !app.cfg.slow_demote_enabled() {
         return candidates;
@@ -806,7 +820,8 @@ fn apply_slow_demotion(
         let mut fast_g = Vec::new();
         let mut slow_g = Vec::new();
         for c in &candidates[i..j] {
-            if app.state.slow_is_demoted(&c.provider_id, model) {
+            let pinned_warm = protected == Some(c.provider_id.as_str());
+            if !pinned_warm && app.state.slow_is_demoted(&c.provider_id, model) {
                 slow_g.push(c.clone());
             } else {
                 fast_g.push(c.clone());
@@ -830,6 +845,77 @@ fn apply_slow_demotion(
         );
     }
     out
+}
+
+/// 缓存亲和重排（`/v1/messages` 与 `/v1/chat/completions` 共用）。
+///
+/// 顺序很关键：**先慢降级、后亲和**（旧的顺序相反，会把已绑定的主供应商移回队尾，
+/// 于是 3 条慢样本就把整个热缓存会话永久迁走、此后 amd 再也回不来）。
+///  - 新会话（无亲和键/无绑定）：照旧按慢降级排序，避开慢通道；
+///  - 已有亲和的热主供应商：从慢降级里豁免，排第一（保护前缀缓存）；
+///  - 临时兜底：只紧跟主供应商排第二——主供应商真不可用时顶上，恢复后天然回切。
+fn reorder_candidates_with_affinity(
+    app: &Shared,
+    candidates: Vec<crate::router::Candidate>,
+    conv_key: &str,
+    model: &str,
+    req_id: &str,
+) -> Vec<crate::router::Candidate> {
+    let hint = if conv_key.is_empty() {
+        None
+    } else {
+        app.affinity.lookup_hint(conv_key)
+    };
+    let hint = match hint {
+        Some(h) if candidates.iter().any(|c| c.provider_id == h.primary) => Some(h),
+        Some(h) => {
+            // 原主供应商不在候选里（配置删了/停用）：整条解绑，走正常路由。
+            app.affinity.unbind(conv_key, &h.primary);
+            None
+        }
+        None => None,
+    };
+    let protected = hint.as_ref().map(|h| h.primary.as_str());
+    let mut ordered = apply_slow_demotion_ex(app, candidates, model, req_id, protected);
+    let Some(hint) = hint else {
+        return ordered;
+    };
+    let Some(pos) = ordered.iter().position(|c| c.provider_id == hint.primary) else {
+        return ordered;
+    };
+    if pos > 0 {
+        ordered.rotate_left(pos);
+    }
+    let kept_warm = app.cfg.slow_demote_enabled()
+        && app.state.slow_is_demoted(&hint.primary, model);
+    if pos > 0 || kept_warm {
+        gwlog!(
+            "[route] {req_id} {model}: 会话亲和 → {}（本次优先{}）",
+            hint.primary,
+            if kept_warm {
+                "，热缓存主通道豁免慢降级"
+            } else {
+                ""
+            }
+        );
+    }
+    if let Some(fb) = hint.fallback.as_deref() {
+        if fb != hint.primary {
+            if let Some(rel) = ordered.iter().skip(1).position(|c| c.provider_id == fb) {
+                let idx = rel + 1;
+                if idx > 1 {
+                    let c = ordered.remove(idx);
+                    ordered.insert(1, c);
+                    gwlog!(
+                        "[route] {req_id} {model}: 临时兜底 {} 排在主通道 {} 之后（主通道恢复成功后自动回切）",
+                        fb,
+                        hint.primary
+                    );
+                }
+            }
+        }
+    }
+    ordered
 }
 
 /// 流式空闲超时：两次收到上游数据之间的间隔超过 `idle` 就切断流并返回错误。
@@ -1369,25 +1455,14 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
             );
         }
     }
-    // ④ sticky 亲和：同一对话尽量固定走上次成功的供应商（软亲和：绑定的家不在
-    //    候选里/熔断中时照常走正常路由，亲和只在"能走"时生效）。
-    //    ⚠ 必须在 roomy **之后**：roomy 是"装不下的靠后"，亲和是"装得下的里挑上次那家"。
+    // ④+④.5 缓存亲和与慢自适应降级（顺序：先慢降级、后亲和）。
+    //   · 新会话：慢候选排到同优先级队尾，先试健康通道；
+    //   · 已有亲和的会话：主供应商是热缓存所在，豁免慢降级并排第一；
+    //     慢降级只影响新会话/未绑定会话，不再把已绑定会话迁走；
+    //   · 临时兜底（主供应商失败时顶上成功的那家）只排第二，主恢复后自动回切。
+    //   ⚠ 必须在 roomy **之后**：roomy 是"装不下的靠后"，亲和是"装得下的里挑上次那家"。
     let conv_key = crate::affinity::conversation_key("anthropic-messages", &body);
-    if !conv_key.is_empty() {
-        if let Some(sticky) = app.affinity.lookup(&conv_key) {
-            if let Some(pos) = candidates.iter().position(|c| c.provider_id == sticky) {
-                if pos > 0 {
-                    candidates.rotate_left(pos);
-                    gwlog!("[route] {req_id} {model}: 会话亲和 → {}（本次优先）", sticky);
-                }
-            } else {
-                // 绑定的供应商已不在候选（配置变了）：解除绑定，走正常路由
-                app.affinity.unbind(&conv_key, &sticky);
-            }
-        }
-    }
-    // ④.5 P1-2 慢自适应降级：近期慢的候选挪到队尾（不删除 —— 其余全失败时仍会轮到它们）。
-    candidates = apply_slow_demotion(&app, candidates, &model, &req_id);
+    candidates = reorder_candidates_with_affinity(&app, candidates, &conv_key, &model, &req_id);
     // ② toolLoop：Anthropic 协议进来了同样的死循环也要拦。
     //   这里用 "anthropic-messages" 口径 —— 调用/结果藏在 content 的 tool_use/tool_result 块里。
     if app.cfg.guard_enabled(crate::config::GuardKind::ToolLoop) {
@@ -1500,9 +1575,10 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
             match result {
                 Ok(resp) => {
                     app.state.record_success(&provider.id, &model);
-                    // sticky：这次成功 → 记住这家；失败路径在下面解绑
+                    // sticky：主供应商成功则刷新并清除临时兜底（回切）；若别家兜底成功，
+                    // record_success 只记临时兜底，不会覆盖原主供应商。
                     if !conv_key.is_empty() {
-                        app.affinity.bind(&conv_key, &provider.id);
+                        app.affinity.record_success(&conv_key, &provider.id);
                     }
                     gwlog!(
                         "[call] {req_id} {model} {} status=ok stream={} dur={}ms cred={}",
@@ -1563,7 +1639,7 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
                             if let Ok(resp) = retry {
                                 app.state.record_success(&provider.id, &model);
                                 if !conv_key.is_empty() {
-                                    app.affinity.bind(&conv_key, &provider.id);
+                                    app.affinity.record_success(&conv_key, &provider.id);
                                 }
                                 gwlog!(
                                     "[call] {req_id} {model} {} 中性 system 重试成功 dur={}ms",
@@ -1616,9 +1692,10 @@ async fn messages(AxState(app): AxState<Shared>, headers: HeaderMap, body: Body)
         if let Some(resp) = resp_opt {
             return resp;
         }
-        // 这家整体失败（含所有账户冷却）：若亲和绑的是它，解绑 —— 下次回退正常路由
+        // 这家整体失败（含所有账户冷却）：保留原主供应商绑定等待恢复回切；
+        // note_failure 只清掉"失败的是临时兜底"的标记，不会把主绑定解掉。
         if !conv_key.is_empty() {
-            app.affinity.unbind(&conv_key, &provider.id);
+            app.affinity.note_failure(&conv_key, &provider.id);
         }
         if let Some(e) = account_err {
             gwlog!(
@@ -2481,21 +2558,9 @@ async fn forward_openai(
         "openai-chat"
     };
     let conv_key = crate::affinity::conversation_key(wire4, &body);
-    if !conv_key.is_empty() {
-        if let Some(sticky) = app.affinity.lookup(&conv_key) {
-            if let Some(pos) = candidates.iter().position(|c| c.provider_id == sticky) {
-                if pos > 0 {
-                    candidates.rotate_left(pos);
-                    gwlog!("[route] {req_id} {model}: 会话亲和 → {}（本次优先）", sticky);
-                }
-            } else {
-                app.affinity.unbind(&conv_key, &sticky);
-            }
-        }
-    }
-
-    // ④.5 P1-2 慢自适应降级：近期慢的候选挪到队尾（不删除 —— 其余全失败时仍会轮到它们）。
-    candidates = apply_slow_demotion(app, candidates, &model, &req_id);
+    // ④+④.5 与 /v1/messages 同一条规则：先慢降级、后亲和；已绑定热主通道豁免慢降级，
+    // 兜底成功只排第二，不把它升级成新的长期主供应商（避免缓存亲和被一次故障永久改写）。
+    candidates = reorder_candidates_with_affinity(app, candidates, &conv_key, &model, &req_id);
 
     // ② toolLoop：同一批工具调用连着重复 N 轮、结果也一样 → 本地作答，不发给任何上游。
     //   必须在候选循环之前判 —— 目的就是"一次都不发给上游"。
@@ -2869,17 +2934,17 @@ async fn forward_openai(
                 );
                 last = Some(e);
             }
-            // 这家整体失败：若亲和绑的是它，解绑 —— 下次回退正常路由
+            // 这家整体失败：保留原主供应商绑定等待恢复回切；只清失败的临时兜底标记。
             if !conv_key.is_empty() {
-                app.affinity.unbind(&conv_key, &provider.id);
+                app.affinity.note_failure(&conv_key, &provider.id);
             }
             continue;
         };
 
         app.state.record_success(&provider.id, &model);
-        // sticky：这次成功 → 记住这家
+        // sticky：主成功→回切清兜底；兜底成功→只记临时兜底，不改写主供应商。
         if !conv_key.is_empty() {
-            app.affinity.bind(&conv_key, &provider.id);
+            app.affinity.record_success(&conv_key, &provider.id);
         }
         app.state.requests_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         gwlog!(
@@ -2965,7 +3030,7 @@ async fn forward_openai(
                 }
                 last = Some((StatusCode::BAD_GATEWAY, msg));
                 if !conv_key.is_empty() {
-                    app.affinity.unbind(&conv_key, &provider.id);
+                    app.affinity.note_failure(&conv_key, &provider.id);
                 }
                 continue;
             }
@@ -2988,7 +3053,7 @@ async fn forward_openai(
                 }
                 last = Some((StatusCode::GATEWAY_TIMEOUT, msg));
                 if !conv_key.is_empty() {
-                    app.affinity.unbind(&conv_key, &provider.id);
+                    app.affinity.note_failure(&conv_key, &provider.id);
                 }
                 continue;
             }
@@ -3611,6 +3676,153 @@ mod tests {
         let kept3 = apply_slow_demotion(&app3, cands3, "m", "r-test");
         assert_eq!(kept3[0].provider_id, "a", "优先级 1 的慢家仍在优先级 2 之前");
         assert_eq!(kept3[1].provider_id, "c");
+    }
+
+    /// 缓存亲和优先于慢降级：
+    /// - 没有亲和的新会话仍按慢降级避开慢供应商；
+    /// - 已有亲和的会话，原主供应商即使带慢标记也排第一（保护上游前缀缓存，不迁走热会话）；
+    /// - 临时兜底只紧跟主供应商，主供应商恢复成功后回切；
+    /// - 原主供应商不在候选/配置里时解除绑定，走正常路由。
+    #[test]
+    fn affinity_warm_primary_is_not_demoted_and_fallback_stays_second() {
+        let cfg: Config = serde_json::from_value(json!({
+            "providers": [
+                { "id": "a", "baseURL": "https://a.test", "apiKey": "k1", "priority": 1, "models": ["m"] },
+                { "id": "b", "baseURL": "https://b.test", "apiKey": "k2", "priority": 1, "models": ["m"] },
+                { "id": "c", "baseURL": "https://c.test", "apiKey": "k3", "priority": 1, "models": ["m"] }
+            ]
+        }))
+        .unwrap();
+        let app = build(cfg);
+        // 给 a 灌 3 条首字慢样本，触发慢降级。
+        let obs = slow_observer(&app);
+        for _ in 0..3 {
+            let mut r = usage::Record::new("m", "a", "/messages");
+            r.status = "ok".into();
+            r.ttfb_ms = 30_000;
+            r.out_tok = 10;
+            r.dur_ms = 31_000;
+            obs(&r);
+        }
+        assert!(app.state.slow_is_demoted("a", "m"));
+        let ids = |v: &[crate::router::Candidate]| {
+            v.iter().map(|c| c.provider_id.clone()).collect::<Vec<_>>()
+        };
+
+        // 新会话无亲和：a 被慢降级到同优先级队尾 → b,c,a（只重排不删除）。
+        let fresh = reorder_candidates_with_affinity(
+            &app,
+            candidates_for(&app.cfg, "m", false),
+            "",
+            "m",
+            "r-fresh",
+        );
+        assert_eq!(ids(&fresh), vec!["b", "c", "a"]);
+
+        // a 成功过成为主供应商：即使仍带慢降级标记，也豁免慢降级并回到第一位。
+        app.affinity.record_success("k", "a");
+        let warm = reorder_candidates_with_affinity(
+            &app,
+            candidates_for(&app.cfg, "m", false),
+            "k",
+            "m",
+            "r-warm",
+        );
+        assert_eq!(ids(&warm), vec!["a", "b", "c"], "热缓存主供应商必须排第一");
+
+        // a 失败、c 顶替成功：主仍是 a，c 只是临时兜底 → a,c,b（c 不抢主位，但排在其余候选前）。
+        app.affinity.note_failure("k", "a");
+        app.affinity.record_success("k", "c");
+        let hint = app.affinity.lookup_hint("k").expect("hint");
+        assert_eq!(hint.primary, "a");
+        assert_eq!(hint.fallback.as_deref(), Some("c"));
+        let degraded = reorder_candidates_with_affinity(
+            &app,
+            candidates_for(&app.cfg, "m", false),
+            "k",
+            "m",
+            "r-fallback",
+        );
+        assert_eq!(ids(&degraded), vec!["a", "c", "b"], "主排第一、临时兜底紧随其后");
+
+        // a 恢复成功：兜底清除，回切完成 → a,b,c。
+        app.affinity.record_success("k", "a");
+        assert_eq!(app.affinity.lookup_hint("k").unwrap().fallback, None);
+        let recovered = reorder_candidates_with_affinity(
+            &app,
+            candidates_for(&app.cfg, "m", false),
+            "k",
+            "m",
+            "r-recovered",
+        );
+        assert_eq!(ids(&recovered), vec!["a", "b", "c"]);
+
+        // 配置里主供应商被移除/停用（不在候选里）：自动解绑，走正常路由，不再永远撞它。
+        let only_bc: Config = serde_json::from_value(json!({
+            "providers": [
+                { "id": "b", "baseURL": "https://b.test", "apiKey": "k2", "priority": 1, "models": ["m"] },
+                { "id": "c", "baseURL": "https://c.test", "apiKey": "k3", "priority": 1, "models": ["m"] }
+            ]
+        }))
+        .unwrap();
+        let app_bc = build(only_bc);
+        app_bc.affinity.bind("k2", "a");
+        let retry = reorder_candidates_with_affinity(
+            &app_bc,
+            candidates_for(&app_bc.cfg, "m", false),
+            "k2",
+            "m",
+            "r-gone",
+        );
+        assert_eq!(ids(&retry), vec!["b", "c"]);
+        assert!(app_bc.affinity.lookup("k2").is_none(), "主供应商不在候选时应解绑");
+    }
+
+    /// 慢降级开关关闭：新会话不再按慢样本降级（保持原候选顺序）；
+    /// 但已有会话的缓存亲和仍然有效（这是两件正交的事）。
+    #[test]
+    fn slow_demote_off_keeps_order_but_affinity_still_prioritizes_primary() {
+        let cfg: Config = serde_json::from_value(json!({
+            "slowDemote": false,
+            "providers": [
+                { "id": "a", "baseURL": "https://a.test", "apiKey": "k1", "priority": 1, "models": ["m"] },
+                { "id": "b", "baseURL": "https://b.test", "apiKey": "k2", "priority": 1, "models": ["m"] }
+            ]
+        }))
+        .unwrap();
+        let app = build(cfg);
+        assert!(!app.cfg.slow_demote_enabled());
+        let obs = slow_observer(&app);
+        for _ in 0..3 {
+            let mut r = usage::Record::new("m", "a", "/messages");
+            r.status = "ok".into();
+            r.ttfb_ms = 30_000;
+            r.out_tok = 10;
+            r.dur_ms = 31_000;
+            obs(&r);
+        }
+        assert!(app.state.slow_is_demoted("a", "m"));
+        let ids = |v: &[crate::router::Candidate]| {
+            v.iter().map(|c| c.provider_id.clone()).collect::<Vec<_>>()
+        };
+        let fresh = reorder_candidates_with_affinity(
+            &app,
+            candidates_for(&app.cfg, "m", false),
+            "",
+            "m",
+            "r-off-fresh",
+        );
+        assert_eq!(ids(&fresh), vec!["a", "b"], "开关关闭后新会话不降级，保持配置顺序");
+
+        app.affinity.record_success("k", "b");
+        let warm = reorder_candidates_with_affinity(
+            &app,
+            candidates_for(&app.cfg, "m", false),
+            "k",
+            "m",
+            "r-off-warm",
+        );
+        assert_eq!(ids(&warm), vec!["b", "a"], "关闭慢降级不应关闭缓存亲和");
     }
 
     /// P2-3：prompt 越长，「首字慢」阈值越宽（显式权重 promptCostWeight）；

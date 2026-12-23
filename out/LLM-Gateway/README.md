@@ -1,4 +1,4 @@
-# LLM Gateway Rust 1.1.17 —— 免安装版说明
+# LLM Gateway Rust 1.1.18 —— 免安装版说明
 
 Rust 重写的桌面外壳（Tauri 2）+ Rust 网关引擎。**引擎已内嵌进主程序，单个 exe 即可运行。**
 
@@ -6,43 +6,50 @@ Rust 重写的桌面外壳（Tauri 2）+ Rust 网关引擎。**引擎已内嵌�
 
 | 文件 | 说明 |
 |---|---|
-| `LLM-Gateway-Rust.exe` | 免安装主程序（7,286,568 B，数字签名 Valid） |
-| `LLMGateway-Setup-1.1.17-rust-x64.exe` | NSIS 安装包（当前用户安装，无需管理员，签名 Valid） |
+| `LLM-Gateway-Rust.exe` | 免安装主程序（7,289,640 B，数字签名 Valid） |
+| `LLMGateway-Setup-1.1.18-rust-x64.exe` | NSIS 安装包（当前用户安装，无需管理员，签名 Valid） |
 | `data\` | 运行数据（配置、日志、用量、账号池），首次启动自动生成 |
 
-## 1.1.17 的变化（相对 1.1.16）
+## 1.1.18 的变化（相对 1.1.17）
 
-**收尾 P2 三项：结构化 `[req.done]` 落账日志、统一用量时间口径（lastChunk / ttfb / genMs / tps）、prompt 长度感知的显式成本权重 `promptCostWeight`。只动引擎，外壳仅同步版本号（1.1.17-rust）。旧配置直接可用，新字段可选。**
+**修复「慢降级把热缓存会话永久改道」的路由缺陷；新增顶层 `slowDemote` 开关与设置页「慢供应商降级」开关。引擎与外壳都动，版本 1.1.18。旧配置直接可用，新字段可选。**
 
-### 1. 结构化 `[req.done]` 落账日志
+### 1. 问题：缓存命中的主要损失来自路由改道，不是记账
 
-- 在 `usage::record()` 这个唯一的落账汇合点输出一行机器可读的 `[req.done]`，流式/非流式、成功/失败都有（`key=value`，空格分隔）：
-  `req= model= provider= endpoint= status= stream= durMs= ttfbMs= lastChunkMs= genMs= in= prompt= out= cacheRead= cacheWrite= chunks= tps= costW=`
-- `prompt` 是总输入 token（= `in + cacheRead + cacheWrite`，抵消 OpenAI / Anthropic 两种 usage 口径差异）；`costW` 是该次请求的首字阈值成本权重系数。原 `[usage]` 行保留不变，兼容旧排查习惯/脚本。
-- `in` 仍按 provider 原始 usage 记账（非流式 OpenAI 的 `prompt_tokens` 已含缓存）。
+2026-12-23 的排查结论：网关的用量记账与 Anthropic/OpenAI 两种 usage 口径翻译是对的（当日 556 条成功请求加权缓存命中 91.03%，剔除冷启动后 93.89%），低于官方 95%+ 的缺口主要发生在**换供应商的第一次请求**——上游前缀缓存是按供应商/账号各自独立的，换了家就是冷缓存。
 
-### 2. `lastChunk` 统一 TTFB / genMs / tps 口径
+旧代码在两处路由（`/v1/messages` 与 `/v1/chat/completions`）都按「先按会话亲和旋转候选 → 再把慢供应商移到同优先级队尾」的顺序处理，且成功即 `affinity.bind` 覆盖原绑定。后果：
 
-- 新增 `lastChunkMs`：最后一个非空响应 chunk 到达的时刻 − 请求开始；非流式没有 chunk 流，直接等于 `durMs`。
-- `genMs = lastChunkMs − ttfbMs`（首字前不算生成）；流撞空闲超时等情况下 `lastChunkMs` 取当前时刻。`ttfbMs` 语义不变（仍为首字节/首块）。
-- `tps = out × 1000 / genMs`，仅当 `genMs ≥ 500ms` 且 `out > 0` 时计算，否则记 `0.0`（避免 1ms 生成算出几十万这类假速度）。`[req.done]` 与 JSONL 用量（新增 `lastChunkMs` 字段）同一口径。
+- 一个已经在 A 家建立了几万 token 热缓存的会话，只要 A 家最近 5 次里 3 次「生成慢」，慢降级就会把它移到队尾，会话下一次请求改走 B 家，B 家缓存全冷（日志实例：`r000035` 92,075 prompt tokens、缓存读 0；`r000036` 起才回到 99.1%）；
+- 改走 B 成功后亲和被覆盖为 B，**A 家即使 900s 冷却到期恢复也不再被尝试**（日志中自 13:44:37 降级后 amd 再无调用）；
+- 之后 B 家一次连接错误/网关 520/503 兜底到 C，同样永久改绑（`r000188` 改 llm.pm 时 196,948 tokens 零缓存；`r000217` 改 sandbase 时 98,043 tokens 零缓存）。
 
-### 3. prompt 长度感知的显式成本权重 `promptCostWeight`
+### 2. 修复：持久主供应商 + 临时兜底
 
-- 慢降级里首字阈值原为固定 25s；大 prompt 首字天然更慢。现改为 `首字阈值 = 25s × costFactor`，`costFactor = 1 + prompt/100k × promptCostWeight`。
-- 配置顶层可选 `"promptCostWeight"`，缺省 **0.5**（每 100k prompt token 放宽 0.5 倍：100k → 1.5 倍 = 37.5s；400k → 3 倍 = 75s；上限 5 倍 = 125s）；写 `0` 关闭长度感知（回到固定 25s）。只放宽首字阈值，**不**放宽生成速度阈值（≥100 tok、≥8s、<30 tok/s 仍判慢）；降级日志原因里带 `成本权重 x.xx`。`/health` 新增 `promptCostWeight` 数值字段。
+- `src/affinity.rs`：每个会话绑定记住**原主供应商**；别家成功只记为**临时兜底**，不覆盖主供应商。原主再次成功 → 自动清掉临时兜底（回切完成）；主供应商失败 → 保留主绑定、等它恢复；兜底失败 → 只清兜底不丢主绑定；配置里主供应商不再存在 → 自动解绑。
+- `src/server.rs`：两个路由入口统一改为 `reorder_candidates_with_affinity`，顺序反转为「**先慢降级、后亲和**」，已绑定的热主供应商**豁免慢降级并排第一**；临时兜底只紧跟主供应商排第二；原主恢复成功即自然回切。慢降级只作用于**新会话/未绑定会话**（仍会避开慢通道）。`/health` 的 `slowDemote` 仍表示该开关此时是否开启；日志新增两类路由说明：`会话亲和 → X（本次优先，热缓存主通道豁免慢降级）`、`临时兜底 Y 排在主通道 X 之后（主通道恢复成功后自动回切）`。
+- 亲和与慢降级解耦：`slowDemote=false` 只关闭「按慢样本降级」，不关闭缓存亲和。
+
+### 3. 设置页开关「慢供应商降级」
+
+兼容旧配置，顶层可选字段 `slowDemote`：
+
+- 缺省 / 缺键 = **开启**（沿用 1.1.16 行为，但只影响新会话，不再切热会话）；
+- 写 `false`（或 `0`、`"off"`、`"false"`、`"no"`、`"disabled"`）= 关闭；关闭后慢样本不再改变候选顺序，熔断/失败兜底仍生效；
+- 外壳「设置 → 慢供应商降级」开关默认开启（缺键即开）；关掉写 `false`，重新打开时删键回到缺省开启，不把「默认开启」固化成显式 true。保存后照常重启引擎生效。
 
 ## 验证
 
-- 引擎单测 **141 passed / 0 failed**；外壳单测 **97 passed / 0 failed**。
-- 本目录这份 release 构建实测：`/health` → `version=1.1.17-rust engine=rust providers=18 promptCostWeight=0.5 slowDemote=true slow=0`。
-- `/v1/messages` 真实上游 `deepseek-v4.1-flash` 两次调用均 200 并输出 `[req.done]`：非流式 9.5s（in=35 out=3 ttfbMs=9466 lastChunkMs=9467 genMs=1，tps=0.0）；流式 2.4s（in=35 out=17 chunks=7 ttfbMs=2157 lastChunkMs=2394 genMs=237，tps=0.0）。
+- 引擎单测 **146 passed / 0 failed**（新增 3 个 affinity 用例 + 2 个路由/开关用例）；外壳单测 **97 passed / 0 failed**。
+- 设置页 Node 回归（`.tmp/test-settings-slowdemote.cjs`）：`slowDemote UI regression OK: 25 render/roundtrip cases + bind wiring`（缺键默认开、关闭写 false、重开删键、字符串关闭值归一、非法值按引擎缺省、不影响 port/routing 等相邻字段）。
+- 本目录这份 release 构建：主程序与安装包 Authenticode 均 `Valid`（自签本地证书 `CN=LLM Gateway Rust (Local Build)`）。
+- 启动后 `/health` 实测：`version=1.1.18-rust`、`engine=rust`、`port=3091`、`providers=18`、`slowDemote=true`、`promptCostWeight=0.5`、`slow=[]`；释放到 `data\engine` 的引擎 SHA256 = `E1793AC8F5E1FB873CB9669B5A91B2987820B1474CA206688E4AFA6A56024B78`（与源码构建产物一致）。
 
 ## 日志
 
 网关日志在本目录 `data\logs\gateway.log`；外壳日志在同目录 `data\logs\app.log`。
-排查每次请求直接搜 `[req.done]`（机器可读）；排查慢样本/降级搜 `[slow]`、`慢降级`、`首字超时`；排查「取不到密钥」搜 `密钥探测`。
+排查每次请求直接搜 `[req.done]`（机器可读）；排查慢样本/降级搜 `[slow]`、`慢降级`、`首字超时`；排查路由与回切搜 `会话亲和`、`临时兜底`；排查「取不到密钥」搜 `密钥探测`。
 
 ## 回滚
 
-用 `deliver\1.1.16-rust\` 覆盖回来即可，配置格式完全兼容（新字段均可选）。
+用 `deliver\1.1.17-rust\` 覆盖回来即可，配置格式完全兼容（`slowDemote` 是可选字段，旧版忽略它）。

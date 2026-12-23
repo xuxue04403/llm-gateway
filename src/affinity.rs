@@ -13,10 +13,17 @@
 //!
 //! ## 存储与生命周期
 //!
-//! 进程内 `Mutex<HashMap<String, (provider_id, Instant)>>`，TTL 2 小时（xdpool 同款），
+//! 进程内 `Mutex<HashMap<String, Entry>>`，TTL 2 小时（xdpool 同款），
 //! 超 4096 条整表清空（防客户端可控键撑爆内存，与 `state.rs next_rr` 同一策略）。
 //! **只做软亲和**：绑定的供应商不在候选里/已熔断/全冷却时照常走正常路由，
 //! 亲和只在"能走"时生效 —— 绝不因为亲和把请求拖死。
+//!
+//! ## 缓存保护（1.1.18）
+//!
+//! `provider` 是会话第一次成功时记住的**主供应商**，不会因为一次失败被兜底通道覆盖；
+//! `fallback` 只记录"主供应商不可用、由别家顶上成功"的临时通道，排在主供应商之后。
+//! 主供应商成功一次就清掉 `fallback`（自动回切）；主供应商不在候选里（配置删除/停用）
+//! 才整条解绑。这样 502/520 或慢降级不会把整段对话的上游前缀缓存永久迁走。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -28,8 +35,20 @@ const TTL: Duration = Duration::from_secs(2 * 3600);
 const MAX_KEYS: usize = 4096;
 
 struct Entry {
+    /// 原主供应商：会话第一次成功时记住，失败走兜底时**不被覆盖**。
     provider: String,
+    /// 临时兜底通道：主供应商失败、由别家顶上成功时记录；主供应商再次成功后清除。
+    /// 它只排在主供应商之后，不会变成新的长期绑定。
+    fallback: Option<String>,
     seen: Instant,
+}
+
+/// 一次路由要用到的亲和信息。
+/// `primary` 是长期主供应商；`fallback` 是主供应商不可用时的临时兜底（可为空）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AffinityHint {
+    pub primary: String,
+    pub fallback: Option<String>,
 }
 
 pub struct Affinity {
@@ -43,15 +62,52 @@ impl Affinity {
         }
     }
 
-    /// 记下"这个对话这次走的是这家"。成功路径上调用。
+    fn lock_map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
+        match self.map.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    /// 直接设置主供应商（覆盖原绑定与临时兜底）。给初始化/测试用；
+    /// 正常请求成功路径请用 `record_success`，以免兜底通道把原主供应商覆盖掉。
     pub fn bind(&self, key: &str, provider: &str) {
         if key.is_empty() || provider.is_empty() {
             return;
         }
-        let mut g = match self.map.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut g = self.lock_map();
+        if g.len() >= MAX_KEYS && !g.contains_key(key) {
+            g.clear();
+        }
+        g.insert(
+            key.to_string(),
+            Entry {
+                provider: provider.to_string(),
+                fallback: None,
+                seen: Instant::now(),
+            },
+        );
+    }
+
+    /// 记一次成功。规则：
+    /// - 第一次成功 → 成为该会话的主供应商；
+    /// - 原主供应商成功 → 刷新时间并清掉临时兜底（回切完成）；
+    /// - 其它供应商成功 → 只记为临时兜底，**主供应商保持不变**，下次仍先试原主。
+    pub fn record_success(&self, key: &str, provider: &str) {
+        if key.is_empty() || provider.is_empty() {
+            return;
+        }
+        let mut g = self.lock_map();
+        let now = Instant::now();
+        if let Some(e) = g.get_mut(key) {
+            e.seen = now;
+            if e.provider == provider {
+                e.fallback = None;
+            } else {
+                e.fallback = Some(provider.to_string());
+            }
+            return;
+        }
         if g.len() >= MAX_KEYS {
             g.clear();
         }
@@ -59,43 +115,63 @@ impl Affinity {
             key.to_string(),
             Entry {
                 provider: provider.to_string(),
-                seen: Instant::now(),
+                fallback: None,
+                seen: now,
             },
         );
+    }
+
+    /// 记一次失败。主供应商失败时**保留原绑定**（等它恢复后自动回切，避免热缓存被永久迁走）；
+    /// 如果失败的是临时兜底，则清掉兜底标记，按正常候选顺序继续找可用通道。
+    pub fn note_failure(&self, key: &str, provider: &str) {
+        if key.is_empty() || provider.is_empty() {
+            return;
+        }
+        let mut g = self.lock_map();
+        if let Some(e) = g.get_mut(key) {
+            if e.fallback.as_deref() == Some(provider) {
+                e.fallback = None;
+            }
+        }
     }
 
     /// 查这个对话上次走的供应商；过期/没记过返回 None。
     /// 调用方必须再校验这家是否在本次候选里，校验通过后才轮到它优先。
     pub fn lookup(&self, key: &str) -> Option<String> {
+        self.lookup_hint(key).map(|h| h.primary)
+    }
+
+    /// 查这个对话的路由提示（主供应商 + 临时兜底）。
+    pub fn lookup_hint(&self, key: &str) -> Option<AffinityHint> {
         if key.is_empty() {
             return None;
         }
-        let mut g = match self.map.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let mut g = self.lock_map();
         let e = g.get(key)?;
         if e.seen.elapsed() > TTL {
             g.remove(key);
             return None;
         }
-        Some(e.provider.clone())
+        Some(AffinityHint {
+            primary: e.provider.clone(),
+            fallback: e.fallback.clone().filter(|p| p != &e.provider),
+        })
     }
 
-    /// 亲和失败（绑定的供应商这次没走成）时解除绑定，
-    /// 下次请求回退到正常路由，不会反复撞同一堵墙。
+    /// 解绑：主供应商不在候选里（比如配置删了它）时整条移除；
+    /// 传入的是临时兜底时只清兜底，不影响主绑定。
     pub fn unbind(&self, key: &str, provider: &str) {
-        let mut g = match self.map.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if g.get(key).map(|e| e.provider == provider).unwrap_or(false) {
+        let mut g = self.lock_map();
+        let Some(e) = g.get_mut(key) else { return };
+        if e.provider == provider {
             g.remove(key);
+        } else if e.fallback.as_deref() == Some(provider) {
+            e.fallback = None;
         }
     }
 
     pub fn len(&self) -> usize {
-        self.map.lock().map(|g| g.len()).unwrap_or(0)
+        self.lock_map().len()
     }
 }
 
@@ -259,5 +335,54 @@ mod tests {
             a.bind(&format!("k{i}"), "p");
         }
         assert!(a.len() <= MAX_KEYS);
+    }
+
+    #[test]
+    fn fallback_success_keeps_primary_and_clears_on_primary_recovery() {
+        let a = Affinity::new();
+        // 首次成功绑定主供应商 a。
+        a.record_success("k", "a");
+        assert_eq!(a.lookup("k").as_deref(), Some("a"));
+        assert_eq!(a.lookup_hint("k").unwrap().fallback, None);
+        // a 失败期间由 b 兜底成功：主仍是 a，b 只是临时兜底。
+        a.note_failure("k", "a");
+        a.record_success("k", "b");
+        let h = a.lookup_hint("k").unwrap();
+        assert_eq!(h.primary, "a", "兜底成功不能覆盖原主供应商");
+        assert_eq!(h.fallback.as_deref(), Some("b"));
+        // a 恢复成功：临时兜底自动清除，回切原主。
+        a.record_success("k", "a");
+        let h = a.lookup_hint("k").unwrap();
+        assert_eq!(h.primary, "a");
+        assert_eq!(h.fallback, None);
+    }
+
+    #[test]
+    fn failed_fallback_is_cleared_without_losing_primary() {
+        let a = Affinity::new();
+        a.record_success("k", "a");
+        a.record_success("k", "b");
+        assert_eq!(a.lookup_hint("k").unwrap().fallback.as_deref(), Some("b"));
+        // 兜底 b 也失败：清掉兜底标记，但主供应商 a 的绑定保留待回切。
+        a.note_failure("k", "b");
+        let h = a.lookup_hint("k").unwrap();
+        assert_eq!(h.primary, "a");
+        assert_eq!(h.fallback, None);
+        // 显式 unbind 兜底同样不动主绑定。
+        a.record_success("k", "b");
+        a.unbind("k", "b");
+        assert_eq!(a.lookup("k").as_deref(), Some("a"));
+        // 配置移除主供应商时整条解除。
+        a.unbind("k", "a");
+        assert_eq!(a.lookup("k"), None);
+    }
+
+    #[test]
+    fn record_success_first_binds_new_primary() {
+        let a = Affinity::new();
+        a.record_success("new", "p1");
+        assert_eq!(a.lookup("new").as_deref(), Some("p1"));
+        a.record_success("new", "p2");
+        assert_eq!(a.lookup("new").as_deref(), Some("p1"));
     }
 }

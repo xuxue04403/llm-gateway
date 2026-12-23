@@ -252,6 +252,11 @@
                 <option value="round-robin">负载均衡（多供应商轮询分摊）</option>
               </select>
             </div>
+            <label>慢供应商降级</label>
+            <div class="field">
+              <label class="switch"><input type="checkbox" id="stSlowDemote" /><span></span></label>
+              <span class="hint"><b>默认开启</b>。近期明显偏慢的供应商排到同优先级队尾；<b>已绑定且命中热缓存的会话不受影响</b>，主通道恢复后自动回切。关闭后慢样本不再改变路由（故障切换仍生效）</span>
+            </div>
             <label>客户端仿真</label>
             <div class="field">
               <select id="stProfile" class="input">

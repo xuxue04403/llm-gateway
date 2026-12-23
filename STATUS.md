@@ -1,9 +1,33 @@
 # llm-gateway-rust 交接状态
 
 > 目标：基于 llm-gateway v1.1.1，在完全隔离的目录用 Rust 重构**引擎 + 桌面外壳**（方案 A：Tauri 2），
-> 产出可运行的 **1.1.17-rust**。
+> 产出可运行的 **1.1.18-rust**。
 > 硬约束：**原始 `D:\IDE\dsh\llm-gateway` 一个字节都不改**（用户 2026-12-05 明确要求），所有改动只在本目录。
-> 最后更新：2026-12-18 16:31
+> 最后更新：2026-12-23 15:50
+
+## ✅ 1.1.18 交付（2026-12-23）
+
+**用户诉求**（m01551）：「按照你的建议方案，逐步推进」—— 落地 12-23 缓存命中率排查的三项路由建议（缓存亲和保护主供应商、临时兜底可自动回切、设置页可关闭慢降级）。引擎 + 外壳 + 设置页均改；版本 1.1.18。
+
+### 根因回顾
+
+- 实测 2026-12-23 当日 ok=556，加权缓存命中 91.03%（61,922,144 总输入中 56,366,099 命中）；剔除 18 条 `cacheRead=0` 冷请求后 93.89%。低于官方 95%+ 的缺口主要是**换供应商后上游缓存为空**：13:44:37.711 amd 因最近 5 次中 3 次慢触发慢降级；旧顺序「先亲和旋转 → 再慢降级把慢候选移到队尾」把已绑定且热缓存的 amd 移到队尾 → `r000035` 92,075 prompt 改走 opencode 命中 0%，成功即覆盖绑定，此后 amd 冷却到期再也没被调用。之后 opencode 502 → `r000188` 改 llm.pm 零缓存；llm.pm 520→unorouter 503→sandbase → `r000217` 98,043 prompt 零缓存。记账/usage 口径无 bug。
+
+### 改动
+
+- `src/affinity.rs`：`Entry` 增加 `fallback: Option<String>`，新增 `AffinityHint { primary, fallback }`、`record_success`、`note_failure`、`lookup_hint`。首次成功成为主；原主成功刷新并清空临时兜底；别家成功只记为临时兜底不覆盖主；主失败保留主绑定（`note_failure` 不动主）；兜底失败只清兜底；`unbind` 主不在候选时删整条，对兜底只清兜底；`bind`/`lookup`/`len` 保留兼容。新增 3 个单测。
+- `src/server.rs`：新增 `apply_slow_demotion_ex(..., protected: Option<&str>)`（旧 `apply_slow_demotion` 保留给既有单测）与 `reorder_candidates_with_affinity`；`/v1/messages`、`/v1/chat/completions` 路由改为「先慢降级、后亲和」，已绑定热主供应商豁免慢降级且排第一、临时兜底紧随其后、主恢复成功自动回切、主不在候选自动解绑；成功统一 `record_success`，失败统一 `note_failure`；新增 2 个单测。日志：`会话亲和 → X（本次优先，热缓存主通道豁免慢降级）`、`临时兜底 Y 排在主通道 X 之后（主通道恢复成功后自动回切）`。
+- `shell/renderer/index.html`：设置页新增「慢供应商降级」开关 `#stSlowDemote`。
+- `shell/renderer/js/settings.js`：新增 `slowDemoteIsOn(v)`（与引擎 `guards::cfg_bool` 同口径）；`renderSettings` 渲染；`readSettingsInto` 关掉写 `false`、重开时若原值为明确关闭值就删键回缺省；`stSlowDemote` 加入 change→markDirty 监听。
+- 版本 6 处：`Cargo.toml`/`Cargo.lock` → `1.1.18-rust`；`shell/Cargo.toml`/`shell/Cargo.lock` → `1.1.18`；`shell/tauri.conf.json` → `1.1.18`；`shell/src/ipc.rs` `VERSION` → `"1.1.18-rust"`。
+- `out\LLM-Gateway\README.md` 重写为 1.1.18 说明；`deliver\1.1.18-rust\` 交付；`deliver\1.1.16-rust\` 按约定删除，保留 `1.1.17-rust\` 作回滚。
+
+### 验证与交付
+
+- 引擎 `cargo test --release` → **146 passed / 0 failed**；外壳 `cargo test --release` → **97 passed / 0 failed**；`node --check shell/renderer/js/settings.js` 通过；`.tmp/test-settings-slowdemote.cjs` → `slowDemote UI regression OK: 25 render/roundtrip cases + bind wiring`。
+- `cargo build --release`（引擎）成功；`npx @tauri-apps/cli@2 build` 成功；因 Tauri 重写主程序丢签名，按流程 `shell\scripts\bundle-signed.ps1` 补签主程序、重新 makensis、签安装包：最终主程序 7,289,640 B、SHA256 `8F20A02628623DB9165091960C5885C4A404F3E863F6121DD8A014F0AC648E74`，安装包 2,443,592 B、SHA256 `F34B5D27D87420BDADB2D3B8CCBF9B5728F5499FC5D560E070219EC8E4A31AA0`，二者 Authenticode 均 `Valid`；引擎 `target\release\llm-gateway-rust.exe` 2,404,864 B、SHA256 `E1793AC8F5E1FB873CB9669B5A91B2987820B1474CA206688E4AFA6A56024B78`。
+- 部署：旧 out 三个文件移入 `.tmp\backup-out-1.1.17\`；新主程序 + 新安装包覆盖 `out\LLM-Gateway\`；`deliver\1.1.18-rust\` 三个文件（exe/setup/README）与原产物哈希一致；已删除 `deliver\1.1.16-rust\`。启动新外壳（shell pid **19216** / engine pid **26560**）后 `/health` → `ok=true version=1.1.18-rust engine=rust port=3091 providers=18 slowDemote=true promptCostWeight=0.5 slow=[]`；`.engine.json` 的 sha256/size 与新引擎一致（`e1793ac8…` / 2,404,864 B）。用户配置 `out\LLM-Gateway\data\gateway.config.json` 未改（sha256 `1A7FDA2BC521DFD35671D479C198889AF987BDF6C90378F4C86537A97D9EEE7B`）。
+- 已知限制：主供应商被熔断期间每个请求仍会先看主候选（breaker open 直接跳过、不花网络等待），再走临时兜底；兜底只保留最近一个成功通道；已有会话在部署新版本后首次请求重新建立主绑定。
 
 ## 📦 目录与发布约定
 

@@ -1,11 +1,24 @@
 /* settings.js — 设置页（网关参数、代理、应用偏好、配置文件） */
 'use strict';
 
+/** 与引擎 guards::cfg_bool 同口径：slowDemote 缺省开启，只有明确的关闭值才是关。 */
+function slowDemoteIsOn(v) {
+  if (v === undefined || v === null) return true;
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'number') return v !== 0;
+  if (typeof v === 'string') {
+    return !['0', 'off', 'false', 'no', 'disabled'].includes(v.trim().toLowerCase());
+  }
+  return true;
+}
+
 LG.renders.settings = function renderSettings() {
   if (!LG.config) return;
   const c = LG.config;
   $('#stPort').value = c.port == null ? 3091 : c.port;
   $('#stRouting').value = c.routing === 'round-robin' ? 'round-robin' : 'failover';
+  // 慢降级开关：缺省（键不存在）= 引擎默认开启。
+  $('#stSlowDemote').checked = slowDemoteIsOn(c.slowDemote);
   $('#stProfile').value = c.clientProfile || '';
   const px = (c.proxy && typeof c.proxy === 'object') ? c.proxy : {};
   $('#stProxyEnabled').checked = !!px.enabled;
@@ -53,6 +66,17 @@ function readSettingsInto() {
   };
   set('port', Number($('#stPort').value));
   set('routing', $('#stRouting').value === 'round-robin' ? 'round-robin' : 'failover');
+  // 慢降级（默认开启）：关掉写 false；重新打开时如果原值是明确的关闭值就删键，回到缺省开启。
+  // 与 maxTools 一致：不把"默认开启"固化成显式 true，日后调默认值仍能影响未改过的用户。
+  if ($('#stSlowDemote').checked) {
+    if (c.slowDemote !== undefined && !slowDemoteIsOn(c.slowDemote)) {
+      delete c.slowDemote;
+      changed = true;
+    }
+  } else if (slowDemoteIsOn(c.slowDemote)) {
+    c.slowDemote = false;
+    changed = true;
+  }
   const prof = $('#stProfile').value;
   if (prof) set('clientProfile', prof); else if (c.clientProfile !== undefined) { delete c.clientProfile; changed = true; }
 
@@ -161,7 +185,7 @@ LG.initSettings = function initSettings() {
   // 漏了它们的后果不是"少个提示"，而是：改完不标脏 → 顶栏不出现"有未保存的更改" →
   // 点「保存并生效」写回去的还是旧值 → **界面显示 3、实际生效 90**，全程无任何提示。
   // （2026-10-14 审计发现：这是我上一个版本引入这两个框时漏掉的接线。）
-  ['stRouting', 'stProfile', 'stProxyEnabled', 'stProxyUrl', 'stNoProxy', 'stForceProxy',
+  ['stRouting', 'stSlowDemote', 'stProfile', 'stProxyEnabled', 'stProxyUrl', 'stNoProxy', 'stForceProxy',
     'stBrkThreshold', 'stBrkCooldownMin', 'stMaxTools'].forEach((id) => {
       $('#' + id).addEventListener('change', () => applyChange('网关设置'));
     });
